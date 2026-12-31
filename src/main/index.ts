@@ -167,6 +167,13 @@ void app.whenReady().then(async () => {
         if(chosen.canceled||!chosen.filePaths[0])return {status:'cancelled'}
         return {status:'ok',value:await interop.importPrescription(chosen.filePaths[0])}
       }
+      if(v.kind==='saveNative'){
+        const preview=interop.get(v.token).preview
+        const chosen=await dialog.showSaveDialog(window,{title:t('dialog.saveNativeJson'),defaultPath:`${preview.kind}-preview.json`,filters:[{name:t('dialog.nativeProject'),extensions:['json']}]})
+        if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
+        const path=await interop.saveNative(v.token,chosen.filePath)
+        return {status:'ok',value:{saved:true,name:basename(path)}}
+      }
       if(v.kind==='copy'){
         const preview=interop.get(v.token).preview
         const consent=await dialog.showMessageBox(window,{type:'warning',buttons:[t('dialog.cancel'),'Accept audit and copy to NEW project'],defaultId:0,cancelId:0,message:t('dialog.auditQuestion'),detail:JSON.stringify(preview.details,null,2).slice(0,12000)+'\nReview the full audit in Resources first. Unknown evidence is UNCONFIRMED. No third-party compatibility claim. The current file is never overwritten.'})

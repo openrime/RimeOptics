@@ -45,9 +45,7 @@ Upstream evaluates the criteria together on one candidate configuration. Inspect
 receives that candidate configuration, while project handoff copies the complete
 native project (all configurations), never a fabricated flattened selection.
 
-Lens inspect includes metrics, evidence, source, original record and applicable
-record-specific attribution + exact referenced notice texts. Native `project
---revision --out` bytes must match inspect's SHA-256. Kit uses actual cases
+Search results expose one explicit “Inspect & preview native project” action per candidate. Search, case and audited-import previews share one native JSON / metrics-and-evidence / source-and-notices viewer; complete native JSON is directly readable in the window and SHA-256 is visible. Preview tokens remain main-owned and are validated by renderer only for expected envelope shape. A user can save an exact native JSON copy plus its immutable notices sidecar (without switching the active project), or separately request explicit consent and a new destination to copy/open it as the active project. Busy, cancellation, malformed preview, bridge errors and copied/opened state are displayed inline; new searches clear stale candidates/previews. Lens inspect includes metrics, evidence, source, original record and applicable record-specific attribution + exact referenced notice texts. Native `project --revision --out` bytes must match inspect's SHA-256. Kit uses actual cases
 list/show/copy; native hash must match the case index. CASE.md, native parameters,
 case evidence text files and installed Kit license are previewed/preserved. Scripts
 may exist in private Kit copy staging but are not executed or published.

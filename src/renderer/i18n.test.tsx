@@ -13,7 +13,7 @@ describe('renderer locale boundary', () => {
   const native = JSON.stringify({ components: [{ instance_id: 'Source 原文', source_model: { wavelength_nm: 550 } }], observations: [] })
   const panels = [
     createElement(ModelEditor, { text: native, busy: false, onEdit: async () => {} }),
-    createElement(ResourcePanel, { text: native, busy: false, onBusy: noop, onProject: noop, onLog: noop }),
+    createElement(ResourcePanel, { text: native, busy: false, onBusy: noop, onProject: noop, onLog: noop, onOpenedCopy: noop }),
     createElement(OptimizationPanel, { projectName: 'Project 原文', busy: false, onBusy: noop, onProject: noop }),
     createElement(OpticalLayout, { report: null, onSelect: noop }),
     createElement(RayPlot, { data: { rows: {} } }),

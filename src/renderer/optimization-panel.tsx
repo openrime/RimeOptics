@@ -12,7 +12,7 @@ export function OptimizationPanel({projectName,busy,onBusy,onProject}:{projectNa
   try{
    const r=await window.project!.optimize(value)
    if(r.status==='error')throw new Error(r.message)
-   if(r.status==='ok'&&'project' in r){onProject(r);setMessage(t('optimization.adopted'));setReport(null)}
+   if(r.status==='ok'&&'project' in r){setReport(null);onProject(r)}
    else if(r.status==='ok'&&'value'in r){
     if(value.kind==='load'){setSpec(JSON.stringify(r.value,null,2));setReport(null);setMessage(t('optimization.loaded'))}
     else if(value.kind.startsWith('study')){const data=r.value as any; if(data.studyId)setStudyId(data.studyId); setStudy(data); setMessage(t('study.finished', { operation: t(({ studyCandidates: 'study.plan', studyRun: 'study.run', studyStatus: 'study.status', studyAggregate: 'study.aggregate' } as const)[value.kind as 'studyCandidates' | 'studyRun' | 'studyStatus' | 'studyAggregate']) }))}
