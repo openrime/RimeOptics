@@ -27,7 +27,11 @@
     "productName": "RimeOptics",
     "directories": { "output": "release" },
     "files": ["out/**/*", "package.json"],
-    "extraResources": [{ "from": "resources", "to": "resources" }],
+    "extraResources": [
+      { "from": "resources/tools", "to": "tools" },
+      { "from": "resources/runtime", "to": "runtime" },
+      { "from": "resources/examples", "to": "examples" }
+    ],
     "asar": true,
     "win": { "target": [{ "target": "portable", "arch": ["x64"] }], "signAndEditExecutable": false },
     "portable": { "artifactName": "RimeOptics-${version}-win-x64-portable.exe" }

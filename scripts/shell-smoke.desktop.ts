@@ -16,10 +16,10 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     const page = await app.firstWindow()
     const failures: string[] = []
     page.on('pageerror', error => failures.push(error.message))
-    await page.getByRole('heading', { name: 'Native components', exact: true }).waitFor()
+    await page.getByRole('heading', { name: '原生组件', exact: true }).waitFor()
     await page.getByRole('button', { name: '设计', exact: true }).waitFor()
-    await page.getByText('PROJECT EXPLORER', { exact: true }).waitFor()
-    await page.getByText('COMMANDS & TASKS', { exact: true }).waitFor()
+    await page.getByText('项目资源管理器', { exact: true }).waitFor()
+    await page.getByText('命令与任务', { exact: true }).waitFor()
     const prefs = await app.evaluate(({ BrowserWindow }) => {
       const contents = BrowserWindow.getAllWindows()[0].webContents as unknown as { getLastWebPreferences(): Electron.WebPreferences }
       const p = contents.getLastWebPreferences()
@@ -35,7 +35,7 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     assert.ok(bridge.keys.includes('open') && bridge.keys.includes('save'))
     await page.screenshot({ path: join(profile, 'initial.png') })
     await page.getByRole('button', { name: '环境', exact: true }).click()
-    await page.getByRole('heading', { name: 'Private Python environment', exact: true }).waitFor()
+    await page.getByRole('heading', { name: '私有 Python 环境', exact: true }).waitFor()
     await page.getByRole('button', { name: '设计', exact: true }).click()
     const theme = page.locator('.theme-button')
     assert.equal(await theme.count(), 1)

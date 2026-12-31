@@ -2,6 +2,10 @@
 
 A local-first agentic optical design and physical simulation workbench based on opensci-optics.com.
 
+<p align="center">
+  <img src="docs/images/screenshots-00.jpg" alt="RimeOptics 光学设计工作台效果图" width="800" />
+</p>
+
 Windows-first Electron + React + TypeScript workspace around the native `opensci.project` 2.0 format. Uses actual `os-optics project example`, `project check`, `project update` and `project run` subprocesses, not simulated results.
 
 ## Current implementation and acceptance boundary
@@ -53,6 +57,14 @@ The test requires a working display and `.runtime/venv/Scripts/python.exe`; it f
 Coverage: visible window and sandbox/context-isolation/Node restrictions; narrow frozen preload bridge; environment check; UI creation of `beam_expander`; real calculation, persisted snapshots/commands/report and manifest/GLB content and SHA-256 hashes; L2 X edit to 153 mm and original backup; fresh calculation; stale-result clearing after edit/open; source view and byte-exact Save/Save As of unknown JSON with BOM, CRLF and a high-precision decimal; light/dark rendering; renderer console errors, page errors and crashes. Operations and the whole test have bounded timeouts, and Electron is closed in `finally`.
 
 Finished screenshots are `.thinkrail/context/screenshots/desktop-<timestamp>-light.png` and `desktop-<timestamp>-dark.png`. Timestamped `.thinkrail/context/_gui-smoke/` runs retain `result.json`, `events.json`, isolated profile, project files, task reports/CLI logs and artifacts; failed runs also attempt a diagnostic screenshot. This test uses Node's test runner and a `.desktop.ts` filename, so `npm test` continues to run only the Vitest suite. Validated with a real Windows Electron window and the prepared `.runtime`; this does not cover packaged installation or native dialog interaction.
+
+## GitHub Actions CI and desktop releases
+
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`, using Windows and Node.js 22. It installs locked npm dependencies, runs the Vitest suite, builds/typechecks, and checks the sandboxed Electron shell, themes, language switching/persistence, and development CSS loading. Private-Python integration tests skip when their explicit runtime fixture is absent; this CI is not full numerical acceptance.
+
+[Desktop Release](.github/workflows/desktop-release.yml) builds a Windows x64 portable EXE on a `v*` version tag or by manual Actions dispatch for an existing version tag. The tag must match `package.json`, such as `v0.1.0`. It uploads the EXE and SHA-256 checksums as Actions artifacts and creates a **draft GitHub Release** for inspection before publication. It does not create tags automatically.
+
+The application package includes official uv, runtime dependency locks, licenses and examples. **Python, Python packages and the optical catalog are not preinstalled.** Put the application in a writable directory, then explicitly prepare its private environment from the Environment page; initial setup requires network access. This is not a complete offline distribution. The EXE is currently unsigned.
 
 ## Environment
 
