@@ -3,11 +3,11 @@ name: Windows desktop release
 on:
   push:
     tags:
-      - 'v*'
+      - 'release-*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: Existing v* tag to build and publish as a draft release
+      release_id:
+        description: Existing YYYYMMDD-abcdef suffix (UTC date plus unique six-character commit SHA prefix)
         required: true
         type: string
   pull_request:
@@ -29,6 +29,7 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.release-meta.outputs.tag }}
+      release_id: ${{ steps.release-meta.outputs.release_id }}
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Select source tag
@@ -36,19 +37,49 @@ jobs:
         shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
           if ($env:EVENT_NAME -eq 'workflow_dispatch') {
-            $tag = $env:INPUT_TAG
-            if ($tag -notmatch '^v[0-9].*') { throw 'Manual release requires an explicit v* tag.' }
+            $releaseId = $env:INPUT_RELEASE_ID.ToLowerInvariant()
+            if ($releaseId -notmatch '^[0-9]{8}-[0-9a-f]{6}$') { throw 'Manual release id must be YYYYMMDD-abcdef.' }
+            $date = $releaseId.Substring(0,8)
+            $shortSha = $releaseId.Substring(9,6)
           } elseif ($env:EVENT_NAME -eq 'push') {
-            $tag = $env:REF_NAME
-            if ($tag -notmatch '^v[0-9].*') { throw 'Release tag must start with v and a digit.' }
+            if ($env:REF_NAME -notmatch '^release-([0-9]{8}-[0-9a-f]{6})$') { throw 'Release tag must be release-YYYYMMDD-abcdef.' }
+            $releaseId = $Matches[1]
+            $date = $releaseId.Substring(0,8)
+            $shortSha = $releaseId.Substring(9,6)
           } else {
-            $tag = ''
+            $releaseId = 'pr'
+            $date = ''
+            $shortSha = ''
           }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          if ($shortSha) {
+            $parsedDate = [datetime]::MinValue
+            if (![datetime]::TryParseExact($date,'yyyyMMdd',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$parsedDate)) { throw 'Release date must be a valid YYYYMMDD calendar date.' }
+            git fetch --no-tags origin main
+            $matches = @(git rev-list origin/main | Where-Object { $_.StartsWith($shortSha) })
+            if ($LASTEXITCODE -ne 0 -or $matches.Count -ne 1) { throw "Six-character prefix must identify exactly one main commit; found $($matches.Count)." }
+            $resolved = $matches[0].Trim()
+            $tag = "release-$releaseId"
+            if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+              $remoteTag = @(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+              if ($LASTEXITCODE -ne 0 -or $remoteTag.Count -eq 0) { throw "Required existing tag $tag was not found." }
+              $tagObject = ($remoteTag | Where-Object { $_ -match "refs/tags/$tag\^\{\}$" } | Select-Object -First 1)
+              if (!$tagObject) { $tagObject = ($remoteTag | Where-Object { $_ -match "refs/tags/$tag$" } | Select-Object -First 1) }
+              if (!$tagObject -or (($tagObject -split '\s+')[0] -ne $resolved)) { throw "Tag $tag does not point to unique commit $resolved." }
+            }
+            if ($env:EVENT_NAME -eq 'push' -and $env:REF_NAME -ne $tag) { throw 'Pushed release tag is inconsistent.' }
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+            "release_id=$releaseId" >> $env:GITHUB_OUTPUT
+            "commit=$resolved" >> $env:GITHUB_OUTPUT
+          } else {
+            "tag=" >> $env:GITHUB_OUTPUT
+            "release_id=pr" >> $env:GITHUB_OUTPUT
+            "commit=" >> $env:GITHUB_OUTPUT
+          }
 
       - name: Checkout exact tag (release)
         if: github.event_name != 'pull_request'
@@ -63,26 +94,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check package version matches tag
-        if: github.event_name != 'pull_request'
+      - name: Set release artifact identifier
+        id: artifact-meta
+        shell: pwsh
+        env:
+          RELEASE_ID: ${{ steps.release-meta.outputs.release_id }}
+        run: |
+          if ('${{ github.event_name }}' -eq 'pull_request') { $releaseId = 'pr' } else { $releaseId = $env:RELEASE_ID }
+          "release_id=$releaseId" >> $env:GITHUB_OUTPUT
+          "Release id: $releaseId" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Read package version and release suffix
         id: version
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ steps.release-meta.outputs.tag }}
+          RELEASE_ID: ${{ steps.release-meta.outputs.release_id }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $expected = 'v' + $version
-          if ($env:RELEASE_TAG -ne $expected) { throw "Tag must exactly match package version ($expected)." }
+          if ($env:EVENT_NAME -eq 'pull_request') { $releaseId = 'pr' } else { $releaseId = $env:RELEASE_ID }
           "version=$version" >> $env:GITHUB_OUTPUT
-          "version=$version" >> $env:GITHUB_STEP_SUMMARY
-
-      - name: Set PR build version
-        if: github.event_name == 'pull_request'
-        id: pr-version
-        shell: pwsh
-        run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          "version=$version" >> $env:GITHUB_OUTPUT
+          "release_id=$releaseId" >> $env:GITHUB_OUTPUT
 
       - name: Setup Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -102,8 +134,9 @@ jobs:
       - name: Verify executable and create SHA-256
         shell: pwsh
         run: |
-          $version = if ('${{ github.event_name }}' -eq 'pull_request') { '${{ steps.pr-version.outputs.version }}' } else { '${{ steps.version.outputs.version }}' }
-          $exe = "release/RimeOptics-$version-win-x64-portable.exe"
+          $version = '${{ steps.version.outputs.version }}'
+          $releaseId = '${{ steps.artifact-meta.outputs.release_id }}'
+          $exe = "release/RimeOptics-$version-$releaseId-win-x64-portable.exe"
           if (!(Test-Path $exe -PathType Leaf)) { throw "Expected portable executable missing: $exe" }
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $(Split-Path $exe -Leaf)" | Set-Content "$exe.sha256" -Encoding ascii
@@ -112,7 +145,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: RimeOptics-${{ github.event_name == 'pull_request' && steps.pr-version.outputs.version || steps.version.outputs.version }}-win-x64
+          name: RimeOptics-${{ steps.version.outputs.version }}-${{ steps.artifact-meta.outputs.release_id }}-win-x64
           path: |
             release/RimeOptics-*-win-x64-portable.exe
             release/RimeOptics-*-win-x64-portable.exe.sha256
@@ -135,7 +168,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v4.1.8
         with:
-          name: RimeOptics-${{ needs.build.outputs.version }}-win-x64
+          name: RimeOptics-${{ needs.build.outputs.version }}-${{ needs.build.outputs.release_id }}-win-x64
           path: release
 
       - name: Create draft release (never modify existing release)
@@ -149,7 +182,8 @@ jobs:
           gh release view $env:TAG --repo $env:REPO --json isDraft --jq .isDraft 2>$null
           if ($LASTEXITCODE -eq 0) { throw "Release for $env:TAG already exists; refusing to mutate it." }
           if ($LASTEXITCODE -ne 1) { throw 'Unable to determine whether a release already exists.' }
-          $exe = "release/RimeOptics-$env:VERSION-win-x64-portable.exe"
+          $suffix = $env:TAG.Substring(8)
+          $exe = "release/RimeOptics-$env:VERSION-$suffix-win-x64-portable.exe"
           $sum = "$exe.sha256"
           if (!(Test-Path $exe -PathType Leaf) -or !(Test-Path $sum -PathType Leaf)) { throw 'Build artifact or checksum missing.' }
           gh release create $env:TAG $exe $sum --repo $env:REPO --draft --title "RimeOptics $env:TAG" --notes "Windows x64 portable executable. Verify with the accompanying SHA-256 file. First environment preparation requires network access."
