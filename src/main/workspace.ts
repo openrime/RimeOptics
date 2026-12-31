@@ -1,3 +1,4 @@
+import { validateTemplateId, type ProjectTemplateId } from '../shared/project'
 import { assertPlotShape } from '../shared/science-shapes'
 import { readFile, writeFile, readdir, lstat, unlink, open } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -9,7 +10,7 @@ import { ProjectStore, atomicWrite, inspectBytes } from './project-store'
 import { assertEquivalent, assertOnlyPoseChanged, poseOperation, validateEdit } from './native-edit'
 import { planModelEdit, assertPlannedResult, preserveNativeOmissions } from './model-editor'
 export class Workspace {
-  private runs = new Map<string, { directory: string; resources: string; inputSha256: string; envId: string; root: string }>()
+  private runs = new Map<string, { directory: string; resources: string; inputSha256: string; envId: string; root: string; configurations?: Record<string, string> }>()
   constructor(readonly store: ProjectStore, readonly engine: Engine) {}
   private async task(path = this.store.path, bytes = this.store.bytes()) {
     if (!path) throw new Error('Open a project first.')
@@ -34,10 +35,21 @@ export class Workspace {
   private async record(directory: string, records: CommandRecord[]) {
     await this.taskWrite(join(directory, 'commands.json'), JSON.stringify(records, null, 2))
   }
-  async create(path: string, imaging = false) {
+  async create(path: string, imagingOrTemplate: boolean | ProjectTemplateId = false, progress?: (text: string) => void) {
+    const template: ProjectTemplateId = typeof imagingOrTemplate === 'boolean'
+      ? (imagingOrTemplate ? 'sensor_imaging' : 'beam_expander')
+      : validateTemplateId(imagingOrTemplate)
+    const imaging = template === 'sensor_imaging'
+    // Refuse an existing destination upfront before polluting .rimeoptics/tasks/.
+    try {
+      await lstat(path)
+      throw Object.assign(new Error('Destination file already exists; choose a new project filename.'), { code: 'EEXIST' })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
     await this.engine.doctor()
-    const catalog = imaging ? [] : await this.engine.prepareCatalog()
-    const result = imaging ? null : await this.engine.command(['project', 'example', '--kind', 'beam_expander'], dirname(path))
+    const catalog = imaging ? [] : await this.engine.prepareCatalog(progress)
+    const result = imaging ? null : await this.engine.command(['project', 'example', '--kind', template], dirname(path), progress)
     if (result && (result.exitCode !== 0 || result.truncated)) throw new Error('Native example creation failed.')
     const bytes = imaging ? await readFile(join(this.engine.examples, 'sensor-imaging.json')) : Buffer.from(result!.stdout, 'utf8')
     inspectBytes(bytes)
@@ -141,14 +153,48 @@ export class Workspace {
     }
     try { await walk(output) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
     const science: Record<string, unknown> = {}, scienceErrors: string[] = []
-    for (const name of ['optical_scene.json', 'simulation_result.json', 'ray_data.json'] as const) {
-      try { science[name] = await readScientific(task.resources, output, name) } catch (e) { scienceErrors.push(e instanceof Error ? e.message : name) }
+    const configurationScience: Record<string, Record<string, unknown>> = {}
+    const configurationDirectories: Record<string, string> = {}
+    let runConfigurations: string[] = []
+    let activeConfiguration: string | undefined
+    try {
+      const manifestFile = join(output, 'manifest.json')
+      await assertSafeTaskWrite(task.resources, manifestFile)
+      const manifestStat = await lstat(manifestFile)
+      if (manifestStat.isFile() && !manifestStat.isSymbolicLink() && manifestStat.size <= 8 * 1024 * 1024) {
+        const manifest = scientificJson(await readFile(manifestFile, 'utf8')) as any
+        if (Array.isArray(manifest?.configurations) && manifest.configurations.length > 0) {
+          for (const entry of manifest.configurations.slice(0, 64)) {
+            const cfgId = entry?.configuration_id
+            if (typeof cfgId !== 'string' || !cfgId.length || cfgId.length > 128 || cfgId === '.' || cfgId === '..' || /[\x00-\x1f/\\]/.test(cfgId)) continue
+            const cfgDir = join(output, 'configurations', cfgId)
+            try {
+              await assertSafeTaskDirectory(task.resources, cfgDir)
+              const cfgData: Record<string, unknown> = {}
+              for (const name of ['optical_scene.json', 'simulation_result.json', 'ray_data.json'] as const) {
+                try { cfgData[name] = await readScientific(task.resources, cfgDir, name) } catch (e) { scienceErrors.push(`${cfgId}/${e instanceof Error ? e.message : name}`) }
+              }
+              configurationDirectories[cfgId] = cfgDir
+              configurationScience[cfgId] = cfgData
+              runConfigurations.push(cfgId)
+            } catch (e) { scienceErrors.push(`${cfgId}: ${e instanceof Error ? e.message : 'unavailable'}`) }
+          }
+        }
+      }
+    } catch { /* single-configuration or missing manifest falls back to root science files */ }
+    if (runConfigurations.length > 0) {
+      activeConfiguration = runConfigurations[0]
+      Object.assign(science, configurationScience[activeConfiguration])
+    } else {
+      for (const name of ['optical_scene.json', 'simulation_result.json', 'ray_data.json'] as const) {
+        try { science[name] = await readScientific(task.resources, output, name) } catch (e) { scienceErrors.push(e instanceof Error ? e.message : name) }
+      }
     }
     const taskId = task.directory.split(/[\\/]/).pop()!
     const inputSha256 = createHash('sha256').update(await readFile(task.input)).digest('hex')
     if (this.runs.size >= 32) this.runs.delete(this.runs.keys().next().value!)
-    this.runs.set(taskId, { directory: output, resources: task.resources, inputSha256, envId: task.environmentId, root: task.environmentRoot })
-    const report = { taskId, createdAt: new Date().toISOString(), environmentId: task.environmentId, environmentRoot: task.environmentRoot, science, scienceErrors, taskDirectory: task.directory, inputSha256, artifactDisplayLimits: 'At most 256 files, depth 8, 32 MiB/file, 64 MiB total hashed; scientific JSON 8 MiB/file; omissions do not imply absent physics.', command: result, summary, artifacts }
+    this.runs.set(taskId, { directory: output, resources: task.resources, inputSha256, envId: task.environmentId, root: task.environmentRoot, ...(runConfigurations.length ? { configurations: configurationDirectories } : {}) })
+    const report = { taskId, createdAt: new Date().toISOString(), environmentId: task.environmentId, environmentRoot: task.environmentRoot, science, scienceErrors, ...(runConfigurations.length ? { runConfigurations, activeConfiguration, configurationScience } : {}), taskDirectory: task.directory, inputSha256, artifactDisplayLimits: 'At most 256 files, depth 8, 32 MiB/file, 64 MiB total hashed; scientific JSON 8 MiB/file; omissions do not imply absent physics.', command: result, summary, artifacts }
     await assertSafeTaskWrite(task.resources, join(task.directory, 'report.json'))
     await atomicWrite(join(task.directory, 'report.json'), Buffer.from(JSON.stringify(report, null, 2)))
     return report
@@ -193,9 +239,18 @@ export class Workspace {
   async analyze(value: unknown, progress?: (text: string) => void) {
     const request = validateAnalysis(value), run = this.runs.get(request.taskId)
     if (!run) throw new Error('Unknown task identity. Run this project in this session first.')
-    await assertSafeTaskDirectory(run.resources, run.directory)
+    let targetDirectory = run.directory
+    if (run.configurations) {
+      const cfgKeys = Object.keys(run.configurations)
+      const chosen = request.configuration ?? cfgKeys[0]
+      if (!chosen || !Object.hasOwn(run.configurations, chosen)) throw new Error('Select a valid run configuration for analysis.')
+      targetDirectory = run.configurations[chosen]
+    } else if (request.configuration !== undefined) {
+      throw new Error('This calculation has no named configurations.')
+    }
+    await assertSafeTaskDirectory(run.resources, targetDirectory)
     const directory = await createTaskDirectory(run.resources, randomUUID())
-    const args = ['results', request.kind, run.directory]
+    const args = ['results', request.kind, targetDirectory]
     if (request.monitor && request.kind !== 'readings' && request.kind !== 'sensor-imaging') args.push('--monitor', request.monitor)
     if (request.path) args.push('--path', request.path)
     if (request.crossing !== undefined) args.push('--crossing-index', String(request.crossing))
@@ -212,7 +267,7 @@ export class Workspace {
     await writeFile(join(directory, 'commands.json'), JSON.stringify([command], null, 2))
     let data: unknown = null, error: string | null = null
     try { if (command.truncated) throw new Error('Analysis output exceeded display limit.'); data = scientificJson(command.stdout); assertPlotShape(request.kind,data) } catch (e) { data = null; error = e instanceof Error ? e.message : 'Unreadable analysis.' }
-    const environment = await readScientific(run.resources, run.directory, 'optical_scene.json').then(scene => (scene as any).engine_run ?? null).catch(() => null)
+    const environment = await readScientific(run.resources, targetDirectory, 'optical_scene.json').then(scene => (scene as any).engine_run ?? null).catch(() => null)
     const answer = { analysisId: directory.split(/[\\/]/).pop(), taskId: request.taskId, inputSha256: run.inputSha256, environment, environmentId: run.envId, environmentRoot: run.root, request, settings, command, data, error }
     await assertSafeTaskWrite(run.resources, join(directory, 'analysis.json'))
     await writeFile(join(directory, 'analysis.json'), JSON.stringify(answer, null, 2))

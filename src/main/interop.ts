@@ -5,8 +5,338 @@ import { Engine, execute, runtimeEnvironment } from './engine'
 import { inspectBytes } from './project-store'
 import { resourceReferences, safeResourcePath } from './project-resources'
 import { noticeBytes, readNotices, sha256 } from './resource-notices'
-import { validateInterop, type ResourcePreview } from '../shared/interop'
+import { validateInterop, type LensSearchRequest, type ResourcePreview } from '../shared/interop'
+
 interface Staged {directory:string;project:string;preview:ResourcePreview;notices:Buffer}
+
+function formatUpstreamError(value: any): string {
+ const err = value?.error
+ if (!err || typeof err !== 'object') return `Upstream refused: ${JSON.stringify(value).slice(0, 4000)}`
+ const parts: string[] = []
+ const code = typeof err.code === 'string' ? err.code : 'ERROR'
+ const msg = typeof err.message === 'string' ? err.message : JSON.stringify(err).slice(0, 1200)
+ parts.push(`Upstream refused (${code}): ${msg}`)
+ const didYouMean = Array.isArray(err.details?.did_you_mean) && err.details.did_you_mean.length ? err.details.did_you_mean.slice(0, 6).join(', ') : ''
+ if (didYouMean) parts.push(`Did you mean: ${didYouMean}?`)
+ const supported = Array.isArray(err.details?.supported) && err.details.supported.length ? err.details.supported.slice(0, 13).join(', ') : ''
+ if (supported) parts.push(`Supported: ${supported}.`)
+ if (typeof err.hint === 'string' && err.hint) parts.push(`Hint: ${err.hint}`)
+ return parts.join(' ')
+}
+
+const PACKAGE_META_SCRIPT = `
+import importlib, importlib.metadata as m, json, pathlib, sys
+dist_name, mod_name = sys.argv[1], sys.argv[2]
+mod = importlib.import_module(mod_name)
+dist = m.distribution(dist_name)
+lic = ""
+for f in (dist.files or []):
+    s = str(f).replace("\\\\", "/")
+    if s.endswith("/LICENSE") or s == "LICENSE" or "licenses/LICENSE" in s:
+        try:
+            text = pathlib.Path(dist.locate_file(f)).read_text(encoding="utf-8")
+            if text:
+                lic = text
+                break
+        except Exception:
+            pass
+print(json.dumps({"path": str(pathlib.Path(mod.__file__).parent), "version": dist.version, "license": lic}))
+`
+
+const LENS_SEARCH_SCRIPT = `
+import contextlib, io, json, pathlib, re, sqlite3, sys
+import os_optics_lens, os_optics_lens.cli as cli
+
+SYNONYMS = {
+    "佳能": ["canon"],
+    "尼康": ["nikon", "nikkor"],
+    "索尼": ["sony"],
+    "适马": ["sigma"],
+    "蔡司": ["zeiss"],
+    "富士": ["fujifilm", "fuji"],
+    "腾龙": ["tamron"],
+    "大立光": ["largan"],
+    "奥林巴斯": ["olympus", "zuiko"],
+    "鱼眼": ["fisheye"],
+    "人像": ["portrait"],
+    "微距": ["macro", "micro"],
+    "超广角": ["ultrawide", "ultra wide", "ultra-wide"],
+    "广角": ["wide"],
+    "长焦": ["tele"],
+    "远摄": ["tele"],
+    "变焦": ["zoom"],
+    "定焦": ["fixed_focal_length", "prime"],
+    "饼干": ["pancake"],
+    "全画幅": ["full-frame", "full_frame"],
+    "半画幅": ["aps-c", "aps_c"],
+    "一英寸": ["one_inch", "1-inch"],
+    "显微": ["microscope", "microscopy"],
+    "内窥": ["endoscop"],
+    "望远": ["telescop", "astronomy"],
+    "目镜": ["eyepiece"],
+    "投影": ["projection"],
+    "机器视觉": ["machine_vision", "machine vision"],
+    "手机": ["phone", "mobile_imaging", "largan"],
+    "非球面": ["aspher"],
+    "球面": ["spherical"],
+    "双高斯": ["gauss"],
+    "胶合": ["cemented", "achromat"],
+    "消色差": ["achromat"],
+    "红外": ["infrared", "nir", "mwir", "lwir"],
+    "可见光": ["visible"],
+    "宇瞳": ["wo2020213337", "18 mm f/2"],
+}
+
+FIELD_ALIASES = {
+    "efl": "first_order.effective_focal_length_mm",
+    "focal_length": "first_order.effective_focal_length_mm",
+    "focal_length_mm": "first_order.effective_focal_length_mm",
+    "f_number": "aperture.entrance_pupil_f_number",
+    "fno": "aperture.entrance_pupil_f_number",
+    "f/#": "aperture.entrance_pupil_f_number",
+    "stop_diameter": "aperture.stop_opening_diameter_mm",
+    "ttl": "first_order.total_track_mm",
+    "total_track": "first_order.total_track_mm",
+    "bfl": "first_order.back_focal_length_mm",
+    "back_focal_length": "first_order.back_focal_length_mm",
+    "hfov": "field.half_field_deg",
+    "half_field": "field.half_field_deg",
+    "image_circle": "image_format.image_circle_diameter_mm",
+    "wavelength": "spectrum.primary_wavelength_nm",
+    "elements": "design.powered_element_count",
+}
+
+OP_ALIASES = {
+    "<=": "lte",
+    ">=": "gte",
+    "<": "lt",
+    ">": "gt",
+    "==": "eq",
+    "=": "eq",
+    "!=": "ne",
+    "between": "between_inclusive",
+}
+
+def normalize_where(clause: str) -> str:
+    s = clause.strip()
+    m = re.match(r"^([A-Za-z0-9_.#/-]+)\\s*(<=|>=|!=|==|=|<|>)\\s*(.+)$", s)
+    if m:
+        fact, op, val = m.group(1), m.group(2), m.group(3).strip()
+        fact = FIELD_ALIASES.get(fact.lower(), fact)
+        op = OP_ALIASES.get(op, op)
+        return f"{fact} {op} {val}"
+    parts = s.split(None, 2)
+    if len(parts) == 3:
+        fact = FIELD_ALIASES.get(parts[0].lower(), parts[0])
+        op = OP_ALIASES.get(parts[1].lower(), parts[1])
+        return f"{fact} {op} {parts[2]}"
+    return s
+
+def expand_token(tok: str) -> list[str]:
+    low = tok.lower()
+    if low in SYNONYMS:
+        return [low, *SYNONYMS[low]]
+    variants = [low]
+    for zh, en_list in SYNONYMS.items():
+        if zh in low:
+            variants.extend(en_list)
+    mm = re.match(r"^(\\d+(?:\\.\\d+)?)\\s*mm$", low)
+    if mm:
+        num = mm.group(1)
+        variants.extend([f"{num} mm", f"{num}mm", f" {num}."])
+    fn = re.match(r"^f/?(\\d+(?:\\.\\d+)?)$", low)
+    if fn:
+        variants.append(f"f/{fn.group(1)}")
+    return list(dict.fromkeys(variants))
+
+req_dir = pathlib.Path(sys.argv[1])
+payload = json.loads((req_dir / "input.json").read_text(encoding="utf-8"))
+pkg = pathlib.Path(os_optics_lens.__file__).parent
+db_path = pkg / "_data" / "index.sqlite"
+attr_path = pkg / "_data" / "corpus" / "licenses" / "attributions.json"
+attributions = json.loads(attr_path.read_text(encoding="utf-8")) if attr_path.exists() else {}
+
+con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+source_map = {}
+haystacks = {}
+facet_map = {}
+for rpk, val in con.execute("SELECT record_pk, value FROM facets").fetchall():
+    facet_map.setdefault(rpk, []).append(str(val))
+
+total_records = 0
+for rpk, rid, title, fam, sjson in con.execute(
+    "SELECT r.record_pk, r.record_id, r.title, r.family_id, coalesce(s.source_json, '{}') "
+    "FROM records r LEFT JOIN original_sources s ON r.record_pk = s.record_pk"
+).fetchall():
+    total_records += 1
+    try:
+        src = json.loads(sjson)
+    except Exception:
+        src = {}
+    attr_text = attributions.get(rid, {}).get("attribution", "") if isinstance(attributions.get(rid), dict) else ""
+    assignee = src.get("assignee") or ""
+    ref = src.get("reference") or ""
+    if not assignee and "flaresim_nuke" in attr_text:
+        for brand in ["Canon", "Nikon", "Sony", "Sigma", "Zeiss", "Fujifilm", "Tamron", "Olympus"]:
+            if brand.lower() in attr_text.lower() or brand.lower() in title.lower():
+                assignee = f"{brand} (FlareSim)"
+                break
+        if not assignee:
+            assignee = "FlareSim corpus"
+    elif not assignee and "OpenSci" in attr_text:
+        assignee = "OpenSci"
+    elif not assignee and "optiland" in attr_text.lower():
+        assignee = "Optiland"
+    elif not assignee and "LensLibrary" in attr_text:
+        assignee = "LensLibrary"
+    summary_parts = [p for p in [assignee, ref] if p]
+    source_map[rid] = " · ".join(summary_parts) if summary_parts else (src.get("type") or "")
+    hay = " ".join([
+        rid, title or "", fam or "", assignee, ref,
+        str(src.get("title") or ""), str(src.get("locator") or ""),
+        attr_text, " ".join(facet_map.get(rpk, []))
+    ]).lower()
+    haystacks[rid] = hay
+
+snapshot_id = dict(con.execute("SELECT key, value FROM meta").fetchall()).get("snapshot_id", "")
+con.close()
+
+query_text = (payload.get("query") or "").strip()
+matched_ids = None
+if query_text:
+    raw_tokens = [t for t in query_text.split() if t][:8]
+    expanded = [expand_token(t) for t in raw_tokens]
+    matched_ids = [
+        rid for rid, hay in haystacks.items()
+        if all(any(v in hay for v in group) for group in expanded)
+    ]
+    if not matched_ids:
+        empty = {
+            "ok": True,
+            "snapshot": {"id": snapshot_id, "records": total_records},
+            "result": {
+                "mode": "starting_point",
+                "total": {
+                    "evaluated": 0, "MATCH": 0, "UNCONFIRMED": 0, "DOES_NOT_MATCH": 0,
+                    "excluded": {"filters": total_records, "missing_fact": 0, "out_of_range": 0, "hard_shortfall": 0, "outcome": 0},
+                    "listed": 0,
+                },
+                "candidates": [],
+                "page": {"limit": 20, "offset": 0, "returned": 0, "next_cursor": None},
+            },
+            "bounds": {"max_output_bytes": 262144, "output_bytes": 0, "truncated": False},
+        }
+        print(json.dumps(empty))
+        sys.exit(0)
+
+filters_list = payload.get("filters") or []
+where_list = [normalize_where(w) for w in (payload.get("where") or [])]
+ranges_list = payload.get("ranges") or []
+target_efl = payload.get("targetEfl")
+sort_order = payload.get("sort") or "relevance"
+include_unconfirmed = bool(payload.get("includeUnconfirmed", False))
+cursor = payload.get("cursor") or None
+
+range_flags = []
+for r in ranges_list:
+    lo = "" if r.get("min") is None else str(r["min"])
+    hi = "" if r.get("max") is None else str(r["max"])
+    range_flags.append(f"{r['fact']}={lo}:{hi}")
+
+mode = "starting_point" if (targets_flag_needed := (isinstance(target_efl, dict) and target_efl.get("value") is not None) or not where_list) else "specification"
+explain_argv = ["search", "--explain-request", "--mode", mode]
+for f in filters_list:
+    explain_argv.extend(["--filter", f])
+for rf in range_flags:
+    explain_argv.extend(["--range", rf])
+for w in where_list:
+    explain_argv.extend(["--where", w])
+if isinstance(target_efl, dict) and target_efl.get("value") is not None:
+    t_str = f"first_order.effective_focal_length_mm={target_efl['value']}"
+    if target_efl.get("tolerance") is not None:
+        t_str += f"~{target_efl['tolerance']}"
+    explain_argv.extend(["--target", t_str])
+
+sort_map = {
+    "efl_asc": "first_order.effective_focal_length_mm:asc",
+    "efl_desc": "first_order.effective_focal_length_mm:desc",
+    "fnum_asc": "aperture.entrance_pupil_f_number:asc",
+    "ttl_asc": "first_order.total_track_mm:asc",
+}
+if sort_order in sort_map:
+    explain_argv.extend(["--prefer", sort_map[sort_order]])
+
+exp_out = io.StringIO()
+exp_err = io.StringIO()
+exp_code = 0
+with contextlib.redirect_stdout(exp_out), contextlib.redirect_stderr(exp_err):
+    try:
+        exp_code = cli.main(explain_argv)
+    except SystemExit as e:
+        exp_code = int(e.code) if isinstance(e.code, int) else 1
+
+if exp_code != 0:
+    if exp_out.getvalue().strip():
+        print(exp_out.getvalue().strip())
+    if exp_err.getvalue():
+        sys.stderr.write(exp_err.getvalue())
+    sys.exit(exp_code)
+
+explained = json.loads(exp_out.getvalue())
+req_doc = explained["result"]["normalized"]
+if mode != "starting_point":
+    req_doc.pop("hard_shortfall", None)
+    req_doc.pop("targets", None)
+elif not req_doc.get("targets"):
+    req_doc.pop("targets", None)
+if not req_doc.get("preferences"):
+    req_doc.pop("preferences", None)
+if matched_ids is not None:
+    req_doc.setdefault("filters", {})["record_ids"] = matched_ids
+req_doc["include"] = ["MATCH", "UNCONFIRMED"] if include_unconfirmed else ["MATCH"]
+req_doc["fields"] = [
+    "first_order.effective_focal_length_mm",
+    "aperture.entrance_pupil_f_number",
+    "aperture.stop_opening_diameter_mm",
+    "first_order.total_track_mm",
+    "first_order.back_focal_length_mm",
+    "spectrum.primary_wavelength_nm",
+]
+req_doc["detail"] = "full" if where_list else "compact"
+req_doc["limit"] = 20
+req_doc["cursor"] = cursor
+req_doc["max_output_bytes"] = 262144
+
+req_file = req_dir / "request.json"
+req_file.write_text(json.dumps(req_doc), encoding="utf-8")
+out_buf = io.StringIO()
+err_buf = io.StringIO()
+code = 0
+with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+    try:
+        code = cli.main(["search", "--request", str(req_file)])
+    except SystemExit as e:
+        code = int(e.code) if isinstance(e.code, int) else 1
+
+raw_out = out_buf.getvalue().strip()
+if code == 0 and raw_out:
+    try:
+        parsed = json.loads(raw_out)
+        if parsed.get("ok") and isinstance(parsed.get("result", {}).get("candidates"), list):
+            for c in parsed["result"]["candidates"]:
+                rid = c.get("record_id")
+                if rid and rid in source_map and source_map[rid]:
+                    c["source_summary"] = source_map[rid]
+            raw_out = json.dumps(parsed)
+    except Exception:
+        pass
+if raw_out:
+    print(raw_out)
+if err_buf.getvalue():
+    sys.stderr.write(err_buf.getvalue())
+sys.exit(code)
+`
+
 export class Interop {
  private previews=new Map<string,Staged>()
  constructor(readonly engine:Engine){}
@@ -15,15 +345,29 @@ export class Interop {
   const r=await execute(this.engine.python,['-I','-m',module,...args],cwd,runtimeEnvironment(this.engine.root))
   if(r.truncated)throw new Error('Upstream output exceeded its bound; not accepted.')
   let value:any;try{value=JSON.parse(r.stdout)}catch{throw new Error(`Upstream returned no JSON audit: ${r.stderr.slice(0,1500)}`)}
-  if((r.exitCode!==0&&!allowRefused)||value.ok===false)throw new Error(`Upstream refused: ${JSON.stringify(value).slice(0,4000)}`)
+  if((r.exitCode!==0&&!allowRefused)||value.ok===false)throw new Error(formatUpstreamError(value))
   return value
  }
  async discover(){return {info:await this.command('os_optics_lens',['info']),facets:await this.command('os_optics_lens',['facets']),fields:await this.command('os_optics_lens',['fields','--limit','100']),cases:await this.command('os_optics_kit',['cases','list'])}}
- async search(input:unknown){const v=validateInterop(input);if(v.kind!=='search')throw new Error('Expected search.');return this.command('os_optics_lens',['search','--mode',v.where.length?'specification':'starting_point','--include','MATCH,UNCONFIRMED','--detail','full','--limit','20','--max-output-bytes','262144',...v.filters.flatMap(s=>['--filter',s]),...v.where.flatMap(s=>['--where',s])])}
- private async packagePath(module:string){
-  const r=await execute(this.engine.python,['-I','-c',`import ${module},pathlib; print(pathlib.Path(${module}.__file__).parent)`],this.engine.root,runtimeEnvironment(this.engine.root))
+ async search(input:unknown){
+  const v=validateInterop(input)
+  if(v.kind!=='search')throw new Error('Expected search.')
+  const stageDir=await this.stage()
+  try{
+   await writeFile(join(stageDir,'input.json'),JSON.stringify(v as LensSearchRequest),'utf8')
+   const r=await execute(this.engine.python,['-I','-c',LENS_SEARCH_SCRIPT,stageDir],this.engine.root,runtimeEnvironment(this.engine.root))
+   if(r.truncated)throw new Error('Upstream output exceeded its bound; not accepted.')
+   let value:any;try{value=JSON.parse(r.stdout)}catch{throw new Error(`Upstream returned no JSON audit: ${r.stderr.slice(0,1500)}`)}
+   if(r.exitCode!==0||value.ok===false)throw new Error(formatUpstreamError(value))
+   return value
+  }finally{await rm(stageDir,{recursive:true,force:true}).catch(()=>{})}
+ }
+ private async packageMetadata(distName:string,moduleName:string):Promise<{path:string;version:string;license:string}>{
+  const r=await execute(this.engine.python,['-I','-c',PACKAGE_META_SCRIPT,distName,moduleName],this.engine.root,runtimeEnvironment(this.engine.root))
   if(r.exitCode!==0||r.truncated)throw new Error('Installed resource package unavailable.')
-  return r.stdout.trim()
+  const parsed=JSON.parse(r.stdout) as {path:string;version:string;license:string}
+  if(!parsed.path||!parsed.version)throw new Error('Installed resource package metadata incomplete.')
+  return parsed
  }
  private async remember(directory:string,project:string,kind:ResourcePreview['kind'],details:unknown,notices:unknown){
   const bytes=await readFile(project),native=inspectBytes(bytes)
@@ -39,13 +383,14 @@ export class Interop {
   const directory=await this.stage(),project=join(directory,'project.json')
   await this.command('os_optics_lens',['project',id,'--revision',String(details.result.revision),'--out',project])
   if(sha256(await readFile(project))!==details.result.native_project.sha256)throw new Error('Lens native handoff hash mismatch.')
-  const corpus=join(await this.packagePath('os_optics_lens'),'_data/corpus')
+  const lensPkg=await this.packageMetadata('os-optics-lens','os_optics_lens')
+  const corpus=join(lensPkg.path,'_data/corpus')
   const attributions=JSON.parse(await readFile(join(corpus,'licenses/attributions.json'),'utf8')),attribution=attributions[id]
   if(!attribution||!Array.isArray(attribution.notice_paths))throw new Error('Record attribution unavailable; copy refused.')
   const notices=[]
   for(const path of attribution.notice_paths){const file=await safeResourcePath(corpus,path);notices.push({path,text:await readFile(file,'utf8')})}
   const record=JSON.parse(await readFile(await safeResourcePath(corpus,`records/${id.slice(5,7)}/${id}/record.json`),'utf8'))
-  return this.remember(directory,project,'lens',details,{package:'os-optics-lens',version:'0.4.0',snapshot:details.snapshot,record,attribution,notices})
+  return this.remember(directory,project,'lens',details,{package:'os-optics-lens',version:lensPkg.version,snapshot:details.snapshot,record,attribution,notices})
  }
  async case(id:string){
   validateInterop({kind:'case',id})
@@ -60,9 +405,9 @@ export class Interop {
   if(shown.exitCode!==0||shown.truncated)throw new Error('Case provenance unavailable.')
   const caseRoot=dirname(project),files:Record<string,string>={}
   for(const name of entry.files.filter((p:string)=>/\.(md|json|csv|txt)$/i.test(p))){const path=await safeResourcePath(caseRoot,name),s=await lstat(path);if(s.size>1024*1024)throw new Error('Case evidence too large.');files[name]=await readFile(path,'utf8')}
-  const kit=await this.packagePath('os_optics_kit')
-  const license=await readFile(join(kit,'..','os_optics_kit-0.10.0.dist-info/licenses/LICENSE'),'utf8')
-  return this.remember(directory,project,'case',{entry,description:shown.stdout,parameters:JSON.parse(await readFile(project,'utf8'))},{package:'os-optics-kit',version:'0.10.0',entry,license,files,warning:'Scripts are not executed or published. Missing FILE resources require separate explicit import.'})
+  const kitPkg=await this.packageMetadata('os-optics-kit','os_optics_kit')
+  if(!kitPkg.license)throw new Error('Installed Kit license metadata unavailable.')
+  return this.remember(directory,project,'case',{entry,description:shown.stdout,parameters:JSON.parse(await readFile(project,'utf8'))},{package:'os-optics-kit',version:kitPkg.version,entry,license:kitPkg.license,files,warning:'Scripts are not executed or published. Missing FILE resources require separate explicit import.'})
  }
  async importPrescription(source:string){
   if(!['.zmx','.seq','.len'].includes(extname(source).toLowerCase()))throw new Error('Select a ZMX, SEQ or LEN prescription.')
@@ -84,7 +429,7 @@ export class Interop {
   inspectBytes(bytes)
   await safeResourcePath(dirname(destination),basename(destination))
   const destinations=[`${destination}.notices.json`,destination]
-  for(const path of destinations){try{await lstat(path);throw new Error('JSON copy and notices require new destinations.')}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}}
+  for(const path of destinations){try{await lstat(path);throw Object.assign(new Error('JSON copy and notices require new destinations.'),{code:'EEXIST'})}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}}
   const directory=await mkdtemp(join(dirname(destination),'.rimeoptics-preview-')),created:{source:string;destination:string}[]=[]
   try{
    await writeFile(join(directory,'project.json'),bytes,{flag:'wx'})
@@ -111,6 +456,7 @@ export class Interop {
   // New JSON + immutable origin sidecar, no overwrite. Hard links publish fully written
   // same-volume staging files exclusively; rollback removes only our newly linked files.
   await safeResourcePath(dirname(destination),basename(destination))
+  for(const path of [`${destination}.notices.json`,destination]){try{await lstat(path);throw Object.assign(new Error('JSON copy and notices require new destinations.'),{code:'EEXIST'})}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}}
   const directory=await mkdtemp(join(dirname(destination),'.rimeoptics-handoff-')),created:string[]=[]
   try{
    await writeFile(join(directory,'project.json'),bytes,{flag:'wx'})
@@ -122,7 +468,7 @@ export class Interop {
  async exportProject(project:string,bytes:Buffer,destination:string,format:'zmx'|'manufacturing',configuration:string|null){
   validateInterop({kind:'export',format,configuration})
   await safeResourcePath(dirname(destination),basename(destination))
-  try{await lstat(destination);throw new Error('Export requires a NEW directory.')}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
+  try{await lstat(destination);throw Object.assign(new Error('Export requires a NEW directory.'),{code:'EEXIST'})}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
   const stage=await mkdtemp(join(dirname(destination),'.rimeoptics-export-'))
   try{
    const input=join(stage,'input.json');await writeFile(input,bytes,{flag:'wx'})

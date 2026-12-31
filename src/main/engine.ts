@@ -252,11 +252,11 @@ export class Engine {
     const status = await this.updates()
     return { ...status, rollback: await this.state.rollbackTarget() }
   }
-  async prepareCatalog(): Promise<CommandRecord[]> {
+  async prepareCatalog(progress?: (text: string) => void): Promise<CommandRecord[]> {
     // Only explicit Create calls this; checks and calculations never sync implicitly.
-    const status = await this.command(['catalog', 'status'], this.root)
+    const status = await this.command(['catalog', 'status'], this.root, progress)
     if (!status.truncated && JSON.parse(status.stdout).available && status.exitCode === 0) return [status]
-    const sync = await this.command(['catalog', 'sync'], this.root)
+    const sync = await this.command(['catalog', 'sync'], this.root, progress)
     if (sync.exitCode !== 0 || sync.truncated) throw new Error('Private catalog preparation failed. Create can download the official catalog; check network and retry.')
     return [status, sync]
   }

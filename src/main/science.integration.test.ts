@@ -1,13 +1,16 @@
 import { expect, it } from 'vitest'
+import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { Engine } from './engine'
 import { Workspace } from './workspace'
 import { ProjectStore } from './project-store'
-it('real private Engine scene, monitors, wavefront, readings and checked sensor request',async()=> {
+const runtimeCwd = existsSync(resolve('.runtime/venv/Scripts/python.exe')) ? process.cwd() : existsSync(resolve('../../.runtime/venv/Scripts/python.exe')) ? resolve('../..') : process.cwd()
+const available = existsSync(join(runtimeCwd, '.runtime/venv/Scripts/python.exe'))
+it.skipIf(!available)('real private Engine scene, monitors, wavefront, readings and checked sensor request',async()=> {
  const cwd=process.cwd(),root=join(cwd,'.thinkrail/context/_science-validation',String(Date.now()))
  await mkdir(root,{recursive:true})
- const workspace=new Workspace(new ProjectStore(),new Engine(process.execPath,root,true,cwd))
+ const workspace=new Workspace(new ProjectStore(),new Engine(process.execPath,cwd,true,runtimeCwd))
  await workspace.create(join(root,'中文 optical.json'))
  const report=await workspace.run(), taskId=report.taskId
  expect((report.science['optical_scene.json'] as any).beam_paths[0].chief_ray.points_mm.length).toBeGreaterThan(2)

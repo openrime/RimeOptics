@@ -9,16 +9,49 @@ import { readNotices, sha256 } from './resource-notices'
 import { ProjectStore } from './project-store'
 import { exportPortable, validatePortable } from './portable-project'
 it('refuses renderer paths, commands, unknown keys and invalid IDs',()=>{
- for(const v of [{kind:'import',path:'x'},{kind:'case',id:'../evil'},{kind:'export',format:'cmd',configuration:null},{kind:'search',filters:['--index evil'],where:[]},{kind:'copy',token:'x'},{kind:'discover',command:'evil'}])expect(()=>validateInterop(v)).toThrow()
+ for(const v of [
+  {kind:'import',path:'x'},
+  {kind:'case',id:'../evil'},
+  {kind:'export',format:'cmd',configuration:null},
+  {kind:'search',filters:['--index evil'],where:[]},
+  {kind:'search',filters:[],where:[],evil:true},
+  {kind:'search',filters:[],where:[],ranges:[{fact:'evil.fact',min:1}]},
+  {kind:'search',filters:[],where:[],ranges:[{fact:'first_order.effective_focal_length_mm',min:50,max:10}]},
+  {kind:'copy',token:'x'},
+  {kind:'saveNative',token:'x'},
+  {kind:'discover',command:'evil'}
+ ])expect(()=>validateInterop(v)).toThrow()
 })
-const available=existsSync(resolve('.runtime/venv/Scripts/python.exe'))
-it.skipIf(!available)('installed wheel index, exact handoff, case copy, notices SaveAs/portable and audited ZMX roundtrip/refusal',async()=>{
- const engine=new Engine(process.execPath,'.',true,process.cwd()),interop=new Interop(engine)
+const runtimeCwd=existsSync(resolve('.runtime/venv/Scripts/python.exe'))?process.cwd():existsSync(resolve('../../.runtime/venv/Scripts/python.exe'))?resolve('../..'):process.cwd()
+const available=existsSync(join(runtimeCwd,'.runtime/venv/Scripts/python.exe'))
+it.skipIf(!available)('installed wheel index, keyword/range/shorthand search, exact handoff, case copy, notices SaveAs/portable and audited ZMX roundtrip/refusal',async()=>{
+ const engine=new Engine(process.execPath,process.cwd(),true,runtimeCwd),interop=new Interop(engine)
  const root=resolve('.thinkrail/context/_interop-validation',String(Date.now()));await mkdir(root,{recursive:true})
  await engine.doctor()
  const discovery=await interop.discover();expect(discovery.info.ok).toBe(true);expect(discovery.cases.cases.length).toBeGreaterThan(0)
  const search=await interop.search({kind:'search',filters:['design_type=camera_lens'],where:['first_order.effective_focal_length_mm gte 10']})
  expect(search.ok).toBe(true);expect(search.result.candidates.length).toBeGreaterThan(0)
+ // Natural keyword search + numeric range + target focal length + shorthand <= operator + default UNCONFIRMED exclusion
+ const keywordSearch=await interop.search({
+  kind:'search',
+  filters:[],
+  where:['f_number <= 3.5'],
+  query:'Sonnar',
+  ranges:[{fact:'first_order.effective_focal_length_mm',min:50,max:110}],
+  targetEfl:{value:85,tolerance:15},
+  sort:'efl_asc',
+  includeUnconfirmed:false
+ })
+ expect(keywordSearch.ok).toBe(true)
+ expect(keywordSearch.result.candidates.length).toBeGreaterThan(0)
+ expect(keywordSearch.result.candidates.every((c:any)=>c.outcome==='MATCH'&&/sonnar/i.test(c.title))).toBe(true)
+ // Bilingual Chinese keyword search (鱼眼 -> fisheye)
+ const zhSearch=await interop.search({kind:'search',filters:[],where:[],query:'鱼眼'})
+ expect(zhSearch.ok).toBe(true);expect(zhSearch.result.candidates.some((c:any)=>/fisheye/i.test(c.title))).toBe(true)
+ // Sparse field without includeUnconfirmed returns only real MATCHes, never false-positive UNCONFIRMED lenses
+ const sparseStrict=await interop.search({kind:'search',filters:['design_type=camera_lens'],where:['field.half_field_deg >= 30'],includeUnconfirmed:false})
+ expect(sparseStrict.ok).toBe(true)
+ expect(sparseStrict.result.candidates.every((c:any)=>c.outcome==='MATCH')).toBe(true)
  const candidate=search.result.candidates[0],preview=await interop.lens(candidate.record_id,candidate.configuration_id)
  expect(preview.kind).toBe('lens');expect(sha256(Buffer.from(preview.native))).toBe(preview.sha256)
  const target=join(root,'lens.json')

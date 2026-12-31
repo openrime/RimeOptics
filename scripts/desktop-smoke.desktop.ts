@@ -98,9 +98,11 @@ test('native Electron window, secure bridge, real Engine and preserved source', 
       assert.match(await window.locator('.runtime pre').innerText(), /0\.19\.0/)
       await window.getByRole('button', { name: '设计', exact: true }).click()
     })
-    await check('create beam_expander through UI and native save-dialog stub', async () => {
+    await check('create beam_expander through UI wizard and native save-dialog stub', async () => {
       await application!.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, project)
       await window.locator('.toolbar').getByRole('button', { name: '新建', exact: true }).click()
+      await window.getByRole('dialog').waitFor()
+      await window.getByRole('dialog').getByRole('button', { name: '选择保存位置并创建…', exact: true }).click()
       await window.getByRole('heading', { name: '原生组件', exact: true }).waitFor()
       await window.getByRole('spinbutton', { name: 'L2 X mm', exact: true }).waitFor()
       assert.ok(JSON.parse(await readFile(project, 'utf8')).components.some((c: { instance_id: string }) => c.instance_id === 'L2'))
@@ -322,8 +324,8 @@ test('native Electron window, secure bridge, real Engine and preserved source', 
     await check('Resources UI real Lens search, inspect and explicit new-project copy with notices', async()=>{
       await window.getByRole('button',{name:'资源',exact:true}).click()
       const activeBeforeSearch=await readFile(unknown)
-      await window.getByRole('button',{name:'加载索引、字段与案例',exact:true}).click()
       await window.getByRole('combobox',{name:'Kit 案例',exact:true}).locator('option[value="achromatic-imaging"]').waitFor({state:'attached'})
+      await window.locator('.advanced-criteria > summary').click()
       await window.getByRole('textbox',{name:'Lens 分类过滤',exact:true}).fill('design_type=camera_lens')
       await window.getByRole('textbox',{name:'Lens 字段条件',exact:true}).fill('first_order.effective_focal_length_mm gte 10')
       await window.getByRole('button',{name:'搜索 Lens',exact:true}).click()
