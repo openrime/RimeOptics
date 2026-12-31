@@ -20,7 +20,7 @@ test('development CSS injection uses CSP nonce and survives reload', { timeout: 
     app = await _electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: [root, `--user-data-dir=${profile}`], cwd: root, env: { ...env, ELECTRON_RENDERER_URL: server.resolvedUrls!.local[0] } })
     const page = await app.firstWindow()
     for (let pass = 0; pass < 2; pass++) {
-      await page.getByRole('heading', { name: 'Native components', exact: true }).waitFor()
+      await page.getByRole('heading', { name: '原生组件', exact: true }).waitFor()
       await page.waitForFunction(() => getComputedStyle(document.querySelector('.app')!).display === 'flex')
       const state = await page.evaluate(() => {
         const style = document.querySelector<HTMLStyleElement>('style[data-vite-dev-id]')

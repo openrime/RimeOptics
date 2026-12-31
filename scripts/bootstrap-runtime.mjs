@@ -27,8 +27,8 @@ if (createHash('sha256').update(archive).digest('hex') !== sha256) throw new Err
 const zip = join(scratch, 'uv.zip'), expanded = join(scratch, 'expanded')
 await writeFile(zip, archive)
 const quote = value => `'${value.replaceAll("'", "''")}'`
-const extraction = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Expand-Archive -LiteralPath ${quote(zip)} -DestinationPath ${quote(expanded)} -ErrorAction Stop`], { encoding: 'utf8', windowsHide: true })
-if (extraction.status !== 0) throw new Error(`Expand-Archive failed: ${extraction.stderr || extraction.error}`)
+const extraction = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${quote(zip)}, ${quote(expanded)})`], { encoding: 'utf8', windowsHide: true })
+if (extraction.status !== 0) throw new Error(`ZIP extraction failed: ${extraction.stderr || extraction.error}`)
 const executable = join(expanded, 'uv.exe')
 if (!existsSync(executable)) throw new Error('Official archive is missing uv.exe')
 const identity = spawnSync(executable, ['--version'], { encoding: 'utf8', windowsHide: true })
