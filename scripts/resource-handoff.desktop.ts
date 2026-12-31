@@ -26,6 +26,7 @@ test('search Lens, inspect native JSON, save a copy, and copy/open without path 
     assert.ok((await readFile(dragProject).catch(()=>null)),`New sensor project was not created. status=${await page.locator('footer.status').innerText()} errors=${errors.join(' | ')}`)
     await page.getByRole('button',{name:'▶ 计算',exact:true}).click()
     await page.locator('footer.status [role="status"]').filter({hasText:'计算已返回'}).waitFor({timeout:120_000})
+    await page.locator('.workspace-tabs').getByRole('tab',{name:'光路',exact:true}).click()
     await page.getByLabel('光路投影').selectOption('XY')
     const layout=page.locator('.optics-svg'),bounds=await layout.boundingBox();assert.ok(bounds)
     await page.mouse.move(bounds.x+bounds.width*.35,bounds.y+bounds.height*.5);await page.mouse.down()
