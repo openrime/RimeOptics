@@ -1,0 +1,287 @@
+import { Optimization } from './optimization'
+import { validateOptimizeRequest } from '../shared/optimization'
+import { Interop } from './interop'
+import { validateInterop } from '../shared/interop'
+import { app, BrowserWindow, dialog, ipcMain, Menu, session } from 'electron'
+import { writeFile } from 'node:fs/promises'
+import { analysisSvg } from './science-export'
+import { join, dirname, basename } from 'node:path'
+import { exportPortable, validatePortable, validateSaveAsManifest, saveAsWithResources } from './portable-project'
+import { resourceReferences, importDeclaredResource, inspectResources } from './project-resources'
+import { pathToFileURL } from 'node:url'
+import { channels, type ProjectResult } from '../shared/contracts'
+import { ProjectStore } from './project-store'
+import { isTrustedInvocation } from './security'
+import { Engine } from './engine'
+import { Workspace } from './workspace'
+import { validateEdit } from './native-edit'
+import { OperationHistory } from './operation-history'
+import { atomicWrite } from './project-store'
+import { isLocale, type Locale } from '../shared/i18n'
+import { readFile, mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { nativeText, createLocalePersistence } from './native-i18n'
+let operations: OperationHistory
+let workspace: Workspace
+
+let window: BrowserWindow | null = null
+let busy = false
+const store = new ProjectStore()
+let appUrl = ''
+let locale: Locale = 'zh-CN'
+const localeFile = join(app.getPath('userData'), 'preferences.json')
+async function persistLocale(value: Locale): Promise<void> {
+  await mkdir(dirname(localeFile), { recursive: true })
+  await atomicWrite(localeFile, Buffer.from(JSON.stringify({ locale: value })))
+}
+const persistLocaleOrdered = createLocalePersistence(persistLocale)
+const t = (key: Parameters<typeof nativeText>[1], values?: Record<string, string>) => nativeText(locale, key, values)
+async function loadLocale(): Promise<Locale> {
+  try { const value = JSON.parse(await readFile(localeFile, 'utf8')).locale; return isLocale(value) ? value : 'zh-CN' } catch { return 'zh-CN' }
+}
+type Action = 'create' | 'createImaging' | 'open' | 'save' | 'saveAs' | 'exportPortable' | 'importPortable'
+const run = (action: Action) => { void perform(action).then(result => { if (window && !window.isDestroyed()) window.webContents.send(channels.changed, result) }) }
+async function perform(action: Action): Promise<ProjectResult> {
+  if (!window || busy) return { status: 'error', message: t('error.busyFile') }
+  busy = true
+  try {
+    if(action==='importPortable') {
+      const chosen=await dialog.showOpenDialog(window,{title:t('dialog.importPortable'),properties:['openDirectory']})
+      if(chosen.canceled||!chosen.filePaths[0])return {status:'cancelled'}
+      return {status:'ok',project:await store.load(await validatePortable(chosen.filePaths[0])),action:'opened'}
+    }
+    if(action==='exportPortable') {
+      if(!store.loaded)throw new Error(t('error.openProject'))
+      const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportPortable'),defaultPath:'project.rimeoptics'})
+      if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
+      const consent=await dialog.showMessageBox(window,{type:'question',buttons:[t('dialog.cancel'),'Copy native JSON, declared resources and run metadata'],defaultId:0,cancelId:0,message:t('dialog.portableQuestion'),detail:t('dialog.portableDetail')})
+      if(consent.response!==1)return {status:'cancelled'}
+      await exportPortable(dirname(store.path!),store.bytes(),chosen.filePath,basename(store.path!))
+      return {status:'ok',project:store.snapshot(),action:'saved'}
+    }
+    if (action === 'create' || action === 'createImaging') {
+      const selected = await dialog.showSaveDialog(window, { title: action === 'createImaging' ? t('dialog.createImaging') : t('dialog.createBeam'), defaultPath: 'project.json', filters: [{ name: t('dialog.nativeProject'), extensions: ['json'] }] })
+      if (selected.canceled || !selected.filePath) return { status: 'cancelled' }
+      return { status: 'ok', project: await workspace.create(selected.filePath, action === 'createImaging'), action: 'opened' }
+    }
+    if (action === 'open') {
+      const selected = await dialog.showOpenDialog(window, {
+        title: t('dialog.openProject'), properties: ['openFile'],
+        filters: [{ name: t('dialog.projectJson'), extensions: ['json'] }]
+      })
+      if (selected.canceled || !selected.filePaths[0]) return { status: 'cancelled' }
+      try { await validateSaveAsManifest(dirname(selected.filePaths[0]),basename(selected.filePaths[0])) } catch(e) {if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
+      return { status: 'ok', project: await store.load(selected.filePaths[0]), action: 'opened' }
+    }
+    if (!store.loaded) return { status: 'error', message: t('error.openProject') }
+    let path: string | undefined
+    if (action === 'saveAs') {
+      const selected = await dialog.showSaveDialog(window, {
+        title: t('dialog.saveProject'), defaultPath: store.path,
+        filters: [{ name: t('dialog.projectJson'), extensions: ['json'] }]
+      })
+      if (selected.canceled || !selected.filePath) return { status: 'cancelled' }
+      path = selected.filePath
+    }
+    if (path && path !== store.path && resourceReferences(store.snapshot().text).length) {
+      const consent = await dialog.showMessageBox(window, { type:'question', buttons:[t('dialog.cancel'),`${t('dialog.copy')} referenced FILE resources`], defaultId:0, cancelId:0, message:t('dialog.copyResources'), detail:t('dialog.copyResourcesDetail') })
+      if (consent.response !== 1) return {status:'cancelled'}
+      const references=resourceReferences(store.snapshot().text)
+      if(references.some(r=>[basename(path!).toLowerCase(),`${basename(path!)}.resources.json`.toLowerCase()].includes(r.name.toLowerCase()))) throw new Error('Project or manifest destination conflicts with a FILE resource name.')
+      const project=await saveAsWithResources(dirname(store.path!),dirname(path),basename(path),store.bytes(),manifest=>{const release=store.prepareSaveAs(path,manifest);return store.save(path,manifest).finally(release)})
+      return {status:'ok',project:project as Awaited<ReturnType<typeof store.save>>,action:'saved'}
+    }
+    return { status: 'ok', project: await store.save(path), action: 'saved' }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    // Filesystem errors contain local paths; do not leak them through IPC.
+    const message = code ? `File operation failed (${code}). Check access permissions and available storage.`
+      : error instanceof Error ? error.message : 'File operation failed.'
+    return { status: 'error', message }
+  } finally { busy = false }
+}
+function createWindow(): void {
+  appUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
+    ? new URL(process.env.ELECTRON_RENDERER_URL).href : pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  window = new BrowserWindow({
+    width: 1440, height: 940, minWidth: 680, minHeight: 600, show: false,
+    backgroundColor: '#101721', title: 'RimeOptics',
+    webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: true,
+      contextIsolation: true, nodeIntegration: false, webSecurity: true }
+  })
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', event => { event.preventDefault() })
+  window.webContents.on('will-attach-webview', event => { event.preventDefault() })
+  window.once('ready-to-show', () => window?.show())
+  window.on('closed', () => { window = null })
+  void window.loadURL(appUrl)
+}
+
+void app.whenReady().then(async () => {
+  locale = await loadLocale()
+  ipcMain.handle(channels.localeGet, event => {
+    if (!window || !isTrustedInvocation(event.sender.id, window.webContents.id, event.senderFrame === window.webContents.mainFrame, event.senderFrame?.url ?? '', appUrl, [])) return 'zh-CN'
+    return locale
+  })
+  ipcMain.handle(channels.localeSet, async (event, ...args: unknown[]) => {
+    if (!window || !isTrustedInvocation(event.sender.id, window.webContents.id, event.senderFrame === window.webContents.mainFrame, event.senderFrame?.url ?? '', appUrl, []) || args.length !== 1 || !isLocale(args[0])) throw new Error(t('error.locale'))
+    const nextLocale = args[0]
+    await persistLocaleOrdered(nextLocale)
+    locale = nextLocale
+    buildMenu()
+    return locale
+  })
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  session.defaultSession.setPermissionCheckHandler(() => false)
+  workspace = new Workspace(store, new Engine(process.execPath, process.resourcesPath, !app.isPackaged, process.cwd(), !app.isPackaged ? process.env.RIMEOPTICS_DEV_RUNTIME : undefined))
+  operations = new OperationHistory(store, workspace.engine)
+  const optimization=new Optimization(workspace)
+  ipcMain.handle(channels.optimize,async(event,...args:unknown[])=>{
+    if(!window||!isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])||args.length!==1)return {status:'error',message:t('error.denied')}
+    if(busy)return {status:'error',code:'BUSY',message:'Another operation is in progress.'}
+    busy=true
+    try{
+      const v=validateOptimizeRequest(args[0])
+      return await operations.run(`optimization:${v.kind}`,async()=>{
+        if(v.kind==='adopt')return {status:'ok' as const,project:await optimization.adopt(v.taskId),action:'saved' as const}
+        if(v.kind==='studyCandidates')return {status:'ok' as const,value:await optimization.studyCandidates(v.candidates,v.targets,v.planOnly)}
+        if(v.kind==='studyRun')return {status:'ok' as const,value:await optimization.studyRun(v.studyId,v.workers,v.resume)}
+        if(v.kind==='studyStatus'||v.kind==='studyAggregate')return {status:'ok' as const,value:await optimization.studyRead(v.studyId,v.kind==='studyStatus'?'status':'aggregate')}
+        return {status:'ok' as const,value:v.kind==='load'?await optimization.load():v.kind==='run'?await optimization.run(v.spec):await optimization.read((v as {kind:'read';taskId:string}).taskId)}
+      },v.kind!=='adopt'&&v.kind!=='read'&&v.kind!=='studyStatus'&&v.kind!=='studyAggregate')
+    }catch(e){return {status:'error',message:e instanceof Error?e.message:'Optimization failed.'}}finally{busy=false}
+  })
+  const interop=new Interop(workspace.engine)
+  ipcMain.handle(channels.interop,async(event,...args:unknown[])=>{
+    if(!window||!isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])||args.length!==1)return {status:'error',message:t('error.denied')}
+    if(busy)return {status:'error',message:'Another operation is in progress.'}
+    busy=true
+    try{
+      const v=validateInterop(args[0])
+      if(v.kind==='discover')return {status:'ok',value:await interop.discover()}
+      if(v.kind==='search')return {status:'ok',value:await interop.search(v)}
+      if(v.kind==='inspect')return {status:'ok',value:await interop.lens(v.id,v.configuration)}
+      if(v.kind==='case')return {status:'ok',value:await interop.case(v.id)}
+      if(v.kind==='import'){
+        const chosen=await dialog.showOpenDialog(window,{title:t('dialog.audit'),properties:['openFile'],filters:[{name:'Sequential prescription subset',extensions:['zmx','seq','len']}]})
+        if(chosen.canceled||!chosen.filePaths[0])return {status:'cancelled'}
+        return {status:'ok',value:await interop.importPrescription(chosen.filePaths[0])}
+      }
+      if(v.kind==='copy'){
+        const preview=interop.get(v.token).preview
+        const consent=await dialog.showMessageBox(window,{type:'warning',buttons:[t('dialog.cancel'),'Accept audit and copy to NEW project'],defaultId:0,cancelId:0,message:t('dialog.auditQuestion'),detail:JSON.stringify(preview.details,null,2).slice(0,12000)+'\nReview the full audit in Resources first. Unknown evidence is UNCONFIRMED. No third-party compatibility claim. The current file is never overwritten.'})
+        if(consent.response!==1)return {status:'cancelled'}
+        const chosen=await dialog.showSaveDialog(window,{title:t('dialog.copyResource'),defaultPath:'resource-project.json',filters:[{name:t('dialog.nativeProject'),extensions:['json']}]})
+        if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
+        const path=await interop.publish(v.token,chosen.filePath)
+        return {status:'ok',project:await store.load(path),action:'opened'}
+      }
+      if(!store.loaded)throw new Error(t('error.openProject'))
+      const doc=JSON.parse(store.snapshot().text)
+      if(v.configuration&&!doc.configurations?.some((c:any)=>c.configuration_id===v.configuration))throw new Error('Unknown native configuration.')
+      const chosen=await dialog.showSaveDialog(window,{title:'Export subset + loss audit to NEW directory',defaultPath:`export-${v.format}`})
+      if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
+      return {status:'ok',value:await interop.exportProject(store.path!,store.bytes(),chosen.filePath,v.format,v.configuration)}
+    }catch(e){return {status:'error',message:e instanceof Error?e.message:'Interop failed.'}}finally{busy=false}
+  })
+  for (const action of ['create', 'createImaging', 'open', 'save', 'saveAs', 'exportPortable', 'importPortable'] as const) {
+    ipcMain.handle(channels[action], (event, ...args: unknown[]) => {
+      if (!window || !isTrustedInvocation(event.sender.id, window.webContents.id,
+        event.senderFrame === window.webContents.mainFrame, event.senderFrame?.url ?? '', appUrl, args)) {
+        return { status: 'error', message: 'File request denied.' } satisfies ProjectResult
+      }
+      return perform(action)
+    })
+  }
+  const trusted=(event: Electron.IpcMainInvokeEvent)=>!!window&&isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])
+  ipcMain.handle(channels.taskList, async (event, ...args: unknown[]) => { if (!trusted(event) || args.length) return {status:'error',message:t('error.denied')}; try { return {status:'ok',value:(await operations.current()).list().map(r=>({...r,cancellable:operations.cancellable(r.id)}))} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Task list failed.'} } })
+  ipcMain.handle(channels.taskGet, async (event, ...args: unknown[]) => { try { if(!trusted(event)||args.length!==1)throw Error(t('error.denied')); return {status:'ok',value:await operations.detail(args[0])} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Invalid task.'} } })
+  ipcMain.handle(channels.taskExport, async (event, ...args: unknown[]) => { try { if(!trusted(event)||args.length!==1)throw Error(t('error.denied')); const id=args[0];if(typeof id!=='string')throw Error('Invalid task id.'); const value=(await operations.current()).exportRecord(id); const chosen=await dialog.showSaveDialog(window!,{title:t('dialog.exportTask'),defaultPath:`task-${id.slice(0,8)}.json`,filters:[{name:'JSON',extensions:['json']}]});if(!chosen.canceled&&chosen.filePath){const {lstat}=await import('node:fs/promises');try{const stat=await lstat(chosen.filePath);if(stat.isSymbolicLink()||!stat.isFile())throw Error(t('dialog.destinationRegular'))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}await atomicWrite(chosen.filePath,Buffer.from(JSON.stringify(value,null,2)))}return {status:'ok',value:{exported:!chosen.canceled}} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Export failed.'} } })
+  ipcMain.handle(channels.taskControl, async (event, ...args: unknown[]) => { if(!trusted(event)||args.length!==1)return {status:'error',message:t('error.denied')};try{return {status:'ok',value:await operations.cancel(args[0])}}catch(e){return {status:'error',message:e instanceof Error?e.message:'Cancellation failed.'}} })
+  for (const action of ['importResource', 'editModel', 'undo', 'redo', 'resources', 'edit', 'analyze', 'run', 'environment', 'setup', 'updates', 'prepareCandidate', 'validateCandidate', 'activateCandidate', 'rollbackEnvironment', 'history', 'pin', 'exportAnalysis'] as const) {
+    ipcMain.handle(channels[action], async (event, ...args: unknown[]) => {
+      const oneArgument = action === 'importResource' || action === 'editModel' || action === 'edit' || action === 'analyze' || action === 'pin' || action === 'exportAnalysis' || action === 'validateCandidate' || action === 'activateCandidate'
+      if (!window || !isTrustedInvocation(event.sender.id, window.webContents.id, event.senderFrame === window.webContents.mainFrame, event.senderFrame?.url ?? '', appUrl, []) || args.length !== (oneArgument ? 1 : 0)) return { status: 'error', message: t('error.denied') }
+      if (busy) return { status: 'error', code: 'BUSY', message: 'Another operation is in progress.' }
+      busy = true
+      const progress = (text: string) => { if (window && !window.isDestroyed()) window.webContents.send(channels.progress, text) }
+      try {
+        if (action === 'history' || action === 'pin') return { status:'ok', value:await workspace.history(action==='pin'?args[0]:undefined) }
+        if (action === 'prepareCandidate') {
+          if (workspace.engine.currentEnvironment()) throw new Error('Candidate preparation is unavailable while an operation is active.')
+          return { status: 'ok', value: await workspace.engine.prepareCandidate(progress) }
+        }
+        if (action === 'validateCandidate') {
+          if (typeof args[0] !== 'string' || !/^[a-f0-9-]{36}$/.test(args[0])) throw new Error('Invalid candidate environment identity.')
+          const manifest = await workspace.engine.state.manifest(workspace.engine.state.candidateRoot(args[0]))
+          if (manifest.state === 'validated' && manifest.switchable) return { status: 'ok', value: manifest }
+          return { status: 'ok', value: await workspace.engine.validateCandidate(args[0], progress) }
+        }
+        if (action === 'activateCandidate') {
+          if (typeof args[0] !== 'string' || !/^[a-f0-9-]{36}$/.test(args[0])) throw new Error('Invalid candidate environment identity.')
+          return { status: 'ok', value: await workspace.engine.activateCandidate(args[0], false) }
+        }
+        if (action === 'rollbackEnvironment') return { status: 'ok', value: await workspace.engine.rollback(false) }
+        if (action === 'exportAnalysis') {
+          const v=args[0] as any
+          if(!v||Object.keys(v).some(k=>!['id','format'].includes(k))||!['json','svg'].includes(v.format)) throw new Error('Invalid export request.')
+          const answer=await workspace.analysisById(v.id)
+          const content=v.format==='json'?JSON.stringify(answer,null,2):analysisSvg(answer)
+          const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportAnalysis'),defaultPath:`analysis-${v.id}.${v.format}`,filters:[{name:'Analysis',extensions:[v.format]}]})
+          if(!chosen.canceled&&chosen.filePath) await writeFile(chosen.filePath,content,'utf8')
+          return {status:'ok',value:{exported:!chosen.canceled}}
+        }
+        if(action==='importResource') {
+          const v=args[0] as any
+          if(!v||Object.keys(v).join()!=='name'||typeof v.name!=='string'||!resourceReferences(store.snapshot().text).some(r=>r.name===v.name))throw new Error('Invalid declared resource mapping.')
+          const chosen=await dialog.showOpenDialog(window,{title:`Select bytes for declared relative resource: ${v.name}`,properties:['openFile']})
+          if(chosen.canceled||!chosen.filePaths[0])return {status:'ok',value:{cancelled:true}}
+          const consent=await dialog.showMessageBox(window,{type:'question',buttons:[t('dialog.cancel'),`Copy/replace declared resource`],defaultId:0,cancelId:0,message:`Copy selected bytes into project-relative ${v.name}?`,detail:'Only a matching declared SHA-256 is accepted. Existing corrupt bytes may be replaced atomically; native references and project JSON stay unchanged.'})
+          if(consent.response!==1)return {status:'ok',value:{cancelled:true}}
+          return {status:'ok',value:await importDeclaredResource(dirname(store.path!),store.snapshot().text,v.name,chosen.filePaths[0])}
+        }
+        if (action === 'resources') return {status:'ok',value:await inspectResources(dirname(store.path!),store.snapshot().text)}
+        if (action === 'undo' || action === 'redo') return {status:'ok',project:await store.travel(action),action:'saved'}
+        if (action === 'editModel') return {status:'ok',project:await workspace.editModel(args[0]),action:'saved'}
+        if (action === 'edit') return { status: 'ok', project: await workspace.edit(validateEdit(args[0])), action: 'saved' }
+        const envAction = action as string
+        const executeAction = async (): Promise<unknown> => {
+          if (envAction === 'analyze') return workspace.analyze(args[0], progress)
+          if (envAction === 'run') return workspace.run(progress)
+          if (envAction === 'setup') return workspace.engine.setup(progress)
+          if (envAction === 'updates') return workspace.engine.updateStatus()
+          if (envAction === 'prepareCandidate') return workspace.engine.prepareCandidate(progress)
+          if (envAction === 'validateCandidate') return workspace.engine.validateCandidate(args[0] as string, progress)
+          if (envAction === 'activateCandidate') return workspace.engine.activateCandidate(args[0] as string, false)
+          if (envAction === 'rollbackEnvironment') return workspace.engine.rollback(false)
+          return workspace.engine.doctor()
+        }
+        const trackedActions = ['run', 'analyze', 'setup', 'prepareCandidate', 'validateCandidate', 'activateCandidate', 'rollbackEnvironment', 'environment']
+        const value = trackedActions.includes(envAction) ? await operations.run(envAction, executeAction, !['activateCandidate', 'rollbackEnvironment', 'environment'].includes(envAction)) : await executeAction()
+        return { status: 'ok', value }
+      } catch (e) { return { status: 'error', message: e instanceof Error ? e.message : 'Operation failed.' } }
+      finally { busy = false }
+    })
+  }
+  buildMenu()
+  createWindow()
+  app.on('activate', () => { if (!window) createWindow() })
+})
+function buildMenu(): void {
+  const english = locale === 'en'
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { label: english ? 'File' : '文件', submenu: [
+      { label: english ? 'New sensor imaging example…' : '新建 Sensor 成像示例…', click: () => run('createImaging') },
+      { label: english ? 'New beam expander…' : '新建扩束器…', accelerator: 'CmdOrCtrl+N', click: () => run('create') },
+      { label: english ? 'Open Project…' : '打开项目…', accelerator: 'CmdOrCtrl+O', click: () => run('open') },
+      { label: english ? 'Save' : '保存', accelerator: 'CmdOrCtrl+S', click: () => run('save') },
+      { label:english ? 'Export portable directory…' : '导出便携目录…',click:()=>run('exportPortable') },
+      { label:english ? 'Import/open portable directory…' : '导入/打开便携目录…',click:()=>run('importPortable') },
+      { label: english ? 'Save As…' : '另存为…', accelerator: 'CmdOrCtrl+Shift+S', click: () => run('saveAs') },
+      { type: 'separator' }, { label: t('menu.quit'), role: 'quit' }
+    ] },
+    { label: t('menu.view'), submenu: [{ label: locale === 'en' ? 'Reset Zoom' : '重置缩放', role: 'resetZoom' }, { label: locale === 'en' ? 'Zoom In' : '放大', role: 'zoomIn' }, { label: locale === 'en' ? 'Zoom Out' : '缩小', role: 'zoomOut' },
+      { type: 'separator' }, { label: locale === 'en' ? 'Toggle Full Screen' : '切换全屏', role: 'togglefullscreen' }] }
+  ]))
+}
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })

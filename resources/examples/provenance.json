@@ -1,0 +1,10 @@
+{
+  "sensor-imaging.json": {
+    "source": "https://github.com/JunLin615/os-optics/blob/edf7a9e28d51be02d736c5dc08bbd1c3da8c2996/examples/sensor_imaging/project.json",
+    "commit": "edf7a9e28d51be02d736c5dc08bbd1c3da8c2996",
+    "license": "MIT",
+    "notice": "LICENSE-os-optics",
+    "changes": "None. Native Project 2.0 example copied byte-for-byte.",
+    "scope": "Public synthetic doublet and polymer asphere test objective, not a manufactured or certified product. Axial alignment source is not used by sensor-imaging."
+  }
+}

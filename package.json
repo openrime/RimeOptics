@@ -1,0 +1,48 @@
+{
+  "name": "rimeoptics",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Windows-first native Project inspection workspace",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "npm run typecheck && electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:shell": "npm run build && tsx --test scripts/shell-smoke.desktop.ts",
+    "test:i18n": "npm run build && tsx --test scripts/i18n.desktop.ts",
+    "test:dev-style": "npm run build && tsx --test scripts/dev-style.desktop.ts",
+    "test:desktop": "npm run build && tsx --test scripts/desktop-smoke.desktop.ts",
+    "runtime:bootstrap": "node scripts/bootstrap-runtime.mjs",
+    "runtime:validate": "tsx scripts/validate-runtime.ts",
+    "dist:win": "npm run build && electron-builder --win portable --x64"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "build": {
+    "appId": "org.rimeoptics.desktop",
+    "productName": "RimeOptics",
+    "directories": { "output": "release" },
+    "files": ["out/**/*", "package.json"],
+    "extraResources": [{ "from": "resources", "to": "resources" }],
+    "asar": true,
+    "win": { "target": [{ "target": "portable", "arch": ["x64"] }], "signAndEditExecutable": false },
+    "portable": { "artifactName": "RimeOptics-${version}-win-x64-portable.exe" }
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "electron": "45.8.3",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "6.0.0",
+    "playwright": "^1.66.1",
+    "tsx": "^4.23.18",
+    "typescript": "^5.9.3",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  }
+}

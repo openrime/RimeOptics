@@ -1,0 +1,141 @@
+import { ResourcePanel } from './resource-panel'
+import { StrictMode, useEffect, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import type { ProjectBridge, ProjectResult, ProjectSnapshot } from '../shared/contracts'
+import './style.css'
+import { I18nProvider, useI18n } from './i18n'
+import type { Locale } from '../shared/i18n'
+import { OpticalLayout, ScienceAnalysis } from './science-view'
+import { projectPoses } from './pose-projection'
+import { ModelEditor } from './model-editor'
+import { OptimizationPanel } from './optimization-panel'
+import type { ModelEdit } from '../shared/model-editor'
+declare global { interface Window { project?: ProjectBridge } }
+function App() {
+  return <I18nProvider bridge={window.project}><WorkspaceApp /></I18nProvider>
+}
+function WorkspaceApp() {
+  const { locale, setLocale, t } = useI18n()
+  const [theme, setTheme] = useState(() => { try { return localStorage.getItem('rimeoptics.theme') ?? 'dark' } catch { return 'dark' } })
+  const [project, setProject] = useState<ProjectSnapshot | null>(null)
+  const [tab, setTab] = useState('workspace')
+
+  const [selected, setSelected] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [logs, setLogs] = useState<string[]>([])
+  const [environment, setEnvironment] = useState<unknown>(null)
+  const [result, setResult] = useState<any>(null)
+  const [panels, setPanels] = useState(false)
+  const [resources,setResources] = useState<any[]>([])
+  const doc = project ? JSON.parse(project.text) : null
+  const fields = doc && typeof doc === 'object' ? Object.entries(doc) : []
+  const navigation: [string, string][] = [['workspace',t('nav.workspace')],['resources',t('nav.resources')],['optimization',t('nav.optimization')],['source',t('nav.source')],['environment',t('nav.environment')],['updates',t('nav.updates')],['tasks',t('nav.tasks')]]
+  const currentComponent = doc?.components?.find((component: any) => component.instance_id === selected)
+  const currentObservation = doc?.observations?.find((observation: any) => observation.observation_id === selected)
+  const currentModel = currentComponent && doc?.optical_models?.find((model: any) => model.model_id === currentComponent.optical_model_id)
+  const currentEntity = currentComponent ?? currentObservation
+  useEffect(() => { document.documentElement.dataset.theme = theme; try { localStorage.setItem('rimeoptics.theme', theme) } catch {} }, [theme])
+  function log(text: string) { setNotice(text); setLogs(previous => [...previous.slice(-99), text]) }
+  function receive(response: ProjectResult) {
+    if (response.status === 'ok') { setProject(response.project); setResult(null); log(t('project.changed', { name: response.project.name })) }
+    else if (response.status === 'error') log(response.message)
+  }
+  const receiveRef = useRef(receive)
+  receiveRef.current = receive
+  useEffect(() => window.project?.onChanged(response => receiveRef.current(response)), [])
+  useEffect(() => window.project?.onProgress(log), [])
+  async function request(action: 'createImaging' | 'create' | 'open' | 'save' | 'saveAs' | 'exportPortable' | 'importPortable' | 'run' | 'environment' | 'setup') {
+    if (!window.project) { log(t('app.serviceMissing')); return }
+    setBusy(true)
+    if (action === 'run') setResult(null)
+    try {
+      if (action === 'exportPortable' || action === 'importPortable' || action === 'open' || action === 'createImaging' || action === 'create' || action === 'save' || action === 'saveAs') receive(await window.project[action]())
+      else {
+        const response = await window.project[action]()
+        if (response.status === 'error') log(response.message)
+        else if (action === 'run') { setResult(response.value); setTab('workspace'); log(t('app.calculated')) }
+        else { setEnvironment(response.value); log(t('app.runtimeValidated')) }
+      }
+    } catch { log(t('app.operationFailed')) }
+    finally { setBusy(false) }
+  }
+  async function edit(instanceId: string, position: [number, number, number]) {
+    if (!window.project) return
+    setBusy(true)
+    try { receive(await window.project.edit({ instanceId, position })) } catch { log(t('app.editFailed')) }
+    finally { setBusy(false) }
+  }
+  async function modelEdit(value: ModelEdit) {
+    if (!window.project) return
+    setBusy(true); try { receive(await window.project.editModel(value)) } catch {log(t('app.modelEditFailed'))} finally {setBusy(false)}
+  }
+  async function travel(action:'undo'|'redo') { if(!window.project||busy)return; setBusy(true); try {receive(await window.project[action]())} finally {setBusy(false)} }
+  useEffect(()=>{ const key=(e:KeyboardEvent)=>{const target=e.target as HTMLElement; if(target.closest('input,textarea,select,[contenteditable="true"]')||busy||e.altKey)return; if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();void travel(e.shiftKey?'redo':'undo')} }; document.addEventListener('keydown',key);return()=>document.removeEventListener('keydown',key) },[busy,project])
+  return <div className={`app ${panels ? 'show-panels' : ''}`}>
+    <header className="header"><div className="brand"><span className="mark">R</span><div>RimeOptics</div></div><div className="header-project">{project?.name ?? t('app.noProject')} <span>{project ? t('app.nativeSuffix') : t('app.localSuffix')}</span></div><nav aria-label={t('app.navigation')}>{navigation.map(([id,label])=><button className={tab===id?'nav-active':''} key={id} aria-current={tab===id?'page':undefined} onClick={()=>setTab(id)}>{label}</button>)}</nav><button className="theme-button" aria-label={t('app.theme')} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? t('app.light') : t('app.dark')}</button><label className="language-control">{t('app.language')} <select aria-label={t('app.language')} value={locale} onChange={event=>setLocale(event.target.value as Locale)}><option value="zh-CN">简体中文</option><option value="en">English</option></select></label></header>
+    <div className="toolbar"><div className="file-title"><span className="file-status" aria-label={project?t('app.openStatus'):t('app.closedStatus')}>●</span><strong>{project?.name ?? t('app.noProject')}</strong><span className="eyebrow">{project ? t('app.nativeProject') : t('app.ready')}</span></div><div className="actions"><button disabled={busy} onClick={() => void request('create')}>{t('action.new')}</button><button disabled={busy} onClick={() => void request('open')}>{t('action.open')}</button><button disabled={busy||!project} onClick={() => void request('save')}>{t('action.save')}</button><button className="primary" disabled={busy||!project} onClick={() => void request('run')}>{t('action.calculate')}</button><details className="more-actions" onClick={event=>{if((event.target as HTMLElement).closest('.action-menu button'))event.currentTarget.removeAttribute('open')}}><summary aria-label={t('action.more')}>⋯</summary><div className="action-menu"><button disabled={busy||!project} onClick={()=>void travel('undo')}>{t('action.undo')} </button><button disabled={busy||!project} onClick={()=>void travel('redo')}>{t('action.redo')} </button><button disabled={busy} onClick={()=>void request('createImaging')}>{t('action.newSensor')} </button><button disabled={busy||!project} onClick={()=>void request('saveAs')}>{t('action.saveAs')} </button><button className="toolbar-history" disabled={busy||!project?.canUndo} onClick={()=>void travel('undo')}>{t('action.undo')} </button><button className="toolbar-history" disabled={busy||!project?.canRedo} onClick={()=>void travel('redo')}>{t('action.redo')} </button><button disabled={busy||!project} onClick={()=>void request('exportPortable')}>{t('action.exportPortable')} </button><button disabled={busy} onClick={()=>void request('importPortable')}>{t('action.importPortable')} </button></div></details></div></div>
+    <main className="workbench"><aside className="project-panel panel"><div className="panel-heading"><span>{t('tree.title')} </span><button className="tree-add" aria-label={t('action.new')} disabled={busy} onClick={()=>void request('create')}>＋</button></div><div className="tree-root"><strong>{project?.name ?? t('tree.project')}</strong></div><div className="tree-caption">{t('tree.design')} </div><ul className="tree">{!doc ? <li><span className="tree-empty">{t('tree.open')} </span></li> : <><li><button className="tree-section" onClick={()=>setSelected('components')}>{t('tree.components')} <small>{doc.components?.length??0}</small></button>{(doc.components??[]).slice(0,100).map((component:any)=><button className="tree-node" key={component.instance_id} aria-pressed={selected===component.instance_id} onClick={()=>setSelected(component.instance_id)}><span>◉</span>{component.instance_id}<small>{component.optical_model_id??(component.source_model?t('tree.source'):t('tree.component'))}</small></button>)}</li><li><button className="tree-section" onClick={()=>setSelected('optical_models')}>{t('tree.models')} <small>{doc.optical_models?.length??0}</small></button></li><li><button className="tree-section" onClick={()=>setSelected('observations')}>{t('tree.observations')} <small>{doc.observations?.length??0}</small></button>{(doc.observations??[]).slice(0,60).map((observation:any)=><button className="tree-node" key={observation.observation_id} aria-pressed={selected===observation.observation_id} onClick={()=>setSelected(observation.observation_id)}><span>◎</span>{observation.observation_id}</button>)}</li><li><button className="tree-section" onClick={()=>setSelected('configurations')}>{t('tree.configurations')} <small>{doc.configurations?.length??0}</small></button></li><li><button className="tree-section" onClick={()=>setTab('tasks')}>{t('tree.latest')} <small>{result?t('tree.available'):'—'}</small></button></li></>}</ul><div className="project-panel-footer"><span className="runtime-dot"/> {t('tree.nativeVersion', { version: doc?.schema_version ?? t('tree.noFile') })}</div></aside>
+    <section className="center panel"><div className={`workspace-content ${tab === 'workspace' ? 'workspace-layout' : ''}`}>
+    {tab === 'tasks' ? <TasksPanel bridge={window.project} onLog={log}/> : tab === 'updates' ? <UpdatesPanel busy={busy} onBusy={setBusy} onLog={log} bridge={window.project}/> : tab === 'optimization' ? <OptimizationPanel key={project?.sessionId} projectName={project?.name} busy={busy} onBusy={setBusy} onProject={receive}/> : tab === 'resources' ? <ResourcePanel bridge={window.project} busy={busy} onBusy={setBusy} onProject={receive} onLog={log} text={project?.text}/> : tab === 'source' ? <><p className="source-note">{t('source.help')} </p><pre tabIndex={0}>{project?.text ?? t('source.noProject')}</pre></> : tab === 'environment' ? <section className="runtime"><h1>{t('environment.title')} </h1><p>{t('environment.help')} </p><p>{t('environment.catalogHelp')} </p><button disabled={busy} onClick={() => void request('environment')}>{t('environment.check')} </button> <button disabled={busy} onClick={() => void request('setup')}>{t('environment.setup')} </button><pre>{environment ? JSON.stringify(environment, null, 2) : t('environment.unchecked')}</pre></section> : <><section className="component-area" aria-label={t('workspace.table')}><div className="section-title"><h1>{t('workspace.components')} </h1><span className="badge">{t('workspace.version')} </span></div>{project ? <><p className="source-note">{t('workspace.poseHelp')} </p><PoseTable key={project.text} text={project.text} busy={busy} onEdit={edit} /><ModelEditor key={`model-${project.text}`} text={project.text} busy={busy} onEdit={modelEdit}/></> : <div className="empty-state"><h2>{t('workspace.emptyTitle')} </h2><p>{t('workspace.emptyHelp')} </p><button disabled={busy} onClick={() => void request('create')}>{t('workspace.newBeam')} </button></div>}
+    <p className="source-note">{t('workspace.catalogHelp')} </p></section>
+    <div className="lower-workspace"><section className="optical-path" aria-labelledby="optical-path-heading"><div className="panel-heading" id="optical-path-heading">{t('workspace.opticalPath')} </div><OpticalLayout report={result} onSelect={setSelected} /></section>
+    <section className="analysis-area" aria-labelledby="analysis-heading"><div className="panel-heading" id="analysis-heading">{t('workspace.analysis')} </div><ScienceAnalysis projectKey={project?.sessionId} report={result} bridge={window.project} busy={busy} onBusy={setBusy} onLog={log} /></section></div></>}
+    </div></section>
+    <aside className="inspector panel"><div className="panel-heading"><span>{t('inspector.title')} </span><span className="inspector-hint">{selected?t('inspector.selected'):t('inspector.project')}</span></div><div className="inspector-content">{currentEntity ? <><div className="inspector-object"><span className="object-symbol">{currentObservation?'▣':'◉'}</span><div><h2>{currentEntity.instance_id??currentEntity.observation_id}</h2><small>{currentObservation?t('inspector.observationName'):t('inspector.componentName')}</small></div></div><div className="inspector-section-title">{t('inspector.placement')} </div>{(currentEntity.nominal_pose?.position_mm??currentEntity.pose?.position_mm??[]).map((value:number,index:number)=><div className="inspector-row" key={index}><span>{t('inspector.position', { axis: ['X','Y','Z'][index] ?? String(index) })}</span><strong>{Number.isFinite(value)?`${value} mm`:t('common.unknown')}</strong></div>)}{currentModel&&<><div className="inspector-section-title">{t('inspector.modelLink')} </div><div className="inspector-row"><span>{t('inspector.model')} </span><strong>{currentModel.model_id}</strong></div><div className="inspector-row"><span>{t('inspector.kind')} </span><strong>{currentModel.model?.model_kind??t('inspector.nativeModel')}</strong></div><p className="inspector-callout">{t('inspector.modelHelp')} </p></>}{currentObservation?.aperture&&<><div className="inspector-section-title">{t('inspector.observation')} </div><div className="inspector-row"><span>{t('inspector.shape')} </span><strong>{currentObservation.aperture.shape??t('inspector.native')}</strong></div></>}</> : <><div className="inspector-object"><span className="object-symbol">◇</span><div><h2>{currentEntity ? selected : t(({ components: 'inspector.components', optical_models: 'inspector.models', observations: 'inspector.observations', configurations: 'model.configuration' } as const)[selected as 'components' | 'optical_models' | 'observations' | 'configurations'] ?? 'inspector.overview')}</h2><small>{project?t('inspector.summary'):t('app.noProject')}</small></div></div><div className="inspector-section-title">{t('inspector.document')} </div><div className="inspector-row"><span>{t('inspector.schema')} </span><strong>{doc?.schema_version??'—'}</strong></div><div className="inspector-row"><span>{t('inspector.components')} </span><strong>{doc?.components?.length??0}</strong></div><div className="inspector-row"><span>{t('inspector.models')} </span><strong>{doc?.optical_models?.length??0}</strong></div><div className="inspector-row"><span>{t('inspector.observations')} </span><strong>{doc?.observations?.length??0}</strong></div></>}<div className="inspector-preservation"><strong>{t('inspector.preserved')} </strong><p>{t('inspector.preservationHelp')} </p></div></div></aside>
+    <details className="log panel"><summary className="panel-heading"><span>{t('tasks.commands')} </span><span className="log-summary">{busy?t('status.running'):notice ?? t('workspace.start')} <span>⌃</span></span></summary><div className="log-entries" tabIndex={0}>{logs.length?logs.map((line, index) => <div className="log-entry" key={index}><p>{line}</p></div>):<div className="log-empty">{t('tasks.emptyLog')} </div>}<button onClick={()=>setTab('tasks')}>{t('tasks.open')} </button></div></details></main>
+    <footer className="status"><span><i className="runtime-dot"/> {project?t('status.native'):t('status.ready')}</span><span role="status" aria-live="polite">{busy ? t('status.runningEllipsis') : notice ?? t('workspace.start')}</span><span className="status-end">{t(theme === 'dark' ? 'app.darkName' : 'app.lightName')} · 0.1</span></footer>
+  </div>
+}
+function TasksPanel({bridge,onLog}:{bridge?:ProjectBridge;onLog:(text:string)=>void}) {
+ const { t } = useI18n()
+
+ const statusLabel = (status: import('../shared/tasks').TaskStatus) => t(({ queued: 'tasks.state.queued', validating: 'tasks.state.validating', running: 'tasks.state.running', cancelling: 'tasks.state.cancelling', succeeded: 'tasks.state.succeeded', failed: 'tasks.state.failed', cancelled: 'tasks.state.cancelled', interrupted: 'tasks.state.interrupted' } as const)[status])
+ const [rows,setRows]=useState<import('../shared/tasks').TaskRecord[]>([]),[selected,setSelected]=useState<import('../shared/tasks').TaskRecord|null>(null)
+ const reload=async()=>{const r=await bridge?.taskList();if(r?.status==='ok')setRows(r.value);else if(r?.status==='error')onLog(r.message)}
+ useEffect(()=>{void reload();const timer=setInterval(()=>void reload(),1000);return()=>clearInterval(timer)},[bridge])
+ return <section className="runtime"><h1>{t('tasks.title')} </h1><button onClick={()=>void reload()}>{t('tasks.reload')} </button><p>{t('tasks.help')} </p>{rows.map(r=><article key={r.id} style={{borderBottom:'1px solid #334',padding:'12px'}}><strong>{r.type} · {statusLabel(r.status)}</strong><small style={{display:'block'}}>{r.id} · {r.createdAt}</small><button onClick={async()=>{const x=await bridge?.taskGet(r.id);if(x?.status==='ok')setSelected(x.value);else if(x?.status==='error')onLog(x.message)}}>{t('tasks.details')} </button>{(r as any).cancellable&&<button onClick={async()=>{const x=await bridge?.taskControl(r.id);if(x?.status==='error')onLog(x.message);else onLog(t('tasks.cancelling'))}}>{t('tasks.cancel')} </button>}<button onClick={async()=>{const x=await bridge?.taskExport(r.id);if(x?.status==='error')onLog(x.message);else onLog(t('tasks.exported'))}}>{t('tasks.export')} </button></article>)}{selected&&<><h2>{t('tasks.detailTitle')} </h2><p>{t('tasks.identity', { type: selected.type, status: statusLabel(selected.status), environment: selected.envId ?? t('common.unknown'), input: selected.projectHash ?? t('common.unknown') })}</p><h3>{t('tasks.argv')} </h3><pre>{JSON.stringify(selected.argv,null,2)}</pre><h3>stdout / stderr</h3><pre>{(selected.logs??[]).join('\\n')}</pre><h3>{t('tasks.artifacts')} </h3><pre>{JSON.stringify(selected.artifacts,null,2)}</pre><button onClick={()=>setSelected(null)}>{t('tasks.close')} </button></>}</section>
+}
+function UpdatesPanel({busy,onBusy,onLog,bridge}:{busy:boolean;onBusy:(value:boolean)=>void;onLog:(text:string)=>void;bridge?:ProjectBridge}) {
+ const { t } = useI18n()
+
+  const [report,setReport]=useState<any>(null)
+  const [candidateId,setCandidateId]=useState('')
+  async function call(action:'updates'|'prepareCandidate'|'validateCandidate'|'activateCandidate'|'rollbackEnvironment') {
+    if(!bridge||busy)return
+    if((action==='validateCandidate'||action==='activateCandidate')&&!candidateId){onLog(t('updates.selectFirst'));return}
+    onBusy(true)
+    const labels={updates:t('updates.checking'),prepareCandidate:t('updates.installing'),validateCandidate:t('updates.validating'),activateCandidate:t('updates.activating'),rollbackEnvironment:t('updates.restoring')}
+    onLog(labels[action])
+    try {
+      const response=action==='updates'?await bridge.updates():action==='prepareCandidate'?await bridge.prepareCandidate():action==='validateCandidate'?await bridge.validateCandidate(candidateId):action==='activateCandidate'?await bridge.activateCandidate(candidateId):await bridge.rollbackEnvironment()
+      if(response.status==='error'){onLog(response.message);return}
+      if(action==='updates')setReport(response.value)
+      else if(action==='prepareCandidate'){const value=response.value as any;setCandidateId(value.envId);onLog(t('updates.installed', { id: value.envId }));const refreshed=await bridge.updates();if(refreshed.status==='ok')setReport(refreshed.value)}
+      else if(action==='validateCandidate'){const value=response.value as any;onLog(value.switchable?t('updates.validated'):t('updates.invalid'));const refreshed=await bridge.updates();if(refreshed.status==='ok')setReport(refreshed.value)}
+      else {onLog(action==='rollbackEnvironment'?t('updates.restored'):t('updates.activated'));const refreshed=await bridge.updates();if(refreshed.status==='ok')setReport(refreshed.value)}
+    } catch { onLog(t('updates.failed')) }
+    finally { onBusy(false) }
+  }
+  const candidateState = (state: string) => {
+    const key = ({ 'installed-not-activated': 'updates.state.installed-not-activated', validated: 'updates.state.validated', failed: 'updates.state.failed', active: 'updates.state.active' } as const)[state as 'installed-not-activated' | 'validated' | 'failed' | 'active']
+    return key ? t(key) : state
+  }
+  const candidates=report?.candidates??[]
+  const selected=candidates.find((candidate:any)=>candidate.envId===candidateId)
+  return <section className="runtime"><h1>{t('updates.title')} </h1><p>{t('updates.help')} </p><p>{t('updates.active')} <strong>{report?.active?.envId??t('updates.checkState')}</strong> · {report?.active?.root??''}</p><p>{t('updates.components')} </p><div className="actions"><button disabled={busy} onClick={()=>void call('updates')}>{t('updates.check')} </button><button disabled={busy} onClick={()=>void call('prepareCandidate')}>{t('updates.prepare')} </button><button disabled={busy||!candidateId||selected?.state==='validated'} onClick={()=>void call('validateCandidate')}>{t('updates.validate')} </button><button disabled={busy||!candidateId||selected?.state!=='validated'||!selected?.switchable} onClick={()=>void call('activateCandidate')}>{t('updates.activate')} </button><button disabled={busy||!report?.rollback} onClick={()=>void call('rollbackEnvironment')}>{t('updates.rollback')} </button></div><label>{t('updates.candidate')} <select aria-label={t('updates.candidate')} value={candidateId} disabled={busy} onChange={event=>setCandidateId(event.target.value)}><option value="">{t('updates.choose')} </option>{candidates.map((candidate:any)=><option key={candidate.envId} value={candidate.envId}>{candidate.envId} · {candidateState(candidate.state)}{candidate.switchable?t('updates.switchable'):''}</option>)}</select></label><pre>{report?JSON.stringify(report,null,2):t('updates.noCheck')}</pre></section>
+}
+function PoseTable({ text, busy, onEdit }: { text: string; busy: boolean; onEdit: (id: string, position: [number, number, number]) => Promise<void> }) {
+ const { t } = useI18n()
+
+  const components = projectPoses(JSON.parse(text), t('pose.readOnly'))
+  const [drafts, setDrafts] = useState<Record<string, string[]>>({})
+  if (!components.length) return <p>{t('pose.noPositions')} </p>
+  return <div className="pose-scroll"><table><thead><tr><th>{t('pose.component')} </th><th>X mm</th><th>Y mm</th><th>Z mm</th><th>{t('pose.transaction')} </th></tr></thead><tbody>{components.slice(0, 200).map((component, index) => {
+    const { id, editable } = component
+    const values = drafts[index] ?? component.values
+    const valid = values.every(v => v.trim() !== '' && Number.isFinite(Number(v)) && Math.abs(Number(v)) <= 1e9)
+    return <tr key={index}><td><strong>{String(id ?? index)}</strong><small>{component.description}</small></td>{values.map((value, axis) => <td key={axis}><input aria-label={`${id} ${'XYZ'[axis]} mm`} type="number" step="any" disabled={busy || !editable} value={value} onChange={event => { const next = [...values]; next[axis] = event.target.value; setDrafts({ ...drafts, [index]: next }) }} /></td>)}<td><button disabled={busy || !editable || !valid || !drafts[index]} onClick={() => void onEdit(id, values.map(Number) as [number, number, number])}>{t('pose.apply')} </button></td></tr>
+  })}</tbody></table></div>
+}
+createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>)
