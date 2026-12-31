@@ -149,7 +149,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  publish-draft:
+  publish:
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: windows-latest
@@ -169,7 +169,7 @@ jobs:
           name: RimeOptics-${{ needs.build.outputs.version }}-${{ needs.build.outputs.release_id }}-win-x64
           path: release
 
-      - name: Create tag and draft release (never modify existing release)
+      - name: Create tag and publish release (never modify existing release)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -202,5 +202,6 @@ jobs:
             gh api "repos/$env:REPO/git/refs" -X POST -f "ref=refs/tags/$env:TAG" -f "sha=$env:COMMIT" >$null
             if ($LASTEXITCODE -ne 0) { throw "Failed to create tag $env:TAG for commit $env:COMMIT." }
           }
-          gh release create $env:TAG $exe $sum --repo $env:REPO --verify-tag --draft --title "RimeOptics $env:TAG" --notes "Windows x64 portable executable. Verify with the accompanying SHA-256 file. First environment preparation requires network access."
-          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed.' }
+          $releaseUrl = gh release create $env:TAG $exe $sum --repo $env:REPO --verify-tag --title "RimeOptics $env:TAG" --notes "Windows x64 portable executable. Verify with the accompanying SHA-256 file. First environment preparation requires network access."
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed.' }
+          "Published release: $releaseUrl" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
