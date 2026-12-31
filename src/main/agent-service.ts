@@ -1,0 +1,640 @@
+import { createHash } from 'node:crypto'
+import {
+  createAgentRuntime,
+  ExpertRoleRegistry,
+  registerLLMBackendFor,
+  type AgentRuntime,
+  type AgentRuntimeEvent,
+  type AgentSessionEntry,
+  type ContextSummary,
+  type ExternalStateBinding,
+  type HostSnapshot,
+} from 'rimeagent'
+import {
+  DEFAULT_DESIGN_BRIEF,
+  buildAgentPromptBrief,
+  type AgentWorkbenchContext,
+} from '../shared/agent-context'
+import type {
+  AgentChatItem,
+  AgentPendingApproval,
+  AgentProposalPayload,
+  AgentProviderUpdate,
+  AgentProviderView,
+  AgentRequest,
+  AgentSessionView,
+  AgentStreamPacket,
+  AgentUiContextInput,
+} from '../shared/agent'
+import type { ProjectResult } from '../shared/contracts'
+import type { Locale } from '../shared/i18n'
+import {
+  AgentProviderConfigStore,
+  RimeOpticsLLMBackend,
+  type FetchLike,
+  type SecretCipher,
+} from './agent-backend'
+import {
+  createInMemoryWorkbenchStores,
+  openProjectAgentStores,
+  type ManagedAgentWorkspaceStores,
+} from './agent-store'
+import { createOpticalApprovalGate, createOpticalTools } from './agent-tools'
+import type { Interop } from './interop'
+import type { OperationHistory } from './operation-history'
+import type { Optimization } from './optimization'
+import type { Workspace } from './workspace'
+
+const OPTICS_ROLE_ID = 'optics-engineer'
+
+let roleRegistered = false
+function ensureOpticsExpertRole(): void {
+  if (roleRegistered && ExpertRoleRegistry.get(OPTICS_ROLE_ID)) return
+  ExpertRoleRegistry.register({
+    id: OPTICS_ROLE_ID,
+    name: 'RimeOptics Optical Engineer',
+    description: 'Optical design, ray-tracing analysis, prescription library matching, and Engine-validated editing assistant.',
+    systemPromptAddition: [
+      '你是 RimeOptics 桌面光学设计工作台的内置光学工程智能体，基于 os-optics (Engine)、os-optics-kit 与 os-optics-lens 工具链协助用户完成方案选型、处方检视、仿真分析与受控编辑。',
+      '核心领域与物理严谨性准则：',
+      '1. 原生权威格式为 opensci.project 2.0：组件在全局右手设计坐标系下具有绝对位姿 position_mm [X, Y, Z] 与四元数 quaternion_wxyz；SURFACE_SEQUENCE 模型内部表面使用局部轴向顶点坐标 vertex_z_mm、曲率半径 radius_mm、通光半口径 clear_radius_mm、圆锥系数 conic 与非球面系数 aspheric_coefficients。切勿将组件全局 XYZ 与局部表面间隔混淆。',
+      '2. 共享模型纪律：修改表面或材料前先用 inspect_project / inspect_optical_model 查看模型结构与共享使用者。COMPOUND 复合模型的子镜片必须使用 scope="all"；数值字段请传精确十进制字符串。',
+      '3. 科学判定分离：project run 的 exit 0/1/2/3 分别表示目标满足(或无目标)/未满足/不确定/计算不完整，绝不将进程完成等同于物理量有效或设计达标；必须结合收敛状态与有效性与用户沟通。',
+      '4. 镜头库证据纪律：search_lens_library 中的 UNCONFIRMED 代表索引缺失该指标证据，绝不能当作 0 或已满足约束；几何光线交点 (rays) 与瞳面 OPD (wavefront) 不得表述为衍射 PSF；Kit 优化候选必须检查 verificationPassed (REPRODUCED + dense 验证)。',
+      '5. 执行与审批策略：只读检索与不修改项目文件的仿真/分析 (run_simulation, analyze_simulation, run_kit_optimization) 可直接自动触发；任何修改项目 JSON 的工具 (edit_component_pose, edit_optical_model, adopt_optimization_candidate) 会自动挂起并在右侧面板生成差异审批卡，等待用户确认后生效。',
+    ].join('\n'),
+    systemPromptAdditionEn: [
+      'You are the built-in optical engineering assistant inside the RimeOptics desktop workbench, powered by os-optics (Engine), os-optics-kit, and os-optics-lens.',
+      'Domain & scientific rigor rules:',
+      '1. Native authority is opensci.project 2.0: components carry global right-handed design-frame position_mm [X, Y, Z] and quaternion_wxyz, whereas SURFACE_SEQUENCE models define local surface vertex_z_mm, radius_mm, clear_radius_mm, conic, aspheric_coefficients, and media. Never confuse global component XYZ with local axial surface vertex_z_mm.',
+      '2. Shared-model safety: inspect_project / inspect_optical_model before proposing edits. Child models inside COMPOUND assemblies require explicit scope="all"; pass exact decimal strings for numeric model fields.',
+      '3. Separate execution from scientific validity: project run exit 0/1/2/3 means targets met(or none)/unmet/undetermined/incomplete—never equate exit 0 or optimizer CONVERGED with certified optical performance.',
+      '4. Evidence discipline: UNCONFIRMED in lens search means missing indexed evidence, NEVER zero; geometric ray intersections and pupil wavefront OPD are NOT diffraction PSF; Kit optimization candidates require verificationPassed (REPRODUCED + dense feasibility).',
+      '5. Execution & approval policy: read-only tools and non-mutating simulation/analysis tools (run_simulation, analyze_simulation, run_kit_optimization) execute automatically; project-mutating tools (edit_component_pose, edit_optical_model, adopt_optimization_candidate) suspend with a visual diff proposal card for explicit user approval.',
+    ].join('\n'),
+  })
+  roleRegistered = true
+}
+
+export interface AgentServiceOptions {
+  readonly workspace: Workspace
+  readonly operations: OperationHistory
+  readonly interop: Interop
+  readonly optimization: Optimization
+  readonly providerConfigPath: string
+  readonly cipher: SecretCipher
+  readonly fetchImpl?: FetchLike
+  readonly getLocale: () => Locale
+  readonly acquireBusy: () => boolean
+  readonly releaseBusy: () => void
+  readonly emitPacket: (packet: AgentStreamPacket) => void
+  readonly emitProjectChanged: (result: ProjectResult) => void
+  readonly emitProgress: (text: string) => void
+}
+
+export class AgentService {
+  readonly providerStore: AgentProviderConfigStore
+  private readonly backend: RimeOpticsLLMBackend
+  private readonly unregisterBackend: () => void
+
+  private workbenchStores: ManagedAgentWorkspaceStores = createInMemoryWorkbenchStores()
+  private projectStoresCache: { path: string; stores: ManagedAgentWorkspaceStores } | null = null
+
+  private uiContext: AgentUiContextInput = {
+    selectedEntityId: null,
+    pinnedResource: null,
+    brief: { ...DEFAULT_DESIGN_BRIEF },
+  }
+  private latestRunSummary: {
+    taskId: string
+    exitCode: number | null
+    inputSha256: string
+    activeConfiguration?: string
+  } | null = null
+  private cachedEnvId = 'default'
+
+  private activeRun: {
+    sessionId: string
+    runId: string | null
+    runtime: AgentRuntime
+    controller: AbortController
+  } | null = null
+
+  constructor(private readonly options: AgentServiceOptions) {
+    ensureOpticsExpertRole()
+    this.providerStore = new AgentProviderConfigStore(options.providerConfigPath, options.cipher)
+    this.backend = new RimeOpticsLLMBackend(options.fetchImpl)
+    this.unregisterBackend = registerLLMBackendFor(candidate => this.backend.handles(candidate), this.backend)
+  }
+
+  dispose(): void {
+    this.abort()
+    this.unregisterBackend()
+  }
+
+  recordLatestRun(report: any): void {
+    if (report && typeof report.taskId === 'string' && typeof report.inputSha256 === 'string') {
+      this.latestRunSummary = {
+        taskId: report.taskId,
+        exitCode: report.command?.exitCode ?? null,
+        inputSha256: report.inputSha256,
+        ...(typeof report.activeConfiguration === 'string' ? { activeConfiguration: report.activeConfiguration } : {}),
+      }
+    }
+  }
+
+  private async refreshCachedEnvId(): Promise<void> {
+    try {
+      const env = await this.options.workspace.engine.activeEnvironment()
+      this.cachedEnvId = env.envId || 'default'
+    } catch {
+      this.cachedEnvId = 'uninitialized'
+    }
+  }
+
+  private async activeStores(): Promise<ManagedAgentWorkspaceStores> {
+    const store = this.options.workspace.store
+    if (!store.loaded || !store.path) {
+      return this.workbenchStores
+    }
+    if (this.projectStoresCache && this.projectStoresCache.path === store.path) {
+      return this.projectStoresCache.stores
+    }
+    const opened = await openProjectAgentStores(store.path, () => this.providerStore.activeSecret())
+    this.projectStoresCache = { path: store.path, stores: opened }
+    return opened
+  }
+
+  private currentBytesSha256(): string | null {
+    const store = this.options.workspace.store
+    if (!store.loaded) return null
+    return createHash('sha256').update(store.bytes()).digest('hex')
+  }
+
+  private currentBindingSync(stores: ManagedAgentWorkspaceStores): ExternalStateBinding | undefined {
+    const store = this.options.workspace.store
+    if (!store.loaded || stores.scopeMode !== 'project' || !stores.scopeId) return undefined
+    const sha = this.currentBytesSha256()
+    if (!sha) return undefined
+    return {
+      scopeId: stores.scopeId,
+      version: `${sha}@${this.cachedEnvId}`,
+    }
+  }
+
+  private buildAuthoritativePromptText(): string {
+    const store = this.options.workspace.store
+    const locale = this.options.getLocale()
+    let activeProject: AgentWorkbenchContext['activeProject'] = null
+    let currentSha: string | null = null
+    if (store.loaded) {
+      const snap = store.snapshot()
+      currentSha = this.currentBytesSha256()
+      let doc: any = null
+      try { doc = JSON.parse(snap.text) } catch { doc = null }
+      activeProject = {
+        sessionId: snap.sessionId,
+        name: snap.name,
+        schemaVersion: String(doc?.project_schema_version ?? doc?.schema_version ?? '2.0'),
+        componentCount: Array.isArray(doc?.components) ? doc.components.length : 0,
+        modelCount: Array.isArray(doc?.optical_models) ? doc.optical_models.length : 0,
+        observationCount: Array.isArray(doc?.observations) ? doc.observations.length : 0,
+        configurations: Array.isArray(doc?.configurations) ? doc.configurations.map((c: any) => String(c?.configuration_id ?? '')).filter(Boolean) : [],
+        selectedEntityId: this.uiContext.selectedEntityId,
+      }
+    }
+    const baseText = buildAgentPromptBrief({
+      activeProject,
+      latestRun: this.latestRunSummary,
+      pinnedResource: this.uiContext.pinnedResource,
+      brief: this.uiContext.brief,
+    }, locale)
+
+    if (currentSha && this.latestRunSummary) {
+      const fresh = this.latestRunSummary.inputSha256 === currentSha
+      const freshnessNote = locale === 'zh-CN'
+        ? `- 计算结果新鲜度：${fresh ? 'CURRENT（与当前项目字节 SHA-256 完全匹配）' : 'STALE/已过期（项目已被修改，请先重新运行 run_simulation 再评估像质）'}`
+        : `- Calculation Freshness: ${fresh ? 'CURRENT (matches active project bytes SHA-256)' : 'STALE (project changed since run; invoke run_simulation before evaluating metrics)'}`
+      return `${baseText}\n${freshnessNote}`
+    }
+    return baseText
+  }
+
+  private getHostSnapshotSync(stores: ManagedAgentWorkspaceStores): HostSnapshot {
+    const binding = this.currentBindingSync(stores)
+    return {
+      authoritativeContext: {
+        text: this.buildAuthoritativePromptText(),
+        producedBy: 'host',
+      },
+      ...(binding ? { externalStateBinding: binding } : {}),
+    }
+  }
+
+  private createRuntimeInstance(stores: ManagedAgentWorkspaceStores, sessionId: string, llmConfig: Parameters<typeof createAgentRuntime>[0]['llmConfig']): AgentRuntime {
+    const toolHost = {
+      workspace: this.options.workspace,
+      operations: this.options.operations,
+      interop: this.options.interop,
+      optimization: this.options.optimization,
+      getBinding: () => this.currentBindingSync(stores),
+      onProgress: (text: string) => this.options.emitProgress(text),
+      onProjectMutated: (result: ProjectResult) => {
+        this.options.emitProjectChanged(result)
+      },
+      onCalculationCompleted: (report: unknown) => {
+        this.recordLatestRun(report)
+        this.options.emitPacket({ kind: 'calculation_completed', report })
+      },
+    }
+    const tools = createOpticalTools(toolHost)
+    const approval = createOpticalApprovalGate(toolHost)
+    const locale = this.options.getLocale() === 'zh-CN' ? 'zh' : 'en'
+
+    return createAgentRuntime({
+      sessionId,
+      llmConfig,
+      expertRoleId: OPTICS_ROLE_ID,
+      sessionStore: stores.sessionStore,
+      artifactStore: stores.artifactStore,
+      ledger: stores.ledger,
+      tools,
+      approval,
+      executor: { parallelReadOnly: true },
+      maxIterations: 12,
+      locale,
+      context: {
+        contextTokens: 65536,
+        reserveOutputTokens: 4096,
+        compactTriggerRatio: 0.8,
+        maxToolResultTokens: 2500,
+      },
+      hooks: {
+        getHostSnapshot: () => this.getHostSnapshotSync(stores),
+        summarizeContext: ({ previousSummary, messages, signal }): ContextSummary => {
+          signal?.throwIfAborted()
+          const latestUser = messages.findLast(m => m.role === 'user')?.content
+          const goal = (previousSummary?.goal ?? latestUser ?? 'Optical design & verification session').trim() || 'Optical design session'
+          return {
+            goal,
+            constraints: previousSummary?.constraints ?? [],
+            completedWork: previousSummary?.completedWork ?? [],
+            decisions: previousSummary?.decisions ?? [],
+            failedTools: previousSummary?.failedTools ?? [],
+            openQuestions: previousSummary?.openQuestions ?? [],
+            nextSteps: previousSummary?.nextSteps ?? [],
+            references: previousSummary?.references ?? [],
+          }
+        },
+        buildErrorRecovery: failures => {
+          const hints: string[] = []
+          for (const f of failures) {
+            if (/Configurations exist|configuration/i.test(f.errorMessage)) {
+              hints.push('The project uses multi-configuration overrides: specify configurationId explicitly in edit_optical_model instead of base pose/model edits.')
+            } else if (/COMPOUND|edit-all|scope/i.test(f.errorMessage)) {
+              hints.push('Shared or COMPOUND child models require explicit scope="all" in edit_optical_model.')
+            } else if (/Unknown task identity|Run this project/i.test(f.errorMessage)) {
+              hints.push('Call run_simulation first in this session and pass its returned taskId to analyze_simulation.')
+            }
+          }
+          return hints.length ? `Recovery hints:\n- ${hints.join('\n- ')}` : ''
+        },
+      },
+    })
+  }
+
+  private async projectEntriesToView(
+    stores: ManagedAgentWorkspaceStores,
+    sessionId: string,
+    entries: readonly AgentSessionEntry[],
+    provider: AgentProviderView,
+  ): Promise<AgentSessionView> {
+    const items: AgentChatItem[] = []
+    const toolNames = new Map<string, string>()
+
+    for (const entry of entries) {
+      if (entry.kind === 'user_message') {
+        items.push({ kind: 'user', id: entry.id, ts: entry.ts, content: entry.content })
+      } else if (entry.kind === 'assistant_message') {
+        const calls = entry.toolCalls?.map(tc => {
+          toolNames.set(tc.id, tc.function.name)
+          return { id: tc.id, name: tc.function.name, arguments: tc.function.arguments }
+        })
+        if (entry.content.trim().length > 0 || (calls && calls.length > 0)) {
+          items.push({
+            kind: 'assistant',
+            id: entry.id,
+            ts: entry.ts,
+            content: entry.content,
+            ...(calls && calls.length > 0 ? { toolCalls: calls } : {}),
+          })
+        }
+      } else if (entry.kind === 'tool_call') {
+        toolNames.set(entry.toolCallId, entry.name)
+      } else if (entry.kind === 'tool_result') {
+        items.push({
+          kind: 'tool_result',
+          id: entry.id,
+          ts: entry.ts,
+          toolCallId: entry.toolCallId,
+          toolName: toolNames.get(entry.toolCallId) ?? 'tool',
+          success: entry.result.success,
+          message: entry.result.message,
+        })
+      } else if (entry.kind === 'run_failed') {
+        items.push({
+          kind: 'system_note',
+          id: entry.id,
+          ts: entry.ts,
+          tone: 'error',
+          text: entry.error.message,
+        })
+      } else if (entry.kind === 'run_interrupted') {
+        items.push({
+          kind: 'system_note',
+          id: entry.id,
+          ts: entry.ts,
+          tone: 'warning',
+          text: `Run interrupted (${entry.cause}).`,
+        })
+      } else if (entry.kind === 'compaction') {
+        items.push({
+          kind: 'system_note',
+          id: entry.id,
+          ts: entry.ts,
+          tone: 'info',
+          text: `Compacted ${entry.compactedEntryIds.length} earlier history entries.`,
+        })
+      }
+    }
+
+    const headStartIdx = entries.findLastIndex(e => e.kind === 'run_started')
+    const headStart = headStartIdx >= 0 ? entries[headStartIdx] : undefined
+    const headRunId = headStart?.kind === 'run_started' ? headStart.runId : null
+    const headEntries = headStartIdx >= 0 ? entries.slice(headStartIdx) : []
+    const isTerminal = headRunId
+      ? headEntries.some(e => (e.kind === 'run_completed' || e.kind === 'run_failed') && e.runId === headRunId)
+      : true
+
+    const currentBinding = this.currentBindingSync(stores)
+    let state: AgentSessionView['state'] = 'idle'
+    let pendingApproval: AgentPendingApproval | null = null
+    let resumableRunId: string | null = null
+    let staleBindingConflict = false
+
+    if (this.activeRun && this.activeRun.sessionId === sessionId) {
+      state = 'running'
+    } else if (headRunId && !isTerminal) {
+      const checkpoints = await stores.sessionStore.listCheckpoints(sessionId)
+      const latestRunCp = checkpoints.findLast(cp => cp.runId === headRunId)
+      if (latestRunCp) {
+        const expected = latestRunCp.externalStateBinding
+        staleBindingConflict = expected?.scopeId !== currentBinding?.scopeId || expected?.version !== currentBinding?.version
+      }
+
+      const lastAwaiting = headEntries.findLast(e => e.kind === 'run_awaiting_approval' && e.runId === headRunId)
+      if (lastAwaiting && lastAwaiting.kind === 'run_awaiting_approval') {
+        const resolved = headEntries.findLast(e => e.kind === 'approval_resolved' && e.toolCallId === lastAwaiting.toolCallId && e.runId === headRunId)
+        if (!resolved) {
+          state = 'awaiting_approval'
+          const reqEntry = headEntries.findLast(e => e.kind === 'approval_requested' && e.toolCallId === lastAwaiting.toolCallId)
+          const callObj = headEntries
+            .flatMap(e => (e.kind === 'assistant_message' ? e.toolCalls ?? [] : []))
+            .find(c => c.id === lastAwaiting.toolCallId)
+          let proposal: AgentProposalPayload | undefined
+          if (reqEntry && reqEntry.kind === 'approval_requested' && reqEntry.artifactId) {
+            const art = await stores.artifactStore.get(reqEntry.artifactId)
+            if (art && art.value && typeof art.value === 'object' && !Array.isArray(art.value)) {
+              proposal = art.value as unknown as AgentProposalPayload
+            }
+          }
+          if (reqEntry && reqEntry.kind === 'approval_requested') {
+            const reqBinding = reqEntry.externalStateBinding
+            if (reqBinding?.scopeId !== currentBinding?.scopeId || reqBinding?.version !== currentBinding?.version) {
+              staleBindingConflict = true
+            }
+          }
+          pendingApproval = {
+            runId: headRunId,
+            toolCallId: lastAwaiting.toolCallId,
+            toolName: callObj?.function.name ?? toolNames.get(lastAwaiting.toolCallId) ?? 'tool',
+            argumentsJson: callObj?.function.arguments ?? '{}',
+            reason: reqEntry && reqEntry.kind === 'approval_requested' ? reqEntry.reason : 'Approval required before modifying project.',
+            ...(reqEntry && reqEntry.kind === 'approval_requested' && reqEntry.proposalDigest ? { proposalDigest: reqEntry.proposalDigest } : {}),
+            ...(proposal ? { proposal } : {}),
+          }
+        } else {
+          state = 'interrupted'
+          if (!staleBindingConflict) resumableRunId = headRunId
+        }
+      } else {
+        state = 'interrupted'
+        if (!staleBindingConflict) resumableRunId = headRunId
+      }
+    } else if (entries.length > 0) {
+      state = 'settled'
+    }
+
+    return {
+      sessionId,
+      sessions: stores.listSessions(),
+      scopeMode: stores.scopeMode,
+      projectName: stores.projectName,
+      projectScopeId: stores.scopeId,
+      projectVersion: currentBinding?.version ?? null,
+      state,
+      activeRunId: this.activeRun?.sessionId === sessionId ? this.activeRun.runId : null,
+      resumableRunId,
+      staleBindingConflict,
+      pendingApproval,
+      items,
+      provider,
+    }
+  }
+
+  async getState(): Promise<AgentSessionView> {
+    await this.refreshCachedEnvId()
+    const provider = await this.providerStore.getView()
+    const stores = await this.activeStores()
+    const sessionId = stores.getActiveSessionId()
+    const snap = await stores.sessionStore.load(sessionId)
+    return this.projectEntriesToView(stores, sessionId, snap?.entries ?? [], provider)
+  }
+
+  async setProvider(update: AgentProviderUpdate): Promise<AgentProviderView> {
+    if (this.activeRun) throw new Error('Stop the active Agent run before changing LLM provider settings.')
+    return this.providerStore.update(update)
+  }
+
+  syncContext(context: AgentUiContextInput): void {
+    this.uiContext = context
+  }
+
+  abort(): void {
+    if (!this.activeRun) return
+    this.activeRun.controller.abort('Stopped by user')
+    this.activeRun.runtime.abort('Stopped by user')
+    const opId = this.options.operations.activeId()
+    if (opId) {
+      void this.options.operations.cancel(opId).catch(() => {})
+    }
+  }
+
+  private async consumeStream(
+    stores: ManagedAgentWorkspaceStores,
+    sessionId: string,
+    runtime: AgentRuntime,
+    generator: AsyncGenerator<AgentRuntimeEvent>,
+    controller: AbortController,
+  ): Promise<AgentSessionView> {
+    const active = { sessionId, runId: null as string | null, runtime, controller }
+    this.activeRun = active
+    const callNames = new Map<string, string>()
+
+    try {
+      for await (const event of generator) {
+        active.runId = event.runId
+        const p: any = event.payload
+        if (event.type === 'run_started' || event.type === 'run_resumed') {
+          this.options.emitPacket({
+            kind: 'run_started',
+            sessionId,
+            runId: event.runId,
+            resumed: event.type === 'run_resumed',
+          })
+        } else if (event.type === 'text_delta' && typeof p?.content === 'string') {
+          this.options.emitPacket({
+            kind: 'text_delta',
+            sessionId,
+            runId: event.runId,
+            delta: p.content,
+          })
+        } else if (event.type === 'tool_calls_complete' && Array.isArray(p?.toolCalls)) {
+          const calls = p.toolCalls.map((tc: any) => {
+            callNames.set(String(tc.id), String(tc.function?.name ?? 'tool'))
+            return {
+              id: String(tc.id),
+              name: String(tc.function?.name ?? 'tool'),
+              arguments: String(tc.function?.arguments ?? '{}'),
+            }
+          })
+          this.options.emitPacket({ kind: 'tool_calls', sessionId, runId: event.runId, calls })
+        } else if (event.type === 'tool_result' && p?.toolCall && p?.result) {
+          const tcId = String(p.toolCall.id)
+          const name = String(p.toolCall.function?.name ?? callNames.get(tcId) ?? 'tool')
+          this.options.emitPacket({
+            kind: 'tool_result',
+            sessionId,
+            runId: event.runId,
+            toolCallId: tcId,
+            toolName: name,
+            success: Boolean(p.result.success),
+            message: String(p.result.message ?? ''),
+          })
+        }
+      }
+    } finally {
+      if (this.activeRun === active) this.activeRun = null
+    }
+
+    const finalView = await this.getState()
+    this.options.emitPacket({ kind: 'state', view: finalView })
+    return finalView
+  }
+
+  async handle(request: AgentRequest): Promise<unknown> {
+    if (request.kind === 'getState') {
+      return this.getState()
+    }
+    if (request.kind === 'syncContext') {
+      this.syncContext(request.context)
+      return { synced: true }
+    }
+    if (request.kind === 'abort') {
+      this.abort()
+      return { aborted: true }
+    }
+    if (request.kind === 'setProvider') {
+      const provider = await this.setProvider(request.config)
+      const view = await this.getState()
+      this.options.emitPacket({ kind: 'state', view })
+      return provider
+    }
+    if (request.kind === 'newSession') {
+      if (this.activeRun) throw new Error('Stop the active Agent run before starting a new session.')
+      const stores = await this.activeStores()
+      await stores.createNewSession()
+      const view = await this.getState()
+      this.options.emitPacket({ kind: 'state', view })
+      return view
+    }
+    if (request.kind === 'selectSession') {
+      if (this.activeRun) throw new Error('Stop the active Agent run before switching sessions.')
+      const stores = await this.activeStores()
+      await stores.selectSession(request.sessionId)
+      const view = await this.getState()
+      this.options.emitPacket({ kind: 'state', view })
+      return view
+    }
+
+    if (request.context) this.syncContext(request.context)
+    if (this.activeRun) throw new Error('An Agent run is already in progress.')
+    if (!this.options.acquireBusy()) {
+      const busyErr = Object.assign(new Error('Another workbench operation is in progress.'), { code: 'BUSY' as const })
+      throw busyErr
+    }
+
+    try {
+      await this.refreshCachedEnvId()
+      const stores = await this.activeStores()
+      let sessionId = stores.getActiveSessionId()
+      const currentView = await this.getState()
+
+      if (request.kind === 'send') {
+        if (currentView.state === 'awaiting_approval' && !currentView.staleBindingConflict) {
+          throw new Error('Resolve (approve or deny) the pending proposal card above before sending a new message, or start a new session.')
+        }
+        // If the previous head run in this session was interrupted or invalidated by manual project edits,
+        // preserve its immutable ledger/history and transparently rotate to a clean session for the new prompt.
+        if (currentView.state === 'interrupted' || (currentView.state === 'awaiting_approval' && currentView.staleBindingConflict)) {
+          sessionId = await stores.createNewSession()
+        }
+        const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        const boundConfig = this.backend.bindKind(llmConfig, kind)
+        const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
+        const controller = new AbortController()
+        return await this.consumeStream(stores, sessionId, runtime, runtime.run(request.message, controller.signal), controller)
+      }
+
+      if (request.kind === 'resume') {
+        const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        const boundConfig = this.backend.bindKind(llmConfig, kind)
+        const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
+        const controller = new AbortController()
+        return await this.consumeStream(stores, sessionId, runtime, runtime.resume(request.runId, controller.signal), controller)
+      }
+
+      if (request.kind === 'resolveApproval') {
+        if (!currentView.pendingApproval) {
+          throw new Error('No pending tool approval was found in the active session.')
+        }
+        const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        const boundConfig = this.backend.bindKind(llmConfig, kind)
+        const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
+        await runtime.resolveApproval(request.toolCallId, request.decision, request.note)
+        const controller = new AbortController()
+        return await this.consumeStream(
+          stores,
+          sessionId,
+          runtime,
+          runtime.resume(currentView.pendingApproval.runId, controller.signal),
+          controller,
+        )
+      }
+
+      throw new Error('Unsupported Agent action.')
+    } finally {
+      this.options.releaseBusy()
+    }
+  }
+}

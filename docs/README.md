@@ -26,3 +26,4 @@ Windows x64 新运行时验证 `2026-12-30T15-17-27-634Z` 记录 passed（uv 0.1
 官网网页仍未读取。静态原型中的处方与曲线仍是示意，不是运行证据。
 
 - [Resources and format interop contract](resources-interop.md): installed four roots, Lens/cases preview/copy, audited import/export, origin notices and actual coverage/remaining boundaries.
+- [RimeAgent collaboration dock contract](agent-dock.md): Main-hosted `openrime/RimeAgent` runtime, `.rimeoptics/agent/` sidecar session/artifact/ledger persistence, BYOK (`openai_compatible` / `anthropic` / `ollama`) `safeStorage` boundary, auto-triggered simulations/analyses and diff-proposal approval gates.

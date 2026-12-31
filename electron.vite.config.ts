@@ -4,7 +4,13 @@ import { randomBytes } from 'node:crypto'
 export default defineConfig(({ command }) => {
   const nonce = randomBytes(24).toString('base64')
   return {
-    main: {},
+    main: {
+      build: {
+        externalizeDeps: {
+          exclude: ['rimeagent', 'nanoid']
+        }
+      }
+    },
     preload: {},
     renderer: command === 'serve' ? {
       html: { cspNonce: nonce },
