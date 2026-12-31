@@ -54,7 +54,7 @@ Copy requires explicit main-process confirmation and a native Save dialog for a
 NEW JSON filename. The active file is never overwritten; existing destinations or
 sidecars refuse. Fully written same-volume stage files are exclusively hard-linked
 into the new notices + JSON paths, with application rollback on failure, before
-store activation. This is not crash-atomic multi-file publication; filesystem hard
+store activation. Saving a preview JSON copy publishes JSON before notices; on failure its rollback compares bigint device/inode identities against retained staging links before removing a destination. Missing or externally replaced paths are left untouched; unavailable identity fails closed by retaining the destination. The identity check is not an OS-level conditional unlink and does not provide protection against a hostile replacement between the check and unlink. This is not crash-atomic multi-file publication; filesystem hard
 link support is required. Failed previews/copies do not mutate the active store.
 Native FILE references are not auto-generated/repaired; missing case patterns must
 be separately imported by the existing declared-resource/hash workflow.

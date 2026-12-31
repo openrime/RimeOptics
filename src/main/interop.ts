@@ -85,14 +85,23 @@ export class Interop {
   await safeResourcePath(dirname(destination),basename(destination))
   const destinations=[`${destination}.notices.json`,destination]
   for(const path of destinations){try{await lstat(path);throw new Error('JSON copy and notices require new destinations.')}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}}
-  const directory=await mkdtemp(join(dirname(destination),'.rimeoptics-preview-')),created:string[]=[]
+  const directory=await mkdtemp(join(dirname(destination),'.rimeoptics-preview-')),created:{source:string;destination:string}[]=[]
   try{
    await writeFile(join(directory,'project.json'),bytes,{flag:'wx'})
    await writeFile(join(directory,'notices.json'),item.notices,{flag:'wx'})
-   // Publish JSON first so a racing JSON collision cannot roll back a foreign sidecar.
-   for(const [from,to] of [[join(directory,'project.json'),destination],[join(directory,'notices.json'),`${destination}.notices.json`]]){await link(from,to);created.push(to)}
+   for(const [from,to] of [[join(directory,'project.json'),destination],[join(directory,'notices.json'),`${destination}.notices.json`]]){await link(from,to);created.push({source:from,destination:to})}
    return destination
-  }catch(e){for(const p of created)await rm(p,{force:true});throw e}finally{await rm(directory,{recursive:true,force:true})}
+  }catch(e){
+   const failures:unknown[]=[]
+   for(const file of created){
+    try{
+     const [source,target]=await Promise.all([lstat(file.source,{bigint:true}),lstat(file.destination,{bigint:true})])
+     if(source.dev===target.dev&&source.ino!==0n&&source.ino===target.ino&&!target.isSymbolicLink())await rm(file.destination)
+    }catch(rollback){if((rollback as NodeJS.ErrnoException).code!=='ENOENT')failures.push(rollback)}
+   }
+   if(failures.length)throw new AggregateError([e,...failures],'JSON copy failed and rollback was incomplete.')
+   throw e
+  }finally{await rm(directory,{recursive:true,force:true})}
  }
  async publish(token:string,destination:string){
   if(extname(destination).toLowerCase()!=='.json')throw new Error('Choose a NEW .json native project filename.')
