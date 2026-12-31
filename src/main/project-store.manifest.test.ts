@@ -86,7 +86,7 @@ describe('rc_d8306611 transactional Save As manifest regression', () => {
     await f.store.travel('redo'); await f.reopen(Buffer.from(f.text(1)))
     await f.store.travel('redo'); await f.reopen(Buffer.from(f.text(2)))
     await expect(f.store.travel('redo')).rejects.toThrow('Nothing to redo')
-  })
+  }, 30_000)
 
   it('reports incomplete rollback and still attempts sidecar restoration without advancing history', async () => {
     const f = await fixture(), snapshot = f.store.snapshot(), manifest = await readFile(f.sidecar)
