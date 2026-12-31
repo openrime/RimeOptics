@@ -7,7 +7,8 @@
 A local-first agentic optical design and physical simulation workbench based on opensci-optics.com.
 
 <p align="center">
-  <img src="docs/images/screenshots-00.jpg" alt="RimeOptics 光学设计工作台效果图" width="800" />
+  <img src="docs/images/screenshots-00.jpg" alt="RimeOptics screenshots-00" width="800" />
+  <img src="docs/images/screenshots-01.jpg" alt="RimeOptics screenshots-01" width="800" />
 </p>
 
 Windows-first Electron + React + TypeScript workspace around the native `opensci.project` 2.0 format. Uses actual `os-optics project example`, `project check`, `project update` and `project run` subprocesses, not simulated results.
