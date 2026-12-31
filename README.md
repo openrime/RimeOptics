@@ -1,5 +1,5 @@
-<p align="center">
-  <img src="docs/images/rimeoptics-icon.png" alt="RimeOptics icon" width="128" height="128" />
+<p align="left">
+  <img src="docs/images/rimeoptics-icon.png" alt="RimeOptics icon" width="256" height="256" />
 </p>
 
 # RimeOptics desktop workbench
