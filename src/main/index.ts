@@ -3,9 +3,11 @@ import { validateOptimizeRequest } from '../shared/optimization'
 import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session } from 'electron'
+import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { analysisSvg } from './science-export'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname, basename, extname } from 'node:path'
+import { defaultTemplateFilename, validateTemplateId, type ProjectTemplateId } from '../shared/project'
 import { exportPortable, validatePortable, validateSaveAsManifest, saveAsWithResources } from './portable-project'
 import { resourceReferences, importDeclaredResource, inspectResources } from './project-resources'
 import { pathToFileURL } from 'node:url'
@@ -39,11 +41,36 @@ const t = (key: Parameters<typeof nativeText>[1], values?: Record<string, string
 async function loadLocale(): Promise<Locale> {
   try { const value = JSON.parse(await readFile(localeFile, 'utf8')).locale; return isLocale(value) ? value : 'zh-CN' } catch { return 'zh-CN' }
 }
+function suggestNewDestination(baseDir: string | undefined, filename: string): string {
+  if (!baseDir) return filename
+  const ext = extname(filename) || '.json'
+  const stem = filename.slice(0, filename.length - ext.length)
+  for (let attempt = 1; attempt <= 99; attempt++) {
+    const candidate = join(baseDir, attempt === 1 ? `${stem}${ext}` : `${stem}-${attempt}${ext}`)
+    if (!existsSync(candidate) && !existsSync(`${candidate}.notices.json`) && !existsSync(`${candidate}.resources.json`)) return candidate
+  }
+  return join(baseDir, filename)
+}
+
+function formatFileError(error: unknown, tFn: typeof t): { message: string; code?: 'RUNTIME_UNAVAILABLE' | 'FILE_EXISTS' } {
+  const code = (error as NodeJS.ErrnoException)?.code
+  if (code === 'EEXIST') return { message: tFn('error.fileExists'), code: 'FILE_EXISTS' }
+  if (code === 'EACCES' || code === 'EPERM') return { message: tFn('error.filePermission', { code }) }
+  if (code === 'ENOSPC') return { message: tFn('error.diskFull') }
+  if (code) return { message: tFn('error.fileGeneric', { code }) }
+  const msg = error instanceof Error ? error.message : 'File operation failed.'
+  if (/private runtime|Runtime validation failed|Runtime package metadata/i.test(msg)) {
+    return { message: tFn('error.runtimeNotReady'), code: 'RUNTIME_UNAVAILABLE' }
+  }
+  return { message: msg }
+}
+
 type Action = 'create' | 'createImaging' | 'open' | 'save' | 'saveAs' | 'exportPortable' | 'importPortable'
-const run = (action: Action) => { void perform(action).then(result => { if (window && !window.isDestroyed()) window.webContents.send(channels.changed, result) }) }
-async function perform(action: Action): Promise<ProjectResult> {
+const run = (action: Action, template?: ProjectTemplateId) => { void perform(action, template).then(result => { if (window && !window.isDestroyed()) window.webContents.send(channels.changed, result) }) }
+async function perform(action: Action, requestedTemplate?: ProjectTemplateId): Promise<ProjectResult> {
   if (!window || busy) return { status: 'error', message: t('error.busyFile') }
   busy = true
+  const progress = (text: string) => { if (window && !window.isDestroyed()) window.webContents.send(channels.progress, text) }
   try {
     if(action==='importPortable') {
       const chosen=await dialog.showOpenDialog(window,{title:t('dialog.importPortable'),properties:['openDirectory']})
@@ -52,7 +79,7 @@ async function perform(action: Action): Promise<ProjectResult> {
     }
     if(action==='exportPortable') {
       if(!store.loaded)throw new Error(t('error.openProject'))
-      const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportPortable'),defaultPath:'project.rimeoptics'})
+      const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportPortable'),defaultPath:suggestNewDestination(dirname(store.path!), 'project.rimeoptics')})
       if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
       const consent=await dialog.showMessageBox(window,{type:'question',buttons:[t('dialog.cancel'),'Copy native JSON, declared resources and run metadata'],defaultId:0,cancelId:0,message:t('dialog.portableQuestion'),detail:t('dialog.portableDetail')})
       if(consent.response!==1)return {status:'cancelled'}
@@ -60,9 +87,19 @@ async function perform(action: Action): Promise<ProjectResult> {
       return {status:'ok',project:store.snapshot(),action:'saved'}
     }
     if (action === 'create' || action === 'createImaging') {
-      const selected = await dialog.showSaveDialog(window, { title: action === 'createImaging' ? t('dialog.createImaging') : t('dialog.createBeam'), defaultPath: 'project.json', filters: [{ name: t('dialog.nativeProject'), extensions: ['json'] }] })
+      const template: ProjectTemplateId = action === 'createImaging' ? 'sensor_imaging' : validateTemplateId(requestedTemplate)
+      // Verify the private Python runtime BEFORE opening an OS save dialog.
+      await workspace.engine.doctor()
+      const baseDir = store.path ? dirname(store.path) : undefined
+      const defaultName = defaultTemplateFilename(template)
+      const title = template === 'sensor_imaging'
+        ? t('dialog.createImaging')
+        : template === 'beam_expander'
+          ? t('dialog.createBeam')
+          : t('dialog.createTemplate', { template })
+      const selected = await dialog.showSaveDialog(window, { title, defaultPath: suggestNewDestination(baseDir, defaultName), filters: [{ name: t('dialog.nativeProject'), extensions: ['json'] }] })
       if (selected.canceled || !selected.filePath) return { status: 'cancelled' }
-      return { status: 'ok', project: await workspace.create(selected.filePath, action === 'createImaging'), action: 'opened' }
+      return { status: 'ok', project: await workspace.create(selected.filePath, template, progress), action: 'opened' }
     }
     if (action === 'open') {
       const selected = await dialog.showOpenDialog(window, {
@@ -93,11 +130,8 @@ async function perform(action: Action): Promise<ProjectResult> {
     }
     return { status: 'ok', project: await store.save(path), action: 'saved' }
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    // Filesystem errors contain local paths; do not leak them through IPC.
-    const message = code ? `File operation failed (${code}). Check access permissions and available storage.`
-      : error instanceof Error ? error.message : 'File operation failed.'
-    return { status: 'error', message }
+    const formatted = formatFileError(error, t)
+    return { status: 'error', ...formatted }
   } finally { busy = false }
 }
 const appIconPath = join(__dirname, '../../docs/images/rimeoptics-icon.png')
@@ -174,16 +208,18 @@ void app.whenReady().then(async () => {
       }
       if(v.kind==='saveNative'){
         const preview=interop.get(v.token).preview
-        const chosen=await dialog.showSaveDialog(window,{title:t('dialog.saveNativeJson'),defaultPath:`${preview.kind}-preview.json`,filters:[{name:t('dialog.nativeProject'),extensions:['json']}]})
+        const baseDir=store.path?dirname(store.path):undefined
+        const chosen=await dialog.showSaveDialog(window,{title:t('dialog.saveNativeJson'),defaultPath:suggestNewDestination(baseDir,`${preview.kind}-preview.json`),filters:[{name:t('dialog.nativeProject'),extensions:['json']}]})
         if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
         const path=await interop.saveNative(v.token,chosen.filePath)
         return {status:'ok',value:{saved:true,name:basename(path)}}
       }
       if(v.kind==='copy'){
         const preview=interop.get(v.token).preview
+        const baseDir=store.path?dirname(store.path):undefined
         const consent=await dialog.showMessageBox(window,{type:'warning',buttons:[t('dialog.cancel'),'Accept audit and copy to NEW project'],defaultId:0,cancelId:0,message:t('dialog.auditQuestion'),detail:JSON.stringify(preview.details,null,2).slice(0,12000)+'\nReview the full audit in Resources first. Unknown evidence is UNCONFIRMED. No third-party compatibility claim. The current file is never overwritten.'})
         if(consent.response!==1)return {status:'cancelled'}
-        const chosen=await dialog.showSaveDialog(window,{title:t('dialog.copyResource'),defaultPath:'resource-project.json',filters:[{name:t('dialog.nativeProject'),extensions:['json']}]})
+        const chosen=await dialog.showSaveDialog(window,{title:t('dialog.copyResource'),defaultPath:suggestNewDestination(baseDir,'resource-project.json'),filters:[{name:t('dialog.nativeProject'),extensions:['json']}]})
         if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
         const path=await interop.publish(v.token,chosen.filePath)
         return {status:'ok',project:await store.load(path),action:'opened'}
@@ -191,18 +227,27 @@ void app.whenReady().then(async () => {
       if(!store.loaded)throw new Error(t('error.openProject'))
       const doc=JSON.parse(store.snapshot().text)
       if(v.configuration&&!doc.configurations?.some((c:any)=>c.configuration_id===v.configuration))throw new Error('Unknown native configuration.')
-      const chosen=await dialog.showSaveDialog(window,{title:'Export subset + loss audit to NEW directory',defaultPath:`export-${v.format}`})
+      const chosen=await dialog.showSaveDialog(window,{title:'Export subset + loss audit to NEW directory',defaultPath:suggestNewDestination(dirname(store.path!),`export-${v.format}`)})
       if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
       return {status:'ok',value:await interop.exportProject(store.path!,store.bytes(),chosen.filePath,v.format,v.configuration)}
-    }catch(e){return {status:'error',message:e instanceof Error?e.message:'Interop failed.'}}finally{busy=false}
+    }catch(e){
+      const code=(e as NodeJS.ErrnoException)?.code
+      if(code)return {status:'error',message:formatFileError(e,t).message}
+      return {status:'error',message:e instanceof Error?e.message:'Interop failed.'}
+    }finally{busy=false}
   })
   for (const action of ['create', 'createImaging', 'open', 'save', 'saveAs', 'exportPortable', 'importPortable'] as const) {
     ipcMain.handle(channels[action], (event, ...args: unknown[]) => {
-      if (!window || !isTrustedInvocation(event.sender.id, window.webContents.id,
-        event.senderFrame === window.webContents.mainFrame, event.senderFrame?.url ?? '', appUrl, args)) {
+      const validArgs = action === 'create' ? args.length <= 1 : args.length === 0
+      if (!window || !validArgs || !isTrustedInvocation(event.sender.id, window.webContents.id,
+        event.senderFrame === window.webContents.mainFrame, event.senderFrame?.url ?? '', appUrl, [])) {
         return { status: 'error', message: 'File request denied.' } satisfies ProjectResult
       }
-      return perform(action)
+      let template: ProjectTemplateId | undefined
+      if (action === 'create' && args.length === 1) {
+        try { template = validateTemplateId(args[0]) } catch (error) { return { status: 'error', message: error instanceof Error ? error.message : 'Invalid project template.' } satisfies ProjectResult }
+      }
+      return perform(action, template)
     })
   }
   const trusted=(event: Electron.IpcMainInvokeEvent)=>!!window&&isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])

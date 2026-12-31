@@ -4,12 +4,13 @@ export const channels = {
   importResource:'project:import-resource', exportPortable:'project:export-portable', importPortable:'project:import-portable', editModel: 'project:model-edit', undo: 'project:undo', redo: 'project:redo', resources: 'project:resources', history: 'task:history', pin: 'task:pin', exportAnalysis: 'task:export', createImaging: 'project:create-imaging', analyze: 'task:analyze', create: 'project:create', edit: 'project:edit', run: 'task:run', environment: 'environment:check', setup: 'environment:setup', updates: 'environment:updates', prepareCandidate: 'environment:prepare-candidate', validateCandidate: 'environment:validate-candidate', activateCandidate: 'environment:activate-candidate', rollbackEnvironment: 'environment:rollback', progress: 'task:progress', taskControl: 'task:control', taskList: 'task:list', taskExport: 'task:diagnostic-export', taskGet:'task:get', taskCancel:'task:cancel',
   open: 'project:open', save: 'project:save', saveAs: 'project:save-as', changed: 'project:changed', localeGet: 'app:locale-get', localeSet: 'app:locale-set'
 } as const
-export type { ProjectSnapshot } from './project'
-import type { ProjectSnapshot } from './project'
+export type { ProjectSnapshot, EngineExampleKind, ProjectTemplateId } from './project'
+export { ENGINE_EXAMPLE_KINDS } from './project'
+import type { ProjectSnapshot, ProjectTemplateId } from './project'
 export type ProjectResult =
   | { status: 'ok'; project: ProjectSnapshot; action: 'opened' | 'saved' }
   | { status: 'cancelled' }
-  | { status: 'error'; message: string }
+  | { status: 'error'; message: string; code?: 'RUNTIME_UNAVAILABLE' | 'FILE_EXISTS' }
 export interface RuntimeEnvironmentRef { envId: string; root: string }
 export interface RuntimeCandidateManifest {
   formatVersion: 1
@@ -51,7 +52,7 @@ export interface ProjectBridge {
   pin(id: string): Promise<ServiceResult>
   exportAnalysis(value: { id: string; format: 'json' | 'svg' }): Promise<ServiceResult>
   createImaging(): Promise<ProjectResult>
-  create(): Promise<ProjectResult>
+  create(template?: ProjectTemplateId): Promise<ProjectResult>
   edit(value: { instanceId: string; position: [number, number, number] }): Promise<ProjectResult>
   analyze(value: import('../main/science').AnalysisRequest): Promise<ServiceResult>
   run(): Promise<ServiceResult>

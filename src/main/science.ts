@@ -20,16 +20,17 @@ export async function readScientific(resources: string, directory: string, name:
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 8 * 1024 * 1024) throw new Error(`${name}: unavailable or exceeds 8 MiB display limit.`)
   return scientificJson(await readFile(path, 'utf8'))
 }
-export interface AnalysisRequest { taskId: string; kind: 'describe' | 'power-budget' | 'targets' | 'rays' | 'wavefront' | 'readings' | 'sensor-imaging'; monitor?: string; path?: string; crossing?: number; wavelength?: number; angle?: number; frequency?: number; samples?: number; stop?: string; sensor?: SensorRequest }
+export interface AnalysisRequest { taskId: string; kind: 'describe' | 'power-budget' | 'targets' | 'rays' | 'wavefront' | 'readings' | 'sensor-imaging'; configuration?: string; monitor?: string; path?: string; crossing?: number; wavelength?: number; angle?: number; frequency?: number; samples?: number; stop?: string; sensor?: SensorRequest }
 export function validateAnalysis(value: unknown): AnalysisRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid analysis request.')
   const r = value as Record<string, unknown>
-  if (Object.keys(r).some(k => !['taskId','kind','monitor','path','crossing','wavelength','angle','frequency','samples','stop','sensor'].includes(k))) throw new Error('Unknown analysis option.')
+  if (Object.keys(r).some(k => !['taskId','kind','configuration','monitor','path','crossing','wavelength','angle','frequency','samples','stop','sensor'].includes(k))) throw new Error('Unknown analysis option.')
   if (typeof r.taskId !== 'string' || !/^[a-f0-9-]{36}$/.test(r.taskId) || !['describe','power-budget','targets','rays','wavefront','readings','sensor-imaging'].includes(String(r.kind))) throw new Error('Invalid task or analysis kind.')
-  for (const k of ['monitor','path','stop']) if (r[k] !== undefined && (typeof r[k] !== 'string' || !(r[k] as string).length || (r[k] as string).length > 128 || /[\x00-\x1f]/.test(r[k] as string))) throw new Error(`Invalid ${k}.`)
+  for (const k of ['configuration','monitor','path','stop']) if (r[k] !== undefined && (typeof r[k] !== 'string' || !(r[k] as string).length || (r[k] as string).length > 128 || /[\x00-\x1f/\\]/.test(k === 'configuration' ? (r[k] as string) : '') || /[\x00-\x1f]/.test(r[k] as string))) throw new Error(`Invalid ${k}.`)
+  if (r.configuration === '.' || r.configuration === '..') throw new Error('Invalid configuration.')
   for (const [k, min, max] of [['crossing',0,100],['wavelength',100,20000],['angle',0,30],['frequency',0.01,1000],['samples',16,65]] as const) if (r[k] !== undefined && (typeof r[k] !== 'number' || !Number.isFinite(r[k]) || (r[k] as number) < min || (r[k] as number) > max)) throw new Error(`Invalid ${k}.`)
   if (r.crossing !== undefined && !Number.isInteger(r.crossing) || r.samples !== undefined && !Number.isInteger(r.samples)) throw new Error('Sampling and crossing must be integers.')
-  const allowed = ['taskId','kind', ...(['rays','wavefront','readings','sensor-imaging'].includes(String(r.kind)) ? ['monitor'] : []), ...(['rays','wavefront'].includes(String(r.kind)) ? ['path','crossing'] : []), ...(r.kind === 'sensor-imaging' ? ['wavelength','angle','frequency','samples','stop','sensor'] : [])]
+  const allowed = ['taskId','kind','configuration', ...(['rays','wavefront','readings','sensor-imaging'].includes(String(r.kind)) ? ['monitor'] : []), ...(['rays','wavefront'].includes(String(r.kind)) ? ['path','crossing'] : []), ...(r.kind === 'sensor-imaging' ? ['wavelength','angle','frequency','samples','stop','sensor'] : [])]
   if (Object.keys(r).some(k => !allowed.includes(k))) throw new Error('Option not supported for this analysis.')
   if (['wavefront','readings','sensor-imaging'].includes(String(r.kind)) && !r.monitor || r.kind === 'wavefront' && !r.path) throw new Error('Select a monitor and, for wavefront, a path.')
   if (r.sensor !== undefined) validateSensor(r.sensor)

@@ -33,5 +33,10 @@ describe('workspace shell layout', () => {
     expect(en).toContain('>Native components</button>')
     expect(en).toContain('>Optical path</button>')
     expect(en).toContain('>Analysis</button>')
+    // Action menu has exactly one Undo and one Redo button (no duplicates), plus AI Agent dock tab.
+    expect((zh.match(/>撤销<\/button>/g) ?? []).length).toBe(1)
+    expect((zh.match(/>重做<\/button>/g) ?? []).length).toBe(1)
+    expect(zh).toContain('>AI 协同</button>')
+    expect(en).toContain('>AI Agent</button>')
   })
 })

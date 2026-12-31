@@ -1,15 +1,18 @@
 import { expect, it } from 'vitest'
+import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { Workspace } from './workspace'
 import { Engine } from './engine'
 import { ProjectStore } from './project-store'
 import { defaultSensor } from '../renderer/sensor-view'
 import { analysisSvg } from './science-export'
-it('installed Engine converges public native imaging model, persists pins and exports real curves',async()=>{
+const runtimeCwd = existsSync(resolve('.runtime/venv/Scripts/python.exe')) ? process.cwd() : existsSync(resolve('../../.runtime/venv/Scripts/python.exe')) ? resolve('../..') : process.cwd()
+const available = existsSync(join(runtimeCwd, '.runtime/venv/Scripts/python.exe'))
+it.skipIf(!available)('installed Engine converges public native imaging model, persists pins and exports real curves',async()=>{
  const root=join(process.cwd(),'.thinkrail/context/_sensor-validation',String(Date.now()))
  await mkdir(root,{recursive:true})
- const store=new ProjectStore(), engine=new Engine(process.execPath,root,true,process.cwd()), workspace=new Workspace(store,engine)
+ const store=new ProjectStore(), engine=new Engine(process.execPath,process.cwd(),true,runtimeCwd), workspace=new Workspace(store,engine)
  const path=join(root,'imaging.json');await workspace.create(path,true)
  const run=await workspace.run()
  const answer=await workspace.analyze({taskId:run.taskId,kind:'sensor-imaging',monitor:'sensor',sensor:defaultSensor})

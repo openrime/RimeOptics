@@ -37,7 +37,6 @@ test('search Lens, inspect native JSON, save a copy, and copy/open without path 
     await page.mouse.move(bounds.x+bounds.width*.45,bounds.y+bounds.height*.55,{steps:12});await page.mouse.up()
     assert.deepEqual(errors,[])
     await page.getByRole('button',{name:'资源',exact:true}).click()
-    await page.getByRole('button',{name:'加载索引、字段与案例',exact:true}).click()
     await page.getByRole('combobox',{name:'Kit 案例',exact:true}).locator('option').nth(1).waitFor({state:'attached'})
     await page.getByRole('button',{name:'搜索 Lens',exact:true}).click()
     const inspect=page.getByRole('button',{name:'检查并预览原生项目',exact:true}).first()
