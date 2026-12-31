@@ -40,12 +40,13 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     assert.equal(await page.locator('#workspace-panel-analysis').isVisible(), true)
     await workspaceTabs.nth(0).click()
     await page.getByRole('heading', { name: '原生组件', exact: true }).waitFor()
-    const prefs = await app.evaluate(({ BrowserWindow }) => {
+    const prefs = await app.evaluate(({ BrowserWindow, nativeImage }, iconFile) => {
       const contents = BrowserWindow.getAllWindows()[0].webContents as unknown as { getLastWebPreferences(): Electron.WebPreferences }
       const p = contents.getLastWebPreferences()
-      return { sandbox: p.sandbox, contextIsolation: p.contextIsolation, nodeIntegration: p.nodeIntegration }
-    })
-    assert.deepEqual(prefs, { sandbox: true, contextIsolation: true, nodeIntegration: false })
+      const icon = nativeImage.createFromPath(iconFile)
+      return { sandbox: p.sandbox, contextIsolation: p.contextIsolation, nodeIntegration: p.nodeIntegration, iconEmpty: icon.isEmpty(), iconSize: icon.getSize() }
+    }, join(root, 'docs/images/rimeoptics-icon.png'))
+    assert.deepEqual(prefs, { sandbox: true, contextIsolation: true, nodeIntegration: false, iconEmpty: false, iconSize: { width: 512, height: 512 } })
     const bridge = await page.evaluate(() => {
       const w = window as unknown as { require?: unknown; process?: unknown; project: object }
       return { require: typeof w.require, process: typeof w.process, frozen: Object.isFrozen(w.project), keys: Object.keys(w.project) }
