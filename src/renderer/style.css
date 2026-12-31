@@ -45,6 +45,10 @@ td input { width: 85px; padding: 7px; color: inherit; background: transparent; b
 .ray-chief { stroke:var(--plot-positive); stroke-width:1.7; }
 .ray-pupil { stroke:var(--plot-negative); stroke-width:.8; stroke-dasharray:5 2; opacity:.7; }
 .optic-outline { stroke:currentColor; stroke-width:1.5; }
+.optic-envelope { stroke:currentColor; stroke-width:1.1; stroke-dasharray:6 4; opacity:.55; }
+.plot-toggle { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--text); user-select:none; cursor:pointer; padding:5px 9px; border:1px solid var(--line); border-radius:5px; background:var(--panel); }
+.plot-toggle:has(input:disabled) { opacity:.48; cursor:not-allowed; }
+.plot-toggle input { margin:0; accent-color:var(--accent); }
 .layout-element { cursor:pointer; }
 .layout-element:hover { color:var(--plot-positive); }
 .ray-plot { width:100%; max-height:300px; }

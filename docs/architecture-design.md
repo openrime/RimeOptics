@@ -38,7 +38,7 @@ ServiceResult 为 `{status:'ok',value}` 或 `{status:'error',message,code?}`，�
 
 科学 JSON 单文件上限 8 MiB、180000 nodes、深度 48；拒绝不静默截断科学文档。界面数据表限 2500 scalar 字段；射线显示限 2000 点，布局有独立显示上限，省略不代表物理不存在。缺失/无效量保留 null、状态、原因、model/value_basis 和收敛信息，进程退出、计算完整性、物理量有效性、目标满足互不替代。Sensor MTF 仅绘有限原生 value，缺失是断点而非零；数值检查未通过/未做不得认证，频率间连线不是插值物理预测。远物折射模型不含 ghosts/scattering。
 
-布局只投影 scene v3 原生追迹点及按原生位姿、四元数和 aperture/body 截面得到的轮廓（观察面矩形/圆、偏心和组件半径）；缺形状标 placeholder，不推造 sag。XY/XZ 为等比例 mm 投影，3D 是可旋转的正交线框，不是实体曲面重建、CAD 或衍射仿真。几何 ray crossings 与 pupil OPD/wavefront 不冒充 diffraction PSF。固定比较保留各自环境/输入/设置，异任务标历史，不自动相减；JSON/SVG 由 main 的已验证 persisted envelope 生成。细节与当前采样上限见 [界面设计](ui-design.md)。
+布局只投影 scene v3 原生追迹点及按原生位姿、四元数和 aperture/body/unit 截面得到的轮廓（观察面矩形/圆与偏心、单体组件半径/半宽/实体线框、`OPTICAL_UNIT` 默认展开内部成员并可按需叠加外包络）；缺形状标 placeholder，不推造 sag。XY/XZ 为等比例 mm 投影，3D 是可旋转的正交线框，不是实体曲面重建、CAD 或衍射仿真。几何 ray crossings 与 pupil OPD/wavefront 不冒充 diffraction PSF。固定比较保留各自环境/输入/设置，异任务标历史，不自动相减；JSON/SVG 由 main 的已验证 persisted envelope 生成。细节与当前采样上限见 [界面设计](ui-design.md)。
 
 ## 1. 进程与责任边界
 

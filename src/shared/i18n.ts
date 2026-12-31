@@ -104,6 +104,8 @@ export const messages = {
   'layout.zoomIn': { 'zh-CN': "放大 +", en: "Zoom +" },
   'layout.zoomOut': { 'zh-CN': "缩小 −", en: "Zoom −" },
   'layout.fit': { 'zh-CN': "适应视图", en: "Fit" },
+  'layout.showEnvelope': { 'zh-CN': "显示组件外包络", en: "Show unit envelope" },
+  'layout.unitEnvelope': { 'zh-CN': "复合组件外包络", en: "unit outer envelope" },
   'layout.note': { 'zh-CN': "显示原生追迹的主光线（实线）与选定瞳孔光线（虚线）。组件轮廓是原生孔径/实体截面的投影，并非重建的表面矢高。光源标记可能为上游占位符。此图不表示衍射结果。", en: "Native traced chief (solid) and selected pupil rays (dashed). Component outlines are projected native aperture/body cross-sections, not reconstructed surface sag. Source markers may be upstream placeholders. No diffraction implied." },
   'science.tableHelp': { 'zh-CN': "原生字段名包含单位；null 表示未知。状态、value_basis、model、采样及错误保持原样。最多显示 2,500 个标量字段；完整的有界文档请查看原始报告。", en: "Native field names carry units; null means unknown. States, value_basis, model, sampling and errors are retained. Display limited to 2,500 scalar fields; inspect raw report for the complete bounded document." },
   'science.quantity': { 'zh-CN': "原生物理量 / 单位 / 有效性", en: "Native quantity / unit / validity" },

@@ -1,11 +1,12 @@
 import { useI18n } from './i18n'
-import { validScene, validRayResult, vector } from '../shared/science-shapes'
+import { record, validScene, validRayResult, vector } from '../shared/science-shapes'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { historyReader } from './science-history'
 import { SensorEditor, SensorResult, defaultSensor } from './sensor-view'
 import type { ProjectBridge } from '../shared/contracts'
 // Upstream fields are retained verbatim; absent quantities are never coerced to zero.
 type Data = Record<string, any>
+export interface ElementShapePart { id: string; title: string; kind: 'outline' | 'envelope'; points: number[][] }
 export function worldPoint(p: number[], q: number[], v: number[]): number[] {
   const [w,x,y,z] = q, [a,b,c] = v
   return [p[0]+(1-2*y*y-2*z*z)*a+(2*x*y-2*z*w)*b+(2*x*z+2*y*w)*c,p[1]+(2*x*y+2*z*w)*a+(1-2*x*x-2*z*z)*b+(2*y*z-2*x*w)*c,p[2]+(2*x*z-2*y*w)*a+(2*y*z+2*x*w)*b+(1-2*x*x-2*y*y)*c]
@@ -17,26 +18,140 @@ export function sceneLines(scene: Data) {
   }
   return lines.filter(l => l.points.every(p => p.length === 3 && p.every(Number.isFinite)))
 }
+function circleRing(r: number, z = 0, cx = 0, cy = 0): number[][] {
+  return Array.from({ length: 65 }, (_, k) => [
+    cx ? cx + r * Math.cos(k * Math.PI / 32) : r * Math.cos(k * Math.PI / 32),
+    cy ? cy + r * Math.sin(k * Math.PI / 32) : r * Math.sin(k * Math.PI / 32),
+    z
+  ])
+}
+function rectRing(hx: number, hy: number, z = 0, cx = 0, cy = 0): number[][] {
+  return [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy], [-hx, -hy]].map(([x, y]) => [cx ? cx + x : x, cy ? cy + y : y, z])
+}
+function projected2D(p: number[], plane: string, orbit = [.5, .4]): [number, number] {
+  const q = projectPoint(p, plane, orbit)
+  return [q[0], q[plane === 'XZ' ? 2 : 1]]
+}
+function cylinderWireframe(r: number, z0: number, z1: number, toWorld: (v: number[]) => number[], plane: string, orbit: number[]): number[][][] {
+  if (!Number.isFinite(r) || r <= 0 || !Number.isFinite(z0) || !Number.isFinite(z1) || z1 < z0) return []
+  const front = circleRing(r, z0).map(toWorld)
+  if (z1 - z0 <= 1e-9) return [front]
+  const back = circleRing(r, z1).map(toWorld)
+  const o = projected2D(toWorld([0, 0, 0]), plane, orbit)
+  const ux = projected2D(toWorld([1, 0, 0]), plane, orbit), uy = projected2D(toWorld([0, 1, 0]), plane, orbit), uz = projected2D(toWorld([0, 0, 1]), plane, orbit)
+  const nx = -(uz[1] - o[1]), ny = uz[0] - o[0]
+  const a = nx * (ux[0] - o[0]) + ny * (ux[1] - o[1]), b = nx * (uy[0] - o[0]) + ny * (uy[1] - o[1])
+  const len = Math.hypot(a, b)
+  if (Math.hypot(nx, ny) <= 1e-9 || len <= 1e-9) return [front, back]
+  const rx = r * a / len, ry = r * b / len
+  return [front, back, [toWorld([rx, ry, z0]), toWorld([rx, ry, z1])], [toWorld([-rx, -ry, z0]), toWorld([-rx, -ry, z1])]]
+}
+function boxWireframe(center: number[], half: number[], toWorld: (v: number[]) => number[]): number[][][] {
+  if (!vector(center, 3) || !vector(half, 3) || half[0] <= 0 || half[1] <= 0 || half[2] < 0) return []
+  const [cx, cy, cz] = center, [hx, hy, hz] = half, z0 = cz - hz, z1 = cz + hz
+  const front = rectRing(hx, hy, z0, cx, cy).map(toWorld)
+  if (hz <= 1e-9) return [front]
+  const back = rectRing(hx, hy, z1, cx, cy).map(toWorld)
+  const edges = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]].map(([dx, dy]) => [toWorld([cx + dx, cy + dy, z0]), toWorld([cx + dx, cy + dy, z1])])
+  return [front, back, ...edges]
+}
+function polyhedronWireframe(vertices: unknown, toWorld: (v: number[]) => number[], plane: string, orbit: number[]): number[][][] {
+  if (!Array.isArray(vertices) || vertices.length < 3 || vertices.length > 64 || !vertices.every(v => vector(v, 3))) return []
+  const pts = (vertices as number[][]).map(v => { const world = toWorld(v); return { world, uv: projected2D(world, plane, orbit) } })
+    .sort((a, b) => a.uv[0] - b.uv[0] || a.uv[1] - b.uv[1])
+    .filter((pt, i, arr) => i === 0 || Math.hypot(pt.uv[0] - arr[i - 1].uv[0], pt.uv[1] - arr[i - 1].uv[1]) > 1e-9)
+  if (pts.length < 2) return []
+  if (pts.length === 2) return [[pts[0].world, pts[1].world]]
+  const cross = (a: typeof pts[0], b: typeof pts[0], c: typeof pts[0]) => (b.uv[0] - a.uv[0]) * (c.uv[1] - a.uv[1]) - (b.uv[1] - a.uv[1]) * (c.uv[0] - a.uv[0])
+  const lower: typeof pts = [], upper: typeof pts = []
+  for (const pt of pts) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], pt) <= 0) lower.pop(); lower.push(pt) }
+  for (let i = pts.length - 1; i >= 0; i--) { const pt = pts[i]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], pt) <= 0) upper.pop(); upper.push(pt) }
+  const hull = [...lower.slice(0, -1), ...upper.slice(0, -1)].map(h => h.world)
+  return hull.length >= 3 ? [[...hull, hull[0]]] : [[pts[0].world, pts[pts.length - 1].world]]
+}
+function shapeEnvelopeWireframe(g: Data, toWorld: (v: number[]) => number[], plane: string, orbit: number[]): number[][][] {
+  if (!record(g)) return []
+  const shape = String(g.shape ?? 'CYLINDER').toUpperCase()
+  if (shape === 'CYLINDER' && Number.isFinite(g.diameter_mm) && g.diameter_mm > 0 && Number.isFinite(g.z_min_mm) && Number.isFinite(g.z_max_mm) && g.z_max_mm >= g.z_min_mm)
+    return cylinderWireframe(g.diameter_mm / 2, g.z_min_mm, g.z_max_mm, toWorld, plane, orbit)
+  if (shape === 'BOX') return boxWireframe(g.center_mm, g.half_extents_mm, toWorld)
+  if (shape === 'CONVEX_POLYHEDRON') return polyhedronWireframe(g.vertices_mm, toWorld, plane, orbit)
+  return []
+}
+function opticBodyPolylines(g: Data, toWorld: (v: number[]) => number[], plane: string, orbit: number[]): number[][][] {
+  if (!record(g)) return []
+  const shape = String(g.shape ?? '').toUpperCase()
+  let z0 = 0, z1 = 0
+  if (shape === 'CYLINDER' && Number.isFinite(g.z_min_mm) && Number.isFinite(g.z_max_mm) && g.z_max_mm >= g.z_min_mm) { z0 = g.z_min_mm; z1 = g.z_max_mm }
+  else if (shape === 'BOX' && vector(g.center_mm, 3) && vector(g.half_extents_mm, 3) && g.half_extents_mm[2] >= 0) { z0 = g.center_mm[2] - g.half_extents_mm[2]; z1 = g.center_mm[2] + g.half_extents_mm[2] }
+  else if (Number.isFinite(g.surfaces?.[0]?.vertex_z_mm)) { z0 = z1 = g.surfaces[0].vertex_z_mm }
+  const s0 = g.surfaces?.[0], [ox, oy] = vector(s0?.aperture_center_mm, 2) ? s0.aperture_center_mm : [0, 0], sz = Number.isFinite(s0?.vertex_z_mm) ? s0.vertex_z_mm : z0
+  if (Number.isFinite(g.edge_radius_mm) && g.edge_radius_mm > 0) {
+    const lines = cylinderWireframe(g.edge_radius_mm, z0, z1, toWorld, plane, orbit)
+    if (g.model_kind === 'APERTURE_STOP' && Number.isFinite(s0?.clear_radius_mm) && s0.clear_radius_mm > 0 && s0.clear_radius_mm < g.edge_radius_mm)
+      lines.push(circleRing(s0.clear_radius_mm, sz, ox, oy).map(toWorld))
+    return lines
+  }
+  if (vector(g.edge_half_widths_mm, 2) && g.edge_half_widths_mm[0] > 0 && g.edge_half_widths_mm[1] > 0) {
+    const lines = boxWireframe([0, 0, (z0 + z1) / 2], [g.edge_half_widths_mm[0], g.edge_half_widths_mm[1], (z1 - z0) / 2], toWorld)
+    if (g.model_kind === 'APERTURE_STOP') {
+      if (Number.isFinite(s0?.clear_radius_mm) && s0.clear_radius_mm > 0) lines.push(circleRing(s0.clear_radius_mm, sz, ox, oy).map(toWorld))
+      else if (vector(s0?.clear_half_widths_mm, 2) && s0.clear_half_widths_mm[0] > 0 && s0.clear_half_widths_mm[1] > 0) lines.push(rectRing(s0.clear_half_widths_mm[0], s0.clear_half_widths_mm[1], sz, ox, oy).map(toWorld))
+    }
+    return lines
+  }
+  if (Number.isFinite(g.emitter_radius_mm) && g.emitter_radius_mm > 0) return [circleRing(g.emitter_radius_mm, 0).map(toWorld)]
+  if (g.kind === 'OPTIC_BODY' && g.status !== 'PLACEHOLDER') return shapeEnvelopeWireframe(g, toWorld, plane, orbit)
+  return []
+}
+function observationOutline(e: Data): number[][] | null {
+  const p = e?.pose?.position_mm, q = e?.pose?.quaternion_wxyz
+  if (!vector(p, 3) || !vector(q, 4)) return null
+  const a = e.aperture, offset = a?.center_offset_mm ?? [0, 0]
+  if (!a || !vector(offset, 2)) return null
+  const shape = String(a.shape).toLowerCase(), w = a.half_width_mm, h = a.half_height_mm, r = a.radius_mm
+  let local: number[][]
+  if (shape === 'rectangle' && Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0)
+    local = [[-w, -h], [w, -h], [w, h], [-w, h], [-w, -h]]
+  else if (shape === 'circle' && Number.isFinite(r) && r > 0)
+    local = Array.from({ length: 65 }, (_, k) => [r * Math.cos(k * Math.PI / 32), r * Math.sin(k * Math.PI / 32)])
+  else return null
+  return local.map(v => worldPoint(p, q, [v[0] + offset[0], v[1] + offset[1], 0]))
+}
+export function hasUnitEnvelope(e: Data, plane = 'XY', orbit = [.5, .4]): boolean {
+  const p = e?.pose?.position_mm, q = e?.pose?.quaternion_wxyz
+  return e?.geometry?.kind === 'OPTICAL_UNIT' && vector(p, 3) && vector(q, 4) &&
+    shapeEnvelopeWireframe(e.geometry, v => worldPoint(p, q, v), plane, orbit).length > 0
+}
+export function elementOutlines(e: Data, plane = 'XY', orbit = [.5, .4], includeEnvelope = false, labels = { observation: 'observation plane', envelope: 'unit outer envelope' }): ElementShapePart[] {
+  const p = e?.pose?.position_mm, q = e?.pose?.quaternion_wxyz
+  if (!vector(p, 3) || !vector(q, 4)) return []
+  if (e.observation_id !== undefined) {
+    const pts = observationOutline(e)
+    return pts ? [{ id: `${e.observation_id}/0`, title: `${e.label ?? e.observation_id} · ${labels.observation}`, kind: 'outline', points: pts }] : []
+  }
+  const toWorld = (v: number[]) => worldPoint(p, q, v)
+  const id = String(e.element_id ?? ''), baseTitle = `${e.label ?? id}${e.geometry?.basis ? ` · ${e.geometry.basis}` : ''}`
+  if (e.geometry?.kind === 'OPTICAL_UNIT') {
+    const parts: ElementShapePart[] = []
+    if (includeEnvelope) {
+      shapeEnvelopeWireframe(e.geometry, toWorld, plane, orbit).forEach((points, k) => parts.push({ id: `${id}/env/${k}`, title: `${e.label ?? id} · ${labels.envelope}`, kind: 'envelope', points }))
+    }
+    for (const [mIdx, m] of (Array.isArray(e.geometry.members) ? e.geometry.members : []).slice(0, 64).entries()) {
+      const mp = m?.pose?.position_mm, mq = m?.pose?.quaternion_wxyz
+      if (!vector(mp, 3) || !vector(mq, 4)) continue
+      const toMemberWorld = (v: number[]) => toWorld(worldPoint(mp, mq, v))
+      const mName = String(m.member_id ?? mIdx + 1), mBasis = m.body?.basis ?? e.geometry?.basis ?? ''
+      const mTitle = `${id} / ${mName}${m.label && m.label !== mName ? ` (${m.label})` : ''}${mBasis ? ` · ${mBasis}` : ''}`
+      opticBodyPolylines(m.body, toMemberWorld, plane, orbit).forEach((points, k) => parts.push({ id: `${id}/${mName}/${k}`, title: mTitle, kind: 'outline', points }))
+    }
+    return parts
+  }
+  return opticBodyPolylines(e.geometry, toWorld, plane, orbit).map((points, k) => ({ id: `${id}/${k}`, title: baseTitle, kind: 'outline', points }))
+}
 export function outlinePoints(e: Data): number[][] | null {
- const p=e.pose?.position_mm,q=e.pose?.quaternion_wxyz
- if(!vector(p,3)||!vector(q,4))return null
- const a=e.aperture, offset=a?.center_offset_mm ?? [0,0]
- let local:number[][]
- if(e.observation_id!==undefined) {
-   if(!a||!vector(offset,2))return null
-   const shape=String(a.shape).toLowerCase(), w=a.half_width_mm,h=a.half_height_mm,r=a.radius_mm
-   if(shape==='rectangle'&&Number.isFinite(w)&&w>0&&Number.isFinite(h)&&h>0)
-     local=[[-w,-h],[w,-h],[w,h],[-w,h],[-w,-h]]
-   else if(shape==='circle'&&Number.isFinite(r)&&r>0)
-     local=Array.from({length:65},(_,k)=>[r*Math.cos(k*Math.PI/32),r*Math.sin(k*Math.PI/32)])
-   else return null
-   local=local.map(v=>[v[0]+offset[0],v[1]+offset[1],0])
- } else {
-   const r=e.geometry?.edge_radius_mm ?? e.geometry?.emitter_radius_mm
-   if(!Number.isFinite(r)||r<=0)return null
-   local=Array.from({length:65},(_,k)=>[r*Math.cos(k*Math.PI/32),r*Math.sin(k*Math.PI/32),0])
- }
- return local.map(v=>worldPoint(p,q,v))
+  if (e?.observation_id !== undefined) return observationOutline(e)
+  return elementOutlines(e)[0]?.points ?? null
 }
 export function dragPanDelta(dx:number,dy:number,width:number,height:number):[number,number] {
  const w=Number.isFinite(width)&&width>0?width:1,h=Number.isFinite(height)&&height>0?height:1
@@ -52,10 +167,10 @@ export function resolveSelection(scene:Data|undefined,monitor:string,path:string
  selectedPath:paths.find((p:Data)=>p.path_id===path)?.path_id??paths[0]?.path_id,
  validCrossing:Number.isInteger(crossing)&&crossing>=0&&crossing<=100}
 }
-export function OpticalLayout({ report, onSelect }: { report: Data | null; onSelect: (id: string) => void }) {
+export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }: { report: Data | null; onSelect: (id: string) => void; defaultShowEnvelope?: boolean }) {
  const { t } = useI18n()
 
-  const [plane,setPlane] = useState('XY'), [zoom,setZoom] = useState(1), [pan,setPan] = useState([0,0]), [orbit,setOrbit] = useState([.5,.4]), [runConfig,setRunConfig] = useState('')
+  const [plane,setPlane] = useState('XY'), [zoom,setZoom] = useState(1), [pan,setPan] = useState([0,0]), [orbit,setOrbit] = useState([.5,.4]), [runConfig,setRunConfig] = useState(''), [showEnvelope,setShowEnvelope] = useState(defaultShowEnvelope)
   const runConfigs: string[] = Array.isArray(report?.runConfigurations) ? report.runConfigurations : []
   const selectedRunConfig = runConfigs.includes(runConfig) ? runConfig : (report?.activeConfiguration ?? runConfigs[0] ?? '')
   const activeScience = (selectedRunConfig && report?.configurationScience?.[selectedRunConfig]) || report?.science
@@ -65,15 +180,19 @@ export function OpticalLayout({ report, onSelect }: { report: Data | null; onSel
   const project = (p:number[]) => projectPoint(p,plane,orbit)
   const lines = nativeLines.map(l=>({...l,points:l.points.map(project)}))
   const elements = [...(scene.elements ?? []),...(scene.observation_planes ?? [])].slice(0,512)
-  const points = lines.flatMap(l => l.points).concat(elements.flatMap(e => outlinePoints(e) ?? [e.pose.position_mm]).map(project))
+  const envelopeAvailable = elements.some(e => hasUnitEnvelope(e, plane, orbit))
+  const activeEnvelope = showEnvelope && envelopeAvailable
+  const labels = { observation: t('layout.observation'), envelope: t('layout.unitEnvelope') }
+  const elementShapes = elements.map(e => ({ e, parts: elementOutlines(e, plane, orbit, activeEnvelope, labels) }))
+  const points = lines.flatMap(l => l.points).concat(elementShapes.flatMap(({ e, parts }) => parts.length ? parts.flatMap(part => part.points) : [e.pose.position_mm]).map(project))
   if (!points.length) return <p>{t('layout.noGeometry')} </p>
   const xs = points.map(p=>p[0]), ys=points.map(p=>p[axis]), minX=Math.min(...xs), maxX=Math.max(...xs), minY=Math.min(...ys), maxY=Math.max(...ys)
   const scale = Math.min(700/Math.max(maxX-minX,1),220/Math.max(maxY-minY,25)), cx=(minX+maxX)/2, cy=(minY+maxY)/2
   const screenProjected = (p: number[]) => [400+(p[0]-cx)*scale,150-(p[axis]-cy)*scale]
   const screen = (p:number[]) => screenProjected(project(p))
-  return <><div className="plot-controls">{runConfigs.length>0&&<label>{t('science.runConfiguration')} <select aria-label={t('science.runConfiguration')} value={selectedRunConfig} onChange={e=>setRunConfig(e.target.value)}>{runConfigs.map(id=><option key={id} value={id}>{id}</option>)}</select></label>}<select aria-label={t('layout.projection')} value={plane} onChange={e=>setPlane(e.target.value)}><option>XY</option><option>XZ</option><option>3D</option></select><button onClick={()=>setZoom(Math.min(32,zoom*1.5))}>{t('layout.zoomIn')} </button><button onClick={()=>setZoom(Math.max(.2,zoom/1.5))}>{t('layout.zoomOut')} </button><button onClick={()=>{setZoom(1);setPan([0,0])}}>{t('layout.fit')} </button></div><svg className="optics-svg" viewBox="0 0 800 300" aria-label={t('layout.label', { plane })} onPointerDown={e=>{const svg=e.currentTarget;if(e.button!==0)return;try{svg.setPointerCapture(e.pointerId);svg.dataset.last=`${e.clientX},${e.clientY}`}catch{delete svg.dataset.last}}} onPointerMove={e=>{const svg=e.currentTarget;if(!svg.hasPointerCapture(e.pointerId))return;const last=(svg.dataset.last??`${e.clientX},${e.clientY}`).split(',').map(Number);const dx=e.clientX-last[0],dy=e.clientY-last[1];if(plane==='3D')setOrbit(o=>[o[0]+dx*.01,o[1]+dy*.01]);else{const delta=dragPanDelta(dx,dy,svg.clientWidth,svg.clientHeight);setPan(p=>[p[0]+delta[0],p[1]+delta[1]])}svg.dataset.last=`${e.clientX},${e.clientY}`}} onPointerUp={e=>{const svg=e.currentTarget;delete svg.dataset.last;try{if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId)}catch{}}} onPointerCancel={e=>{const svg=e.currentTarget;delete svg.dataset.last;try{if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId)}catch{}}} onLostPointerCapture={e=>{delete e.currentTarget.dataset.last}}>
+  return <><div className="plot-controls">{runConfigs.length>0&&<label>{t('science.runConfiguration')} <select aria-label={t('science.runConfiguration')} value={selectedRunConfig} onChange={e=>setRunConfig(e.target.value)}>{runConfigs.map(id=><option key={id} value={id}>{id}</option>)}</select></label>}<select aria-label={t('layout.projection')} value={plane} onChange={e=>setPlane(e.target.value)}><option>XY</option><option>XZ</option><option>3D</option></select><button onClick={()=>setZoom(Math.min(32,zoom*1.5))}>{t('layout.zoomIn')} </button><button onClick={()=>setZoom(Math.max(.2,zoom/1.5))}>{t('layout.zoomOut')} </button><button onClick={()=>{setZoom(1);setPan([0,0])}}>{t('layout.fit')} </button><label className="plot-toggle"><input type="checkbox" checked={activeEnvelope} disabled={!envelopeAvailable} onChange={e=>setShowEnvelope(e.target.checked)}/>{t('layout.showEnvelope')}</label></div><svg className="optics-svg" viewBox="0 0 800 300" aria-label={t('layout.label', { plane })} onPointerDown={e=>{const svg=e.currentTarget;if(e.button!==0)return;try{svg.setPointerCapture(e.pointerId);svg.dataset.last=`${e.clientX},${e.clientY}`}catch{delete svg.dataset.last}}} onPointerMove={e=>{const svg=e.currentTarget;if(!svg.hasPointerCapture(e.pointerId))return;const last=(svg.dataset.last??`${e.clientX},${e.clientY}`).split(',').map(Number);const dx=e.clientX-last[0],dy=e.clientY-last[1];if(plane==='3D')setOrbit(o=>[o[0]+dx*.01,o[1]+dy*.01]);else{const delta=dragPanDelta(dx,dy,svg.clientWidth,svg.clientHeight);setPan(p=>[p[0]+delta[0],p[1]+delta[1]])}svg.dataset.last=`${e.clientX},${e.clientY}`}} onPointerUp={e=>{const svg=e.currentTarget;delete svg.dataset.last;try{if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId)}catch{}}} onPointerCancel={e=>{const svg=e.currentTarget;delete svg.dataset.last;try{if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId)}catch{}}} onLostPointerCapture={e=>{delete e.currentTarget.dataset.last}}>
     <g transform={`translate(${400+pan[0]} ${150+pan[1]}) scale(${zoom}) translate(-400 -150)`}>{lines.map(l=><polyline key={l.id} className={`ray-${l.kind}`} points={l.points.map(p=>screenProjected(p).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke"><title>{t('layout.points', { id: l.id })}</title></polyline>)}
-    {elements.map((e,i)=>{const p=e.pose?.position_mm,q=e.pose?.quaternion_wxyz;if(!p||!q)return null;const outline=outlinePoints(e);const [x,y]=screen(p);return <g key={i} onClick={()=>onSelect(e.element_id ?? e.observation_id)} className="layout-element"><title>{e.label ?? e.observation_id} · {e.geometry?.basis ?? t('layout.observation')}</title>{outline ? <polyline className="optic-outline" points={outline.map(v=>screen(v).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke"/> : <circle cx={x} cy={y} r={3}/>}<text x={x+4} y={y-18} fontSize={12/zoom}>{e.element_id ?? e.observation_id}{!outline?t('layout.placeholder'):''}</text></g>})}</g>
+    {elementShapes.map(({e,parts},i)=>{const p=e.pose?.position_mm,q=e.pose?.quaternion_wxyz;if(!p||!q)return null;const [x,y]=screen(p);return <g key={i} onClick={()=>onSelect(e.element_id ?? e.observation_id)} className="layout-element"><title>{`${e.label ?? e.element_id ?? e.observation_id ?? ''} · ${e.geometry?.basis ?? t('layout.observation')}`}</title>{parts.length ? parts.map(part=><polyline key={part.id} className={part.kind==='envelope'?'optic-envelope':'optic-outline'} points={part.points.map(v=>screen(v).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke"><title>{part.title}</title></polyline>) : <circle cx={x} cy={y} r={3}/>}<text x={x+4} y={y-18} fontSize={12/zoom}>{e.element_id ?? e.observation_id}{!parts.length?t('layout.placeholder'):''}</text></g>})}</g>
     <text x="10" y="288">{t(plane === '3D' ? 'layout.orbitHelp' : 'layout.panHelp', { plane })}</text></svg><p className="source-note">{t('layout.note')} </p></>
 }
 export function flattenData(value: unknown, prefix='', rows: [string,string][]=[], nullText='Unknown / null'): [string,string][] {
