@@ -15,7 +15,7 @@ parent: rimeoptics-architecture
 
 ### 已实现科学视图与固定比较
 
-- 光路为 Engine scene v3 原生 chief/pupil 追迹点，支持 XY/XZ 等比例投影、缩放/平移，以及可拖动旋转的 3D 正交线框。二维拖拽在同步事件阶段读取目标尺寸，再转换 viewBox 坐标；pointerup/pointercancel 均清理指针捕获与拖拽状态。轮廓按原生位姿/四元数投影口径截面：观察面矩形/圆形及偏心、组件 edge/emitter 半径；未知形状明确 placeholder，不把矩形传感器画成圆。不是曲面 sag 重建、实体 CAD、光真实渲染或衍射传播，source marker 可能是上游占位。
+- 光路为 Engine scene v3 原生 chief/pupil 追迹点，支持 XY/XZ 等比例投影、缩放/平移，以及可拖动旋转的 3D 正交线框。二维拖拽在同步事件阶段读取目标尺寸，再转换 viewBox 坐标；pointerup/pointercancel 均清理指针捕获与拖拽状态。轮廓按原生位姿/四元数投影口径与实体截面：观察面矩形/圆形及偏心、单体组件（`OPTIC_BODY` 圆/矩/圆柱/盒体/凸多面体及光源 `emitter_radius_mm`），以及 `OPTICAL_UNIT` 复合组件（默认展开投影内部各 `members` 元件，避免外筒遮挡与撑大视图，用户亦可通过工具栏开关叠加虚线外包络；画布仅标顶层组件 ID，成员身份置于悬停提示）；真正缺失或上游占位形状明确标 placeholder，不把矩形传感器画成圆。不是曲面 sag 重建、实体 CAD、光真实渲染或衍射传播，source marker 可能是上游占位。
 - 显式分析包含 describe、power-budget、targets、readings、rays、wavefront、sensor-imaging。monitor/path 来自当前有效 scene，切换报告后无效选择回退；crossing 必须为 0–100 整数。射线图是几何交点（mm），wavefront 是 pupil 采样与 OPD waves、RMS/PV，不称为衍射 PSF。
 - sensor-imaging 提供远物多视场、多波长及权重、频率网格、递增 pupil 密度和可选收敛容差编辑；当前工作台上限为 16 视场、8 光谱线、32 频率、4 密度（16–257）。显示原生 meridional/sagittal MTF、焦距、F-number、照度/畸变及每量状态、原因和数值收敛信息。缺失值不当作零；未通过/未检查的数值不宣称已认证。曲线只连接请求频率，不补插物理预测；模型限直接远物折射，不包括 ghosts/scattering。
 - 每次 query 保留 analysis/task ID、input SHA256、设置、环境、实际 CommandRecord、data/error。Pin result 将 main 所有的分析 ID 固定为最近两个，在当前项目目录保存；compare 显示各自身份、单位/有效性和设置差异，不自动相减。非当前 task（包括当前计算已清空）标 HISTORICAL / NOT CURRENT，不冒充当前设计结果。相同目录项目共享目录级 pins；不同目录不会因同名同字节串用。

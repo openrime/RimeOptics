@@ -24,7 +24,8 @@ export function validRayResult(v: any, wave = false): boolean {
 export function validScene(v: any): boolean {
   const pose = (p: any) => record(p) && vector(p.position_mm, 3) && vector(p.quaternion_wxyz, 4)
   const ray = (r: any) => r === null || record(r) && optional(r.points_mm, x => list(x, p => vector(p, 3)))
-  const element = (e: any) => record(e) && pose(e.pose) && optional(e.geometry, g => record(g) && optional(g.basis, text)) && optional(e.aperture, record) &&
+  const member = (m: any) => record(m) && pose(m.pose) && record(m.body) && ['member_id','label','optical_model_id'].every(k => optional(m[k], text))
+  const element = (e: any) => record(e) && pose(e.pose) && optional(e.geometry, g => record(g) && optional(g.basis, text) && optional(g.members, x => list(x, member))) && optional(e.aperture, record) &&
     ['element_id','observation_id','label'].every(k => optional(e[k], text))
   return record(v) && optional(v.elements, x => list(x, element)) && optional(v.observation_planes, x => list(x, e => element(e) && text(e.observation_id))) &&
     optional(v.beam_paths, x => list(x, p => record(p) && text(p.path_id) && optional(p.chief_ray, ray) && optional(p.pupil_rays, x => list(x, ray))))
