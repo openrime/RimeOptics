@@ -3,6 +3,7 @@ import type { Locale } from '../shared/i18n'
 const dictionary = {
   'menu.file': ['文件', 'File'], 'menu.edit': ['编辑', 'Edit'], 'menu.view': ['视图', 'View'], 'menu.language': ['语言', 'Language'],
   'menu.new': ['新建', 'New'], 'menu.open': ['打开…', 'Open…'], 'menu.save': ['保存', 'Save'], 'menu.quit': ['退出', 'Quit'],
+  'dialog.saveNativeJson': ['保存原生 JSON 副本', 'Save native JSON copy'],
   'dialog.openProject': ['打开项目', 'Open project'], 'dialog.saveProject': ['保存项目', 'Save project'], 'dialog.projectJson': ['项目 JSON', 'Project JSON'],
   'dialog.nativeProject': ['原生项目', 'Native Project'], 'dialog.cancel': ['取消', 'Cancel'], 'dialog.copy': ['复制', 'Copy'],
   'dialog.importPortable': ['导入/打开已验证的便携目录包', 'Import/open verified portable directory package'],

@@ -1,7 +1,12 @@
 import { I18nProvider } from './i18n'
 import type { ReactNode } from 'react'
 import { expect, it } from 'vitest'
-import { worldPoint, sceneLines, flattenData } from './science-view'
+import { dragPanDelta, worldPoint, sceneLines, flattenData } from './science-view'
+it('scales drag deltas into finite viewBox coordinates and handles zero-size targets',()=>{
+ expect(dragPanDelta(50,25,400,150)).toEqual([100,50])
+ expect(dragPanDelta(50,25,0,0)).toEqual([40000,7500])
+ expect(dragPanDelta(Number.NaN,Infinity,400,150)).toEqual([0,0])
+})
 it('transforms native local geometry by wxyz pose',()=> {
  expect(worldPoint([10,20,30],[.5,.5,.5,.5],[0,0,2])).toEqual([12,20,30])
 })

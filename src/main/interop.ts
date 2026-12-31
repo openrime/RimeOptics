@@ -5,8 +5,7 @@ import { Engine, execute, runtimeEnvironment } from './engine'
 import { inspectBytes } from './project-store'
 import { resourceReferences, safeResourcePath } from './project-resources'
 import { noticeBytes, readNotices, sha256 } from './resource-notices'
-import { validateInterop } from '../shared/interop'
-export interface ResourcePreview {token:string;kind:'lens'|'case'|'import';native:string;sha256:string;details:unknown;notices:unknown}
+import { validateInterop, type ResourcePreview } from '../shared/interop'
 interface Staged {directory:string;project:string;preview:ResourcePreview;notices:Buffer}
 export class Interop {
  private previews=new Map<string,Staged>()
@@ -78,6 +77,32 @@ export class Interop {
   return this.remember(directory,project,'import',audit,{sourceName:basename(source),sourceSha256:sha256(bytes),audit,notice:'Source rights remain with its owner. Reader warnings and approximations are not compatibility certification.'})
  }
  get(token:string){const item=this.previews.get(token);if(!item)throw new Error('Preview expired; inspect again.');return item}
+ async saveNative(token:string,destination:string){
+  if(extname(destination).toLowerCase()!=='.json')throw new Error('Choose a new .json filename.')
+  const item=this.get(token),bytes=await readFile(item.project)
+  if(sha256(bytes)!==item.preview.sha256)throw new Error('Preview changed; inspect again.')
+  inspectBytes(bytes)
+  await safeResourcePath(dirname(destination),basename(destination))
+  const destinations=[`${destination}.notices.json`,destination]
+  for(const path of destinations){try{await lstat(path);throw new Error('JSON copy and notices require new destinations.')}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}}
+  const directory=await mkdtemp(join(dirname(destination),'.rimeoptics-preview-')),created:{source:string;destination:string}[]=[]
+  try{
+   await writeFile(join(directory,'project.json'),bytes,{flag:'wx'})
+   await writeFile(join(directory,'notices.json'),item.notices,{flag:'wx'})
+   for(const [from,to] of [[join(directory,'project.json'),destination],[join(directory,'notices.json'),`${destination}.notices.json`]]){await link(from,to);created.push({source:from,destination:to})}
+   return destination
+  }catch(e){
+   const failures:unknown[]=[]
+   for(const file of created){
+    try{
+     const [source,target]=await Promise.all([lstat(file.source,{bigint:true}),lstat(file.destination,{bigint:true})])
+     if(source.dev===target.dev&&source.ino!==0n&&source.ino===target.ino&&!target.isSymbolicLink())await rm(file.destination)
+    }catch(rollback){if((rollback as NodeJS.ErrnoException).code!=='ENOENT')failures.push(rollback)}
+   }
+   if(failures.length)throw new AggregateError([e,...failures],'JSON copy failed and rollback was incomplete.')
+   throw e
+  }finally{await rm(directory,{recursive:true,force:true})}
+ }
  async publish(token:string,destination:string){
   if(extname(destination).toLowerCase()!=='.json')throw new Error('Choose a NEW .json native project filename.')
   const item=this.get(token),bytes=await readFile(item.project)
