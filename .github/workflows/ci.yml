@@ -27,7 +27,11 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
-      - name: Unit and integration tests available without private Python
+      - name: Bootstrap official uv
+        run: npm run runtime:bootstrap
+      - name: Prepare and validate private Python and Engine
+        run: npm run runtime:validate
+      - name: Unit and available private-runtime integration tests
         run: npm test
       - name: Build and typecheck
         run: npm run build

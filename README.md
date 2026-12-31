@@ -60,7 +60,7 @@ Finished screenshots are `.thinkrail/context/screenshots/desktop-<timestamp>-lig
 
 ## GitHub Actions CI and desktop releases
 
-[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`, using Windows and Node.js 22. It installs locked npm dependencies, runs the Vitest suite, builds/typechecks, and checks the sandboxed Electron shell, themes, language switching/persistence, and development CSS loading. Private-Python integration tests skip when their explicit runtime fixture is absent; this CI is not full numerical acceptance.
+[CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`, using Windows and Node.js 22. It installs locked npm dependencies, bootstraps official uv, prepares and validates a fresh app-private Python/Engine environment, runs the Vitest suite, builds/typechecks, and checks the sandboxed Electron shell, themes, language switching/persistence, and development CSS loading. Legacy fixture-specific tests still skip when their separate fixture is absent; this CI is not full numerical acceptance.
 
 [Desktop Release](.github/workflows/desktop-release.yml) builds a Windows x64 portable EXE on a `v*` version tag or by manual Actions dispatch for an existing version tag. The tag must match `package.json`, such as `v0.1.0`. It uploads the EXE and SHA-256 checksums as Actions artifacts and creates a **draft GitHub Release** for inspection before publication. It does not create tags automatically.
 
