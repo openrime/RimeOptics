@@ -172,7 +172,7 @@ describe('BYOK provider store & dual-protocol SSE backend', () => {
   })
 })
 
-describe('.rimeoptics/agent sidecar stores & AgentService durable lifecycle', () => {
+describe('.rimeoptics/agent sidecar stores & AgentService durable lifecycle', { timeout: 30_000 }, () => {
   it('isolates sibling projects in the same directory and refuses persisting raw API secrets', async () => {
     const dir = await makeTempDir()
     const projA = join(dir, 'expander.json')

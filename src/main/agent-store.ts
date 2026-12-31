@@ -148,6 +148,7 @@ function deriveSessionTitle(entries: readonly AgentSessionEntry[], fallback: str
 
 class FileAgentSessionStore implements AgentSessionStore {
   private tail = Promise.resolve()
+  private readonly cache = new Map<string, { serializedEntries: string[]; checkpoints: AgentCheckpoint[]; exists: boolean }>()
 
   constructor(
     private readonly projectDir: string,
@@ -178,16 +179,26 @@ class FileAgentSessionStore implements AgentSessionStore {
 
   private async readVerifiedState(sessionId: string): Promise<{
     verifier: InMemorySessionStore
+    serializedEntries: string[]
     entries: AgentSessionEntry[]
     checkpoints: AgentCheckpoint[]
     exists: boolean
   }> {
-    const dir = await this.sessionDir(sessionId, false)
-    const rawEntries = await readSafeJson<string[]>(this.projectDir, join(dir, 'entries.json'))
-    const rawCheckpoints = await readSafeJson<AgentCheckpoint[]>(this.projectDir, join(dir, 'checkpoints.json'))
+    let rawEntries: string[] | null
+    let rawCheckpoints: AgentCheckpoint[] | null
+    const cached = this.cache.get(sessionId)
+    if (cached) {
+      rawEntries = cached.exists ? cached.serializedEntries : null
+      rawCheckpoints = cached.exists ? cached.checkpoints : null
+    } else {
+      const dir = await this.sessionDir(sessionId, false)
+      rawEntries = await readSafeJson<string[]>(this.projectDir, join(dir, 'entries.json'))
+      rawCheckpoints = await readSafeJson<AgentCheckpoint[]>(this.projectDir, join(dir, 'checkpoints.json'))
+    }
     const verifier = new InMemorySessionStore()
     if (rawEntries === null && rawCheckpoints === null) {
-      return { verifier, entries: [], checkpoints: [], exists: false }
+      this.cache.set(sessionId, { serializedEntries: [], checkpoints: [], exists: false })
+      return { verifier, serializedEntries: [], entries: [], checkpoints: [], exists: false }
     }
     if (rawEntries !== null && !Array.isArray(rawEntries)) throw new Error('Corrupt persisted session entries.')
     if (rawCheckpoints !== null && !Array.isArray(rawCheckpoints)) throw new Error('Corrupt persisted session checkpoints.')
@@ -205,10 +216,15 @@ class FileAgentSessionStore implements AgentSessionStore {
     }
     const verified = await verifier.load(sessionId)
     const verifiedCheckpoints = await verifier.listCheckpoints(sessionId)
+    const finalEntries = verified?.entries ?? parsedEntries
+    const finalSerialized = finalEntries.map(item => serializeAgentSessionEntry(item))
+    const finalCheckpoints = verifiedCheckpoints.length ? verifiedCheckpoints : checkpoints
+    this.cache.set(sessionId, { serializedEntries: finalSerialized, checkpoints: finalCheckpoints, exists: true })
     return {
       verifier,
-      entries: verified?.entries ?? parsedEntries,
-      checkpoints: verifiedCheckpoints.length ? verifiedCheckpoints : checkpoints,
+      serializedEntries: finalSerialized,
+      entries: finalEntries,
+      checkpoints: finalCheckpoints,
       exists: true,
     }
   }
@@ -229,14 +245,16 @@ class FileAgentSessionStore implements AgentSessionStore {
       await state.verifier.append(sessionId, entry)
       const snapshot = await state.verifier.load(sessionId)
       const entries = snapshot?.entries ?? []
+      const nextSerialized = entries.map(item => serializeAgentSessionEntry(item))
       const dir = await this.sessionDir(sessionId, true)
       await writeSafeJson(
         this.projectDir,
         join(dir, 'entries.json'),
-        entries.map(item => serializeAgentSessionEntry(item)),
+        nextSerialized,
         this.forbiddenSecret,
       )
       await this.onIndexUpdate(sessionId, entries)
+      this.cache.set(sessionId, { serializedEntries: nextSerialized, checkpoints: state.checkpoints, exists: true })
     })
   }
 
@@ -253,6 +271,11 @@ class FileAgentSessionStore implements AgentSessionStore {
         await writeSafeJson(this.projectDir, join(dir, 'entries.json'), [], this.forbiddenSecret)
       }
       await writeSafeJson(this.projectDir, join(dir, 'checkpoints.json'), checkpoints, this.forbiddenSecret)
+      this.cache.set(checkpoint.sessionId, {
+        serializedEntries: state.serializedEntries,
+        checkpoints,
+        exists: true,
+      })
     })
   }
 
@@ -346,6 +369,7 @@ class FileAgentArtifactStore implements AgentArtifactStore {
 
 class FileAgentLedger implements RuntimeLedger {
   private tail = Promise.resolve()
+  private cachedRecords: LedgerRecord[] | null = null
 
   constructor(
     private readonly projectDir: string,
@@ -363,9 +387,12 @@ class FileAgentLedger implements RuntimeLedger {
     const dir = createDir
       ? await ensureSafeAgentDirectory(this.projectDir, this.projectSubdir)
       : join(resolve(this.projectDir), '.rimeoptics', 'agent', ...this.projectSubdir)
-    const raw = await readSafeJson<LedgerRecord[]>(this.projectDir, join(dir, 'ledger.json'))
+    const raw = this.cachedRecords ?? await readSafeJson<LedgerRecord[]>(this.projectDir, join(dir, 'ledger.json'))
     const ledger = new InMemoryLedger()
-    if (raw === null) return { ledger, records: [], dir }
+    if (raw === null) {
+      this.cachedRecords = []
+      return { ledger, records: [], dir }
+    }
     if (!Array.isArray(raw)) throw new Error('Corrupt persisted agent ledger.')
     const verified: LedgerRecord[] = []
     for (const item of raw) {
@@ -373,6 +400,7 @@ class FileAgentLedger implements RuntimeLedger {
       await ledger.append(item)
       verified.push(item)
     }
+    this.cachedRecords = verified
     return { ledger, records: verified, dir }
   }
 
@@ -382,6 +410,7 @@ class FileAgentLedger implements RuntimeLedger {
       await state.ledger.append(record)
       const nextRecords = [...state.records, record]
       await writeSafeJson(this.projectDir, join(state.dir, 'ledger.json'), nextRecords, this.forbiddenSecret)
+      this.cachedRecords = nextRecords
     })
   }
 
