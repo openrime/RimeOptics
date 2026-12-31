@@ -43,6 +43,8 @@ test('search Lens, inspect native JSON, save a copy, and copy/open without path 
     await inspect.waitFor();await inspect.click()
     const native=page.locator('.native-json-preview')
     await native.waitFor()
+    const previewBox=await page.locator('.resource-preview').boundingBox(),viewport=await page.evaluate(()=>({width:innerWidth,height:innerHeight}));assert.ok(previewBox)
+    assert.ok(previewBox.y<viewport.height&&previewBox.y+previewBox.height>0,`Native preview was not visible: ${JSON.stringify({previewBox,viewport})}`)
     const text=await native.innerText(),document=JSON.parse(text)
     assert.ok(Array.isArray(document.components)&&document.components.length>0)
     assert.ok(Array.isArray(document.optical_models)&&document.optical_models.length>0)
