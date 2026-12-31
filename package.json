@@ -25,15 +25,20 @@
   "build": {
     "appId": "org.rimeoptics.desktop",
     "productName": "RimeOptics",
+    "icon": "docs/images/rimeoptics-icon.png",
     "directories": { "output": "release" },
-    "files": ["out/**/*", "package.json"],
+    "files": ["out/**/*", "docs/images/rimeoptics-icon.png", "package.json"],
     "extraResources": [
       { "from": "resources/tools", "to": "tools" },
       { "from": "resources/runtime", "to": "runtime" },
       { "from": "resources/examples", "to": "examples" }
     ],
     "asar": true,
-    "win": { "target": [{ "target": "portable", "arch": ["x64"] }], "signAndEditExecutable": false },
+    "win": {
+      "icon": "docs/images/rimeoptics-icon.png",
+      "target": [{ "target": "portable", "arch": ["x64"] }],
+      "signExecutable": false
+    },
     "portable": { "artifactName": "RimeOptics-${version}-win-x64-portable.exe" }
   },
   "devDependencies": {

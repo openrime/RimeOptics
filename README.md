@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/rimeoptics-icon.png" alt="RimeOptics icon" width="128" height="128" />
+</p>
+
 # RimeOptics desktop workbench
 
 A local-first agentic optical design and physical simulation workbench based on opensci-optics.com.

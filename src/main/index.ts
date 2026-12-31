@@ -2,7 +2,7 @@ import { Optimization } from './optimization'
 import { validateOptimizeRequest } from '../shared/optimization'
 import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
-import { app, BrowserWindow, dialog, ipcMain, Menu, session } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session } from 'electron'
 import { writeFile } from 'node:fs/promises'
 import { analysisSvg } from './science-export'
 import { join, dirname, basename } from 'node:path'
@@ -100,12 +100,17 @@ async function perform(action: Action): Promise<ProjectResult> {
     return { status: 'error', message }
   } finally { busy = false }
 }
+const appIconPath = join(__dirname, '../../docs/images/rimeoptics-icon.png')
+if (process.platform === 'win32') app.setAppUserModelId('org.rimeoptics.desktop')
+
 function createWindow(): void {
   appUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
     ? new URL(process.env.ELECTRON_RENDERER_URL).href : pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  const icon = nativeImage.createFromPath(appIconPath)
   window = new BrowserWindow({
     width: 1440, height: 940, minWidth: 680, minHeight: 600, show: false,
     backgroundColor: '#101721', title: 'RimeOptics',
+    ...(icon.isEmpty() ? {} : { icon }),
     webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: true,
       contextIsolation: true, nodeIntegration: false, webSecurity: true }
   })
