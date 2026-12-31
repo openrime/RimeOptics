@@ -1,0 +1,37 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { I18nProvider } from './i18n'
+import { WorkspaceApp } from './src'
+
+describe('workspace shell layout', () => {
+  it('places status bar at the bottom of the app shell and renders three workspace tabs in both locales', () => {
+    const zh = renderToStaticMarkup(createElement(I18nProvider, { initialLocale: 'zh-CN', children: createElement(WorkspaceApp) }))
+    const en = renderToStaticMarkup(createElement(I18nProvider, { initialLocale: 'en', children: createElement(WorkspaceApp) }))
+
+    for (const html of [zh, en]) {
+      expect(html).not.toContain('workbench-notice')
+      expect(html.indexOf('<header class="header">')).toBeGreaterThan(0)
+      expect(html.indexOf('<footer class="status">')).toBeGreaterThan(html.indexOf('</main>'))
+      expect(html.endsWith('</footer></div>')).toBe(true)
+      expect(html).toContain('id="workspace-tab-components"')
+      expect(html).toContain('id="workspace-tab-opticalPath"')
+      expect(html).toContain('id="workspace-tab-analysis"')
+      expect(html).toMatch(/id="workspace-tab-components"[^>]*aria-selected="true"/)
+      expect(html).toMatch(/id="workspace-tab-opticalPath"[^>]*aria-selected="false"/)
+      expect(html).toMatch(/id="workspace-tab-analysis"[^>]*aria-selected="false"/)
+      expect(html).toMatch(/id="workspace-panel-opticalPath"[^>]*hidden=""/)
+      expect(html).toMatch(/id="workspace-panel-analysis"[^>]*hidden=""/)
+    }
+
+    expect(zh).toContain('aria-label="设计视图"')
+    expect(zh).toContain('>原生组件</button>')
+    expect(zh).toContain('>光路</button>')
+    expect(zh).toContain('>分析</button>')
+
+    expect(en).toContain('aria-label="Workspace views"')
+    expect(en).toContain('>Native components</button>')
+    expect(en).toContain('>Optical path</button>')
+    expect(en).toContain('>Analysis</button>')
+  })
+})
