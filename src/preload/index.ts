@@ -4,6 +4,12 @@ import { channels, type ProjectBridge, type ProjectResult } from '../shared/cont
 const bridge: ProjectBridge = Object.freeze({
   getLocale: () => ipcRenderer.invoke(channels.localeGet),
   setLocale: (locale: import('../shared/i18n').Locale) => ipcRenderer.invoke(channels.localeSet, locale),
+  agent: (value: import('../shared/agent').AgentRequest) => ipcRenderer.invoke(channels.agent, value),
+  onAgentEvent: (listener: (packet: import('../shared/agent').AgentStreamPacket) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, packet: import('../shared/agent').AgentStreamPacket) => listener(packet)
+    ipcRenderer.on(channels.agentEvent, handler)
+    return () => { ipcRenderer.removeListener(channels.agentEvent, handler) }
+  },
   optimize:(value:import('../shared/optimization').OptimizeRequest)=>ipcRenderer.invoke(channels.optimize,value),
   interop:(value:import('../shared/interop').InteropRequest)=>ipcRenderer.invoke(channels.interop,value),
   importResource:(value:{name:string})=>ipcRenderer.invoke(channels.importResource,value),

@@ -1,5 +1,6 @@
 import { ResourcePanel, createInitialResourceState, type ResourcePanelState } from './resource-panel'
 import { NewProjectModal } from './new-project-modal'
+import { AgentDockPanel } from './agent-dock'
 import { StrictMode, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { ProjectBridge, ProjectResult, ProjectSnapshot, ProjectTemplateId } from '../shared/contracts'
@@ -511,48 +512,31 @@ export function WorkspaceApp() {
               </div>
             </div>
           ) : (
-            <div className="inspector-content agent-dock" data-agent-dock="ready">
-              <h2>{t('agent.title')}</h2>
-              <p className="inspector-callout">{t('agent.help')}</p>
-              <div className="inspector-row"><span>{t('agent.ctxProject')}</span><strong>{project?.name ?? t('common.none')}</strong></div>
-              <div className="inspector-row"><span>{t('agent.ctxSelected')}</span><strong>{agentContext.activeProject?.selectedEntityId ?? t('common.none')}</strong></div>
-              <div className="inspector-row">
-                <span>{t('agent.ctxResource')}</span>
-                <strong>{pinnedResource ? `${pinnedResource.id} (${pinnedResource.title})` : t('common.none')}</strong>
-              </div>
-              {pinnedResource && (
-                <button type="button" className="agent-mini-btn" onClick={() => setPinnedResource(null)}>{t('agent.unpin')}</button>
-              )}
-              <div className="inspector-row"><span>{t('agent.ctxRun')}</span><strong>{agentContext.latestRun ? `exit ${agentContext.latestRun.exitCode ?? '?'}` : t('common.none')}</strong></div>
-
-              <div className="agent-actions">
-                <button type="button" disabled={busy} onClick={() => openNewWizard('brief')}>{t('agent.editBrief')}</button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setPendingPreset({ kind: 'lenses', patch: briefToVisualCriteria(brief) })
-                    setTab('resources')
-                  }}
-                >
-                  {t('agent.matchBrief')}
-                </button>
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => {
-                    if (navigator.clipboard?.writeText) {
-                      void navigator.clipboard.writeText(agentPromptText).then(() => log(t('agent.copied')), () => log(t('agent.copyFailed')))
-                    } else {
-                      log(t('agent.copyFailed'))
-                    }
-                  }}
-                >
-                  {t('agent.copyBrief')}
-                </button>
-              </div>
-              <pre className="agent-prompt-preview">{agentPromptText}</pre>
-            </div>
+            <AgentDockPanel
+              bridge={bridge}
+              busy={busy}
+              projectName={project?.name ?? null}
+              agentContext={agentContext}
+              agentPromptText={agentPromptText}
+              onUnpinResource={() => setPinnedResource(null)}
+              onOpenBriefWizard={() => openNewWizard('brief')}
+              onMatchBrief={() => {
+                setPendingPreset({ kind: 'lenses', patch: briefToVisualCriteria(brief) })
+                setTab('resources')
+              }}
+              onCopyPrompt={() => {
+                if (navigator.clipboard?.writeText) {
+                  void navigator.clipboard.writeText(agentPromptText).then(() => log(t('agent.copied')), () => log(t('agent.copyFailed')))
+                } else {
+                  log(t('agent.copyFailed'))
+                }
+              }}
+              onCalculationReport={report => {
+                setResult(report)
+                log(t('app.calculated'))
+              }}
+              onLog={log}
+            />
           )}
         </aside>
 

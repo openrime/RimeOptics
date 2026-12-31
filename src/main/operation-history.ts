@@ -82,6 +82,7 @@ export class OperationHistory {
     this.active.controller.abort()
     return { id, state: 'cancelling' }
   }
+  activeId(): string | null { return this.active && this.active.cancellable ? this.active.id : null }
   cancellable(id: string): boolean { return this.active?.id === id && this.active.cancellable }
   async detail(id: unknown) {
     const registry = await this.current(), record = registry.get(id as string)

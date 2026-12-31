@@ -1,0 +1,857 @@
+import { dirname } from 'node:path'
+import {
+  computeProposalDigest,
+  type ApprovalGate,
+  type DurableAgentTool,
+  type DurableToolExecution,
+  type ExternalStateBinding,
+  type JsonValue,
+  type PreflightDecision,
+  type ToolCallContext,
+} from 'rimeagent'
+import type { AgentProposalFieldDiff, AgentProposalPayload } from '../shared/agent'
+import { validateInterop } from '../shared/interop'
+import { reachableModels, type ModelEdit } from '../shared/model-editor'
+import { verificationPassed } from '../shared/optimization'
+import type { ProjectResult } from '../shared/contracts'
+import type { Interop } from './interop'
+import { planModelEdit } from './model-editor'
+import { validateEdit } from './native-edit'
+import type { OperationHistory } from './operation-history'
+import type { Optimization } from './optimization'
+import { inspectResources } from './project-resources'
+import { validateAnalysis } from './science'
+import type { Workspace } from './workspace'
+
+export interface OpticalToolHost {
+  readonly workspace: Workspace
+  readonly operations: OperationHistory
+  readonly interop: Interop
+  readonly optimization: Optimization
+  getBinding(): ExternalStateBinding | undefined
+  onProgress(text: string): void
+  onProjectMutated(result: ProjectResult): void
+  onCalculationCompleted(report: unknown): void
+}
+
+function toJsonRecord(value: unknown): Record<string, unknown> {
+  const normalized = JSON.parse(JSON.stringify(value ?? {}))
+  return normalized && typeof normalized === 'object' && !Array.isArray(normalized) ? normalized : { value: normalized }
+}
+
+function okResult(message: string, data?: unknown): DurableToolExecution {
+  return {
+    result: {
+      success: true,
+      message,
+      ...(data !== undefined ? { data: toJsonRecord(data) } : {}),
+    },
+  }
+}
+
+function failResult(message: string, data?: unknown): DurableToolExecution {
+  return {
+    result: {
+      success: false,
+      message,
+      ...(data !== undefined ? { data: toJsonRecord(data) } : {}),
+    },
+  }
+}
+
+function sameBinding(a: ExternalStateBinding | undefined, b: ExternalStateBinding | undefined): boolean {
+  return a?.scopeId === b?.scopeId && a?.version === b?.version
+}
+
+function parseCallArgs(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+function explainRunExitCode(exitCode: number | null | undefined): string {
+  switch (exitCode) {
+    case 0: return 'exit 0: execution finished and declared requirements met (or no targets declared); inspect physical quantities separately.'
+    case 1: return 'exit 1: execution finished, at least one declared optical requirement was NOT met.'
+    case 2: return 'exit 2: execution finished, target assessment undetermined or not applicable.'
+    case 3: return 'exit 3: execution incomplete (budget/ray-trace truncation); do not treat results as certified.'
+    default: return `exit ${exitCode ?? 'null'}: check command stderr/diagnostics.`
+  }
+}
+
+function summarizeModelUsages(doc: any): Record<string, string[]> {
+  const usages: Record<string, string[]> = {}
+  for (const comp of doc?.components ?? []) {
+    if (!comp?.optical_model_id || typeof comp.instance_id !== 'string') continue
+    for (const modelId of reachableModels(doc, comp.optical_model_id)) {
+      usages[modelId] ??= []
+      if (!usages[modelId].includes(comp.instance_id)) usages[modelId].push(comp.instance_id)
+    }
+  }
+  return usages
+}
+
+export function buildMutatingToolProposal(host: OpticalToolHost, toolName: string, args: Record<string, unknown> | null): AgentProposalPayload {
+  const store = host.workspace.store
+  if (!store.loaded) {
+    return {
+      kind: toolName === 'adopt_optimization_candidate' ? 'adopt_optimization' : toolName === 'edit_component_pose' ? 'pose_edit' : 'model_edit',
+      toolName,
+      summary: 'No active project is currently open.',
+      fields: [],
+      warning: 'Open a native JSON project before applying edits.',
+    }
+  }
+
+  let doc: any = null
+  try { doc = JSON.parse(store.snapshot().text) } catch { doc = null }
+
+  if (toolName === 'edit_component_pose') {
+    const instanceId = typeof args?.instanceId === 'string' ? args.instanceId : '?'
+    const pos = Array.isArray(args?.position) ? args!.position : []
+    const current = doc?.components?.find((c: any) => c.instance_id === instanceId)?.nominal_pose?.position_mm
+    const fields: AgentProposalFieldDiff[] = ['X', 'Y', 'Z'].map((axis, idx) => ({
+      label: `${instanceId} ${axis} (mm)`,
+      before: Array.isArray(current) && current[idx] !== undefined ? String(current[idx]) : '—',
+      after: pos[idx] !== undefined ? String(pos[idx]) : '?',
+    }))
+    let warning: string | undefined
+    try {
+      validateEdit(args)
+      if (doc?.configurations?.length) {
+        warning = 'Project defines configurations; base pose edits will be refused unless configuration overrides are addressed.'
+      }
+    } catch (e) {
+      warning = e instanceof Error ? e.message : 'Invalid pose arguments.'
+    }
+    return {
+      kind: 'pose_edit',
+      toolName,
+      summary: `Update absolute design-frame XYZ pose of component ${instanceId}`,
+      fields,
+      ...(warning ? { warning } : {}),
+    }
+  }
+
+  if (toolName === 'edit_optical_model') {
+    const intent = (args?.edit && typeof args.edit === 'object' && !Array.isArray(args.edit) ? args.edit : args) as Record<string, unknown> | null
+    const kind = typeof intent?.kind === 'string' ? intent.kind : 'unknown'
+    const fields: AgentProposalFieldDiff[] = []
+    let scopeNote: string | undefined
+    let warning: string | undefined
+
+    if (intent && doc) {
+      const usages = summarizeModelUsages(doc)
+      if (typeof intent.modelId === 'string') {
+        const users = usages[intent.modelId] ?? []
+        const scope = typeof intent.scope === 'string' ? intent.scope : undefined
+        if (scope === 'all') {
+          scopeNote = users.length > 1
+            ? `Shared model ${intent.modelId}: modifies ALL ${users.length} component instances (${users.join(', ')}).`
+            : `Modifies optical model ${intent.modelId} (used by ${users.join(', ') || '1 component'}).`
+        } else if (scope === 'instance') {
+          scopeNote = `Clones optical model ${intent.modelId} and updates instance ${String(intent.instanceId ?? '')} only.`
+        }
+      }
+
+      if (kind === 'surface') {
+        const model = doc.optical_models?.find((m: any) => m.model_id === intent.modelId)
+        const surface = model?.model?.surfaces?.find((s: any) => s.surface_id === intent.surfaceId)
+        const field = String(intent.field ?? '')
+        fields.push({
+          label: `${String(intent.modelId ?? '?')}/${String(intent.surfaceId ?? '?')}.${field}`,
+          before: surface && surface[field] !== undefined ? String(surface[field]) : '(omitted/planar)',
+          after: String(intent.value ?? '?'),
+        })
+      } else if (kind === 'medium') {
+        const model = doc.optical_models?.find((m: any) => m.model_id === intent.modelId)
+        const gap = Number(intent.gap)
+        const oldMat = Array.isArray(model?.model?.media) ? model.model.media[gap] : undefined
+        fields.push({
+          label: `${String(intent.modelId ?? '?')}.media[${String(intent.gap ?? '?')}]`,
+          before: oldMat !== undefined ? String(oldMat) : '—',
+          after: String(intent.materialId ?? '?'),
+        })
+      } else if (kind === 'asphere') {
+        const model = doc.optical_models?.find((m: any) => m.model_id === intent.modelId)
+        const surface = model?.model?.surfaces?.find((s: any) => s.surface_id === intent.surfaceId)
+        fields.push({
+          label: `${String(intent.modelId ?? '?')}/${String(intent.surfaceId ?? '?')}.aspheric_coefficients`,
+          before: Array.isArray(surface?.aspheric_coefficients) ? JSON.stringify(surface.aspheric_coefficients) : '[]',
+          after: JSON.stringify(intent.coefficients ?? []),
+        })
+      } else if (kind === 'componentPose') {
+        const comp = doc.components?.find((c: any) => c.instance_id === intent.instanceId)
+        const idx = ['x', 'y', 'z'].indexOf(String(intent.field ?? ''))
+        const beforeVal = idx >= 0 ? comp?.nominal_pose?.position_mm?.[idx] : undefined
+        fields.push({
+          label: `${String(intent.instanceId ?? '?')}.pose.${String(intent.field ?? '?')} (mm)`,
+          before: beforeVal !== undefined ? String(beforeVal) : '—',
+          after: String(intent.value ?? '?'),
+        })
+      } else if (kind === 'source') {
+        const comp = doc.components?.find((c: any) => c.instance_id === intent.instanceId)
+        const field = String(intent.field ?? '')
+        fields.push({
+          label: `${String(intent.instanceId ?? '?')}.source_model.${field}`,
+          before: comp?.source_model?.[field] !== undefined ? String(comp.source_model[field]) : '—',
+          after: String(intent.value ?? '?'),
+        })
+      } else if (kind === 'observation') {
+        const obs = doc.observations?.find((o: any) => o.observation_id === intent.observationId)
+        const field = String(intent.field ?? '')
+        const axis = ['x', 'y', 'z'].indexOf(field)
+        const beforeVal = axis >= 0 ? (obs?.pose?.position_mm?.[axis] ?? obs?.nominal_pose?.position_mm?.[axis]) : obs?.aperture?.[field]
+        fields.push({
+          label: `${String(intent.observationId ?? '?')}.${field}`,
+          before: beforeVal !== undefined ? String(beforeVal) : '—',
+          after: String(intent.value ?? '?'),
+        })
+      } else if (kind === 'aperture') {
+        const field = String(intent.field ?? '')
+        fields.push({
+          label: `aperture.${field}`,
+          before: doc.aperture?.[field] !== undefined ? String(doc.aperture[field]) : '—',
+          after: String(intent.value ?? '?'),
+        })
+      } else {
+        fields.push({
+          label: `intent.${kind}`,
+          before: 'current native state',
+          after: JSON.stringify(intent).slice(0, 240),
+        })
+      }
+
+      if (kind !== 'catalog') {
+        try {
+          planModelEdit(store.snapshot().text, intent)
+        } catch (e) {
+          warning = e instanceof Error ? e.message : 'Model edit dry-run validation failed.'
+        }
+      }
+    }
+
+    return {
+      kind: 'model_edit',
+      toolName,
+      summary: `Apply validated native model transaction (${kind})`,
+      fields,
+      ...(scopeNote ? { scopeNote } : {}),
+      ...(warning ? { warning } : {}),
+    }
+  }
+
+  const taskId = typeof args?.taskId === 'string' ? args.taskId : '?'
+  return {
+    kind: 'adopt_optimization',
+    toolName,
+    summary: `Adopt verified Kit optimization candidate from task ${taskId.slice(0, 8)}`,
+    fields: [{ label: 'Optimization taskId', before: 'current prescription', after: taskId }],
+  }
+}
+
+export function createOpticalApprovalGate(host: OpticalToolHost): ApprovalGate {
+  return {
+    async preflight(context: ToolCallContext): Promise<PreflightDecision> {
+      if (!context.annotations?.requiresApproval && !context.annotations?.destructive) {
+        return { action: 'allow' }
+      }
+      const name = context.toolCall.function.name
+      const args = parseCallArgs(context.toolCall.function.arguments)
+      let proposal = buildMutatingToolProposal(host, name, args)
+      if (name === 'adopt_optimization_candidate' && typeof args?.taskId === 'string' && host.workspace.store.loaded) {
+        try {
+          const report = await host.optimization.read(args.taskId)
+          const sep = report.result?.best?.candidate?.separation
+          const currentL2 = JSON.parse(host.workspace.store.snapshot().text)?.components?.find((c: any) => c.instance_id === 'L2')?.nominal_pose?.position_mm?.[0]
+          proposal = {
+            kind: 'adopt_optimization',
+            toolName: name,
+            summary: `Adopt Kit optimization candidate (${report.verified ? 'VERIFIED' : 'UNVERIFIED'})`,
+            fields: [
+              {
+                label: 'L2 X position (mm)',
+                before: currentL2 !== undefined ? String(currentL2) : '—',
+                after: Number.isFinite(sep) ? String(100 + sep) : 'candidate',
+              },
+              {
+                label: 'Verification gate',
+                before: String(report.result?.status ?? 'unknown'),
+                after: report.verified ? 'REPRODUCED & dense-feasible' : 'UNVERIFIED (adoption will be refused)',
+              },
+            ],
+            ...(!report.verified ? { warning: 'Candidate has NOT passed reproduction + dense verification gates.' } : {}),
+          }
+        } catch (e) {
+          proposal = {
+            ...proposal,
+            warning: e instanceof Error ? e.message : 'Unable to read optimization candidate.',
+          }
+        }
+      }
+      const jsonProposal = JSON.parse(JSON.stringify(proposal)) as JsonValue
+      return {
+        action: 'suspend',
+        reason: proposal.summary,
+        proposal: jsonProposal,
+        proposalDigest: computeProposalDigest(jsonProposal),
+      }
+    },
+  }
+}
+
+export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
+  const store = host.workspace.store
+
+  const inspectProjectTool: DurableAgentTool = {
+    name: 'inspect_project',
+    description: 'Read the active native opensci.project 2.0 summary: schema, components, poses, shared optical models, observations, configurations, targets, and declared external FILE resource status.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'parallel' },
+    async execute() {
+      if (!store.loaded || !store.path) {
+        return okResult('No native project is currently open in the workbench.', { open: false })
+      }
+      const snap = store.snapshot()
+      const doc = JSON.parse(snap.text)
+      const usages = summarizeModelUsages(doc)
+      let declaredResources: unknown[] = []
+      try {
+        declaredResources = await inspectResources(dirname(store.path), snap.text)
+      } catch {
+        declaredResources = []
+      }
+      const components = Array.isArray(doc.components)
+        ? doc.components.slice(0, 64).map((c: any) => ({
+          instanceId: c.instance_id,
+          positionMm: c.nominal_pose?.position_mm ?? null,
+          quaternionWxyz: c.nominal_pose?.quaternion_wxyz ?? null,
+          opticalModelId: c.optical_model_id ?? null,
+          catalogSku: c.product?.optical_sku ?? null,
+          sourceModel: c.source_model ?? null,
+        }))
+        : []
+      const models = Array.isArray(doc.optical_models)
+        ? doc.optical_models.slice(0, 64).map((m: any) => ({
+          modelId: m.model_id,
+          modelKind: m.model?.model_kind ?? 'unknown',
+          surfaceCount: Array.isArray(m.model?.surfaces) ? m.model.surfaces.length : 0,
+          memberCount: Array.isArray(m.model?.members) ? m.model.members.length : 0,
+          usedByComponents: usages[m.model_id] ?? [],
+        }))
+        : []
+      const observations = Array.isArray(doc.observations)
+        ? doc.observations.slice(0, 32).map((o: any) => ({
+          observationId: o.observation_id,
+          positionMm: o.pose?.position_mm ?? o.nominal_pose?.position_mm ?? null,
+          aperture: o.aperture ?? null,
+        }))
+        : []
+      const configurations = Array.isArray(doc.configurations)
+        ? doc.configurations.slice(0, 32).map((c: any) => c.configuration_id)
+        : []
+
+      return okResult(`Inspected active project ${snap.name} (${components.length} components, ${models.length} optical models).`, {
+        open: true,
+        name: snap.name,
+        schemaVersion: doc.project_schema_version ?? doc.schema_version ?? '2.0',
+        aperture: doc.aperture ?? null,
+        components,
+        opticalModels: models,
+        observations,
+        configurations,
+        targets: Array.isArray(doc.targets) ? doc.targets.slice(0, 32) : [],
+        declaredResources,
+      })
+    },
+  }
+
+  const inspectModelTool: DurableAgentTool = {
+    name: 'inspect_optical_model',
+    description: 'Read exact surfaces (radius_mm, vertex_z_mm, clear_radius_mm, conic, aspheric_coefficients), media materials, or compound members of an optical model or component.',
+    parameters: {
+      type: 'object',
+      properties: {
+        modelId: { type: 'string', description: 'Target optical_models[].model_id to inspect.' },
+        instanceId: { type: 'string', description: 'Optional component instance_id if modelId is unknown.' },
+      },
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'parallel' },
+    async execute(args) {
+      if (!store.loaded) return failResult('Open a project first.')
+      const doc = JSON.parse(store.snapshot().text)
+      let targetModelId = typeof args.modelId === 'string' ? args.modelId.trim() : ''
+      if (!targetModelId && typeof args.instanceId === 'string') {
+        const comp = doc.components?.find((c: any) => c.instance_id === args.instanceId)
+        targetModelId = comp?.optical_model_id ?? ''
+      }
+      if (!targetModelId) return failResult('Provide a valid modelId or component instanceId with an optical_model_id.')
+      const ids = reachableModels(doc, targetModelId)
+      if (!ids.length) return failResult(`Optical model ${targetModelId} was not found.`)
+      const usages = summarizeModelUsages(doc)
+      const details = ids.map(id => {
+        const entry = doc.optical_models?.find((m: any) => m.model_id === id)
+        return {
+          modelId: id,
+          modelKind: entry?.model?.model_kind ?? 'unknown',
+          usedByComponents: usages[id] ?? [],
+          surfaces: entry?.model?.surfaces ?? null,
+          media: entry?.model?.media ?? null,
+          members: entry?.model?.members ?? null,
+        }
+      })
+      return okResult(`Read ${details.length} reachable optical model definition(s) starting from ${targetModelId}.`, {
+        rootModelId: targetModelId,
+        models: details,
+        modelMaterials: doc.model_materials ?? null,
+      })
+    },
+  }
+
+  const searchLensTool: DurableAgentTool = {
+    name: 'search_lens_library',
+    description: 'Search the offline 2,803-prescription os-optics-lens library by plain keyword (brands, focal lengths, structures, patents), facets (e.g. "design_type=camera_lens", "image_format=full_frame"), numeric range filters, or target EFL.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Keyword such as "50mm", "Zeiss", "fisheye", "microscope", "US2024".' },
+        filters: { type: 'array', items: { type: 'string' }, description: 'Optional FACET=VALUE strings (max 8), e.g. ["design_type=camera_lens", "image_format=full_frame"].' },
+        where: { type: 'array', items: { type: 'string' }, description: 'Optional FACT OP VALUE strings (max 8), e.g. ["efl >= 35", "f_number <= 2.0"].' },
+        targetEflMm: { type: 'number', description: 'Optional target focal length in mm for proximity ranking.' },
+        sort: { type: 'string', enum: ['relevance', 'efl_asc', 'efl_desc', 'fnum_asc', 'ttl_asc'] },
+        includeUnconfirmed: { type: 'boolean', description: 'Include records with UNCONFIRMED evidence on constrained facts (default false).' },
+      },
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'serial' },
+    async execute(args) {
+      try {
+        const req = validateInterop({
+          kind: 'search',
+          query: typeof args.query === 'string' ? args.query.slice(0, 200) : '',
+          filters: Array.isArray(args.filters) ? args.filters.slice(0, 8).map(String) : [],
+          where: Array.isArray(args.where) ? args.where.slice(0, 8).map(String) : [],
+          ...(typeof args.targetEflMm === 'number' && Number.isFinite(args.targetEflMm) && args.targetEflMm > 0
+            ? { targetEfl: { value: args.targetEflMm } }
+            : {}),
+          sort: typeof args.sort === 'string' ? args.sort : 'relevance',
+          includeUnconfirmed: args.includeUnconfirmed === true,
+        })
+        if (req.kind !== 'search') return failResult('Invalid search schema.')
+        const res: any = await host.interop.search(req)
+        const items = Array.isArray(res?.items) ? res.items.slice(0, 15) : []
+        return okResult(`Found ${res?.total_matching ?? items.length} matching lens configurations (showing top ${items.length}). Remember: UNCONFIRMED means missing indexed evidence, never zero.`, {
+          totalMatching: res?.total_matching ?? items.length,
+          includeUnconfirmed: args.includeUnconfirmed === true,
+          candidates: items,
+        })
+      } catch (e) {
+        return failResult(e instanceof Error ? e.message : 'Lens library search failed.')
+      }
+    },
+  }
+
+  const inspectResourceTool: DurableAgentTool = {
+    name: 'inspect_library_resource',
+    description: 'Discover the 21 installed os-optics-kit engineering cases and lens facets (action="discover"), or inspect a specific lens prescription (action="lens") or Kit case (action="case") with verified SHA-256 and metrics.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['discover', 'lens', 'case'] },
+        id: { type: 'string', description: 'Lens ID or Kit case ID (required for "lens" and "case").' },
+        configuration: { type: 'string', description: 'Optional configuration ID when inspecting a multi-configuration lens.' },
+      },
+      required: ['action'],
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'serial' },
+    async execute(args) {
+      try {
+        if (args.action === 'discover') {
+          const disc: any = await host.interop.discover()
+          return okResult('Loaded installed resource catalog metadata and Kit engineering cases.', {
+            packages: disc?.packages ?? null,
+            cases: Array.isArray(disc?.cases) ? disc.cases : [],
+            facetKeys: disc?.facets ? Object.keys(disc.facets) : [],
+          })
+        }
+        const id = typeof args.id === 'string' ? args.id.trim() : ''
+        if (!id) return failResult('Provide a valid resource id.')
+        if (args.action === 'case') {
+          const req = validateInterop({ kind: 'case', id })
+          if (req.kind !== 'case') return failResult('Invalid case request.')
+          const preview = await host.interop.case(req.id)
+          const parsed = JSON.parse(preview.native)
+          return okResult(`Inspected Kit case ${id} (SHA-256 ${preview.sha256.slice(0, 12)}…).`, {
+            id,
+            sha256: preview.sha256,
+            details: preview.details,
+            componentCount: parsed?.components?.length ?? 0,
+            modelCount: parsed?.optical_models?.length ?? 0,
+            observationCount: parsed?.observations?.length ?? 0,
+          })
+        }
+        const cfg = typeof args.configuration === 'string' && args.configuration.trim() ? args.configuration.trim() : null
+        const req = validateInterop({ kind: 'inspect', id, configuration: cfg })
+        if (req.kind !== 'inspect') return failResult('Invalid lens inspect request.')
+        const preview = await host.interop.lens(req.id, req.configuration)
+        const parsed = JSON.parse(preview.native)
+        return okResult(`Inspected lens prescription ${id} (SHA-256 ${preview.sha256.slice(0, 12)}…).`, {
+          id,
+          configuration: cfg,
+          sha256: preview.sha256,
+          details: preview.details,
+          configurations: Array.isArray(parsed?.configurations) ? parsed.configurations.map((c: any) => c.configuration_id) : [],
+          componentCount: parsed?.components?.length ?? 0,
+          modelCount: parsed?.optical_models?.length ?? 0,
+        })
+      } catch (e) {
+        return failResult(e instanceof Error ? e.message : 'Resource inspection failed.')
+      }
+    },
+  }
+
+  const listTasksTool: DurableAgentTool = {
+    name: 'list_project_tasks',
+    description: 'List recent persisted calculation/analysis/optimization tasks and pinned analyses for the active project, including SHA-256 freshness against current project bytes.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'serial' },
+    async execute() {
+      try {
+        const registry = await host.operations.current()
+        const currentSha = store.loaded
+          ? (await import('node:crypto')).createHash('sha256').update(store.bytes()).digest('hex')
+          : null
+        const tasks = registry.list().slice(0, 20).map(r => ({
+          id: r.id,
+          type: r.type,
+          status: r.status,
+          projectHash: r.projectHash,
+          freshForCurrentProject: currentSha ? r.projectHash === currentSha : false,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+          error: r.error ?? null,
+        }))
+        const pins = store.loaded ? await host.workspace.history() : []
+        return okResult(`Found ${tasks.length} recorded task(s) and ${pins.length} pinned analysis record(s).`, {
+          currentProjectSha256: currentSha,
+          tasks,
+          pinnedAnalysisIds: pins.map((p: any) => p.analysisId),
+        })
+      } catch (e) {
+        return failResult(e instanceof Error ? e.message : 'Unable to read task history.')
+      }
+    },
+  }
+
+  const runSimulationTool: DurableAgentTool = {
+    name: 'run_simulation',
+    description: 'Run a real os-optics calculation ("project run") on the active native project automatically without mutating project JSON. Updates the workbench Optical Path and Latest Calculation views.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
+    async execute() {
+      const before = host.getBinding()
+      if (!store.loaded || !before) return failResult('Open a native project before running a simulation.')
+      try {
+        const report = await host.operations.run('run', () => host.workspace.run(text => host.onProgress(text)))
+        host.onCalculationCompleted(report)
+        const exitCode = report.command?.exitCode ?? null
+        return {
+          result: {
+            success: true,
+            message: `Simulation task ${report.taskId} finished (${explainRunExitCode(exitCode)}).`,
+            data: toJsonRecord({
+              taskId: report.taskId,
+              inputSha256: report.inputSha256,
+              exitCode,
+              exitSemantic: explainRunExitCode(exitCode),
+              runConfigurations: (report as any).runConfigurations ?? [],
+              activeConfiguration: (report as any).activeConfiguration ?? null,
+              summary: report.summary ?? null,
+              simulationResult: (report.science as any)?.['simulation_result.json'] ?? null,
+              scienceErrors: report.scienceErrors,
+              artifactCount: report.artifacts.length,
+            }),
+          },
+          receipt: { operationId: report.taskId },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(e instanceof Error ? e.message : 'Simulation execution failed.')
+      }
+    },
+  }
+
+  const analyzeSimulationTool: DurableAgentTool = {
+    name: 'analyze_simulation',
+    description: 'Run an explicit os-optics scientific analysis on a completed run taskId in this session: describe, power-budget, targets, readings, rays, wavefront, or sensor-imaging.',
+    parameters: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'UUID of a run_simulation task executed in this session.' },
+        kind: { type: 'string', enum: ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging'] },
+        configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration runs.' },
+        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging; optional for rays).' },
+        path: { type: 'string', description: 'Optical path ID from optical_scene (required for wavefront; optional for rays).' },
+        crossing: { type: 'integer', description: 'Optional crossing index 0..100 for rays/wavefront.' },
+        wavelength: { type: 'number', description: 'Reference wavelength in nm for quick sensor-imaging (100..20000).' },
+        angle: { type: 'number', description: 'Field angle in deg for quick sensor-imaging (0..30).' },
+        frequency: { type: 'number', description: 'Spatial frequency in cyc/mm for quick sensor-imaging (0.01..1000).' },
+        samples: { type: 'integer', description: 'Pupil sample count 16..65 for quick sensor-imaging.' },
+        sensor: {
+          type: 'object',
+          description: 'Full multi-field/multi-wavelength sensor-imaging request: { spectrum, reference_wavelength_nm, fields, frequencies_cyc_per_mm, pupil_samples, convergence? }.',
+        },
+      },
+      required: ['taskId', 'kind'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded || !before) return failResult('Open and run a project before requesting analysis.')
+      try {
+        const cleanArgs: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(args)) {
+          if (v !== undefined && v !== null && v !== '') cleanArgs[k] = v
+        }
+        const validated = validateAnalysis(cleanArgs)
+        const answer = await host.operations.run('analyze', () => host.workspace.analyze(validated, text => host.onProgress(text)))
+        if (answer.error) {
+          return {
+            result: {
+              success: false,
+              message: `Analysis ${validated.kind} returned an error: ${answer.error}`,
+              data: toJsonRecord({ analysisId: answer.analysisId, taskId: answer.taskId, error: answer.error }),
+            },
+            receipt: { operationId: String(answer.analysisId) },
+          }
+        }
+        let compactData: unknown = answer.data
+        const serialized = JSON.stringify(compactData ?? null)
+        if (serialized.length > 24000 && compactData && typeof compactData === 'object' && !Array.isArray(compactData)) {
+          const obj = compactData as Record<string, unknown>
+          compactData = Object.fromEntries(Object.entries(obj).map(([k, v]) => [
+            k,
+            Array.isArray(v) && v.length > 32 ? { truncatedCount: v.length, sample: v.slice(0, 16) } : v,
+          ]))
+        }
+        return {
+          result: {
+            success: true,
+            message: `Completed ${validated.kind} analysis (analysisId ${answer.analysisId}). Inspect validity/convergence flags on individual quantities.`,
+            data: toJsonRecord({
+              analysisId: answer.analysisId,
+              taskId: answer.taskId,
+              inputSha256: answer.inputSha256,
+              kind: validated.kind,
+              data: compactData,
+            }),
+          },
+          receipt: { operationId: String(answer.analysisId) },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(e instanceof Error ? e.message : 'Analysis failed.')
+      }
+    },
+  }
+
+  const runOptimizationTool: DurableAgentTool = {
+    name: 'run_kit_optimization',
+    description: 'Load or execute bounded os-optics-kit local optimization for the supported beam-expander optimization fixture without overwriting the active project JSON.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['load_template', 'run'], description: '"load_template" inspects the bound Kit spec; "run" executes Kit optimization and verifies reproduction + dense gates.' },
+        method: { type: 'string', enum: ['trf', 'slsqp'], description: 'Optional solver method override when action="run".' },
+        maxEvaluations: { type: 'integer', description: 'Optional evaluation budget 1..500 when action="run".' },
+        boundsMm: { type: 'array', items: { type: 'number' }, description: 'Optional [min, max] separation bounds within 150..250 mm.' },
+      },
+      required: ['action'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded || !before) return failResult('Open the optimization project first.')
+      try {
+        if (args.action === 'load_template') {
+          const spec = await host.operations.run('optimization:load', () => host.optimization.load())
+          return okResult('Loaded bound Kit optimization specification.', { spec })
+        }
+        const spec = await host.optimization.load()
+        if (typeof args.method === 'string' && ['trf', 'slsqp'].includes(args.method)) {
+          spec.solver.method = args.method
+        }
+        if (typeof args.maxEvaluations === 'number' && Number.isInteger(args.maxEvaluations)) {
+          spec.solver.max_evaluations = args.maxEvaluations
+        }
+        if (Array.isArray(args.boundsMm) && args.boundsMm.length === 2) {
+          spec.variables[0].bounds = args.boundsMm
+        }
+        const report = await host.operations.run('optimization:run', () => host.optimization.run(spec))
+        const verified = verificationPassed(report.result)
+        return {
+          result: {
+            success: report.execution === 'completed' && !report.error,
+            message: report.error
+              ? `Optimization failed: ${report.error}`
+              : `Optimization task ${report.taskId} completed (status=${report.result?.status}, verified=${verified}). Candidate is NOT applied until adopt_optimization_candidate is approved.`,
+            data: toJsonRecord({
+              taskId: report.taskId,
+              execution: report.execution,
+              exitCode: report.exitCode,
+              verified,
+              candidateAvailable: report.candidateAvailable,
+              best: report.result?.best ?? null,
+              verification: report.result?.verification ?? null,
+              error: report.error,
+            }),
+          },
+          receipt: { operationId: report.taskId },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(e instanceof Error ? e.message : 'Kit optimization failed.')
+      }
+    },
+  }
+
+  const editPoseTool: DurableAgentTool = {
+    name: 'edit_component_pose',
+    description: 'Propose and commit an Engine-validated absolute [X, Y, Z] mm pose update for a component in the native design frame (creates backup, validates forward + inverse operations; requires user approval).',
+    parameters: {
+      type: 'object',
+      properties: {
+        instanceId: { type: 'string', description: 'Component instance_id (e.g. "L2").' },
+        position: {
+          type: 'array',
+          items: { type: 'number' },
+          minItems: 3,
+          maxItems: 3,
+          description: 'Absolute [X, Y, Z] position in millimetres in the native design frame.',
+        },
+      },
+      required: ['instanceId', 'position'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded || !before) return failResult('Open a project first.')
+      try {
+        const validated = validateEdit({ instanceId: args.instanceId, position: args.position })
+        const project = await host.workspace.edit(validated)
+        const after = host.getBinding()
+        if (!after) throw new Error('Project binding disappeared after pose edit.')
+        host.onProjectMutated({ status: 'ok', project, action: 'saved' })
+        return {
+          result: {
+            success: true,
+            message: `Updated ${validated.instanceId} absolute pose to [${validated.position.join(', ')}] mm. Previous calculations are now stale; run_simulation to evaluate.`,
+            data: toJsonRecord({ instanceId: validated.instanceId, positionMm: validated.position }),
+          },
+          receipt: { stateChange: { before, after } },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(e instanceof Error ? e.message : 'Pose edit refused by Engine.')
+      }
+    },
+  }
+
+  const editModelTool: DurableAgentTool = {
+    name: 'edit_optical_model',
+    description: 'Propose and commit an Engine-validated native optical model/prescription edit (surface radius_mm/vertex_z_mm/clear_radius_mm/conic, asphere coefficients, medium materialId, source, observation, aperture, surfaceStructure, lifecycle, or catalog conversion; requires user approval). Pass string decimals for numeric values to preserve exact precision.',
+    parameters: {
+      type: 'object',
+      properties: {
+        edit: {
+          type: 'object',
+          description: 'Discriminated ModelEdit object, e.g. { "kind": "surface", "instanceId": "L1", "modelId": "M1", "surfaceId": "S1", "field": "radius_mm", "value": "52.4", "scope": "all" }.',
+        },
+      },
+      required: ['edit'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded || !before) return failResult('Open a project first.')
+      const payload = (args.edit && typeof args.edit === 'object' && !Array.isArray(args.edit) ? args.edit : args) as ModelEdit
+      try {
+        const project = await host.workspace.editModel(payload)
+        const after = host.getBinding()
+        if (!after) throw new Error('Project binding disappeared after model edit.')
+        host.onProjectMutated({ status: 'ok', project, action: 'saved' })
+        return {
+          result: {
+            success: true,
+            message: `Committed native model edit (${payload.kind}) with Engine forward + inverse verification. Previous calculations are cleared as stale.`,
+            data: toJsonRecord({ edit: payload, projectName: project.name }),
+          },
+          receipt: { stateChange: { before, after } },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(e instanceof Error ? e.message : 'Model edit refused by Engine.')
+      }
+    },
+  }
+
+  const adoptOptimizationTool: DurableAgentTool = {
+    name: 'adopt_optimization_candidate',
+    description: 'Adopt a verified Kit optimization candidate (from run_kit_optimization taskId) into the active project as a reversible native transaction (requires user approval and passing reproduction + dense verification gates).',
+    parameters: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', description: 'UUID of the completed and verified Kit optimization task.' },
+      },
+      required: ['taskId'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded || !before) return failResult('Open a project first.')
+      const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+      try {
+        const project = await host.operations.run('optimization:adopt', () => host.optimization.adopt(taskId), false)
+        const after = host.getBinding()
+        if (!after) throw new Error('Project binding disappeared after optimization adoption.')
+        host.onProjectMutated({ status: 'ok', project, action: 'saved' })
+        return {
+          result: {
+            success: true,
+            message: `Adopted verified optimization candidate ${taskId} into ${project.name}.`,
+            data: toJsonRecord({ taskId, projectName: project.name }),
+          },
+          receipt: { operationId: taskId, stateChange: { before, after } },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(e instanceof Error ? e.message : 'Optimization candidate adoption refused.')
+      }
+    },
+  }
+
+  return [
+    inspectProjectTool,
+    inspectModelTool,
+    searchLensTool,
+    inspectResourceTool,
+    listTasksTool,
+    runSimulationTool,
+    analyzeSimulationTool,
+    runOptimizationTool,
+    editPoseTool,
+    editModelTool,
+    adoptOptimizationTool,
+  ]
+}

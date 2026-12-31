@@ -1,4 +1,6 @@
 export const channels = {
+  agent:'agent:invoke',
+  agentEvent:'agent:event',
   optimize:'task:optimize',
   interop:'resources:interop',
   importResource:'project:import-resource', exportPortable:'project:export-portable', importPortable:'project:import-portable', editModel: 'project:model-edit', undo: 'project:undo', redo: 'project:redo', resources: 'project:resources', history: 'task:history', pin: 'task:pin', exportAnalysis: 'task:export', createImaging: 'project:create-imaging', analyze: 'task:analyze', create: 'project:create', edit: 'project:edit', run: 'task:run', environment: 'environment:check', setup: 'environment:setup', updates: 'environment:updates', prepareCandidate: 'environment:prepare-candidate', validateCandidate: 'environment:validate-candidate', activateCandidate: 'environment:activate-candidate', rollbackEnvironment: 'environment:rollback', progress: 'task:progress', taskControl: 'task:control', taskList: 'task:list', taskExport: 'task:diagnostic-export', taskGet:'task:get', taskCancel:'task:cancel',
@@ -34,6 +36,8 @@ export interface UpdateStatus {
 export interface ProjectBridge {
   getLocale(): Promise<import('./i18n').Locale>
   setLocale(locale: import('./i18n').Locale): Promise<import('./i18n').Locale>
+  agent(value: import('./agent').AgentRequest): Promise<ServiceResult>
+  onAgentEvent(listener: (packet: import('./agent').AgentStreamPacket) => void): () => void
   optimize(value:import('./optimization').OptimizeRequest):Promise<ServiceResult | ProjectResult>
   interop(value:import('./interop').InteropRequest):Promise<ServiceResult | ProjectResult>
 

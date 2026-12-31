@@ -1,0 +1,577 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  DEFAULT_AGENT_PROVIDERS,
+  type AgentProviderKind,
+  type AgentSessionView,
+  type AgentStreamPacket,
+  type AgentUiContextInput,
+} from '../shared/agent'
+import type { AgentWorkbenchContext, PinnedResourceRef } from '../shared/agent-context'
+import type { ProjectBridge } from '../shared/contracts'
+import { useI18n } from './i18n'
+
+export interface AgentDockPanelProps {
+  bridge: ProjectBridge | undefined
+  busy: boolean
+  projectName: string | null
+  agentContext: AgentWorkbenchContext
+  agentPromptText: string
+  onUnpinResource: () => void
+  onOpenBriefWizard: () => void
+  onMatchBrief: () => void
+  onCopyPrompt: () => void
+  onCalculationReport: (report: unknown) => void
+  onLog: (message: string) => void
+}
+
+export function AgentDockPanel(props: AgentDockPanelProps) {
+  const {
+    bridge,
+    busy,
+    projectName,
+    agentContext,
+    agentPromptText,
+    onUnpinResource,
+    onOpenBriefWizard,
+    onMatchBrief,
+    onCopyPrompt,
+    onCalculationReport,
+    onLog,
+  } = props
+  const { t } = useI18n()
+
+  const [view, setView] = useState<AgentSessionView | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [providerKind, setProviderKind] = useState<AgentProviderKind>('openai_compatible')
+  const [baseUrl, setBaseUrl] = useState(DEFAULT_AGENT_PROVIDERS.openai_compatible.baseUrl)
+  const [model, setModel] = useState(DEFAULT_AGENT_PROVIDERS.openai_compatible.model)
+  const [apiKeyDraft, setApiKeyDraft] = useState('')
+
+  const [draft, setDraft] = useState('')
+  const [streamingText, setStreamingText] = useState('')
+  const [streamingCalls, setStreamingCalls] = useState<{ id: string; name: string; arguments: string }[]>([])
+  const [agentError, setAgentError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+  const streamEndRef = useRef<HTMLDivElement | null>(null)
+
+  const uiContextPayload: AgentUiContextInput = {
+    selectedEntityId: agentContext.activeProject?.selectedEntityId ?? null,
+    pinnedResource: agentContext.pinnedResource as PinnedResourceRef | null,
+    brief: agentContext.brief,
+  }
+
+  function syncSettingsFromView(next: AgentSessionView) {
+    setProviderKind(next.provider.provider)
+    setBaseUrl(next.provider.baseUrl)
+    setModel(next.provider.model)
+  }
+
+  useEffect(() => {
+    if (!bridge?.agent) return
+    let mounted = true
+    void bridge.agent({ kind: 'getState' }).then(res => {
+      if (!mounted || res.status !== 'ok') return
+      const next = res.value as AgentSessionView
+      setView(next)
+      syncSettingsFromView(next)
+      if (!next.provider.ready) setSettingsOpen(true)
+    }).catch(() => {})
+    return () => { mounted = false }
+  }, [bridge])
+
+  useEffect(() => {
+    if (!bridge?.onAgentEvent) return
+    return bridge.onAgentEvent((packet: AgentStreamPacket) => {
+      if (packet.kind === 'run_started') {
+        setStreamingText('')
+        setStreamingCalls([])
+        setAgentError(null)
+      } else if (packet.kind === 'text_delta') {
+        setStreamingText(prev => prev + packet.delta)
+      } else if (packet.kind === 'tool_calls') {
+        setStreamingCalls(packet.calls)
+      } else if (packet.kind === 'calculation_completed') {
+        onCalculationReport(packet.report)
+      } else if (packet.kind === 'state') {
+        setView(packet.view)
+        if (packet.view.state !== 'running') {
+          setStreamingText('')
+          setStreamingCalls([])
+        }
+      }
+    })
+  }, [bridge, onCalculationReport])
+
+  useEffect(() => {
+    if (!bridge?.agent) return
+    void bridge.agent({ kind: 'syncContext', context: uiContextPayload }).catch(() => {})
+  }, [
+    bridge,
+    uiContextPayload.selectedEntityId,
+    uiContextPayload.pinnedResource?.id,
+    uiContextPayload.pinnedResource?.configuration,
+    uiContextPayload.brief.kind,
+    uiContextPayload.brief.eflMm,
+    uiContextPayload.brief.fNumber,
+    uiContextPayload.brief.imageFormat,
+    uiContextPayload.brief.band,
+    uiContextPayload.brief.maxTtlMm,
+    uiContextPayload.brief.notes,
+  ])
+
+  useEffect(() => {
+    streamEndRef.current?.scrollIntoView?.({ block: 'end' })
+  }, [view?.items.length, streamingText, streamingCalls.length, view?.pendingApproval?.toolCallId])
+
+  const isRunning = submitting || view?.state === 'running'
+  const activeProfile = view?.provider.profiles[providerKind]
+
+  function switchProviderTab(nextKind: AgentProviderKind) {
+    setProviderKind(nextKind)
+    const saved = view?.provider.profiles[nextKind]
+    setBaseUrl(saved?.baseUrl ?? DEFAULT_AGENT_PROVIDERS[nextKind].baseUrl)
+    setModel(saved?.model ?? DEFAULT_AGENT_PROVIDERS[nextKind].model)
+    setApiKeyDraft('')
+  }
+
+  async function saveProvider(clearApiKey = false) {
+    if (!bridge?.agent) return
+    setAgentError(null)
+    const res = await bridge.agent({
+      kind: 'setProvider',
+      config: {
+        provider: providerKind,
+        baseUrl,
+        model,
+        ...(clearApiKey ? { clearApiKey: true } : apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
+      },
+    })
+    if (res.status === 'error') {
+      setAgentError(res.message)
+      onLog(res.message)
+      return
+    }
+    setApiKeyDraft('')
+    if (!clearApiKey) setSettingsOpen(false)
+    onLog(t('agent.settingsSaved'))
+  }
+
+  async function sendMessage(textToSend = draft) {
+    const trimmed = textToSend.trim()
+    if (!bridge?.agent || !trimmed || isRunning) return
+    if (view && !view.provider.ready) {
+      setSettingsOpen(true)
+      setAgentError(t('agent.needConfig'))
+      return
+    }
+    setDraft('')
+    setAgentError(null)
+    setStreamingText('')
+    setStreamingCalls([])
+    setSubmitting(true)
+    try {
+      const res = await bridge.agent({ kind: 'send', message: trimmed, context: uiContextPayload })
+      if (res.status === 'error') {
+        setAgentError(res.message)
+        setDraft(trimmed)
+        onLog(res.message)
+      } else {
+        setView(res.value as AgentSessionView)
+      }
+    } catch {
+      setAgentError(t('app.operationFailed'))
+    } finally {
+      setSubmitting(false)
+      setStreamingText('')
+      setStreamingCalls([])
+    }
+  }
+
+  async function handleApproval(decision: 'allow' | 'deny') {
+    if (!bridge?.agent || !view?.pendingApproval || isRunning) return
+    setAgentError(null)
+    setSubmitting(true)
+    try {
+      const res = await bridge.agent({
+        kind: 'resolveApproval',
+        toolCallId: view.pendingApproval.toolCallId,
+        decision,
+        context: uiContextPayload,
+      })
+      if (res.status === 'error') {
+        setAgentError(res.message)
+        onLog(res.message)
+      } else {
+        setView(res.value as AgentSessionView)
+      }
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleResume() {
+    if (!bridge?.agent || !view?.resumableRunId || isRunning) return
+    setAgentError(null)
+    setSubmitting(true)
+    try {
+      const res = await bridge.agent({
+        kind: 'resume',
+        runId: view.resumableRunId,
+        context: uiContextPayload,
+      })
+      if (res.status === 'error') {
+        setAgentError(res.message)
+        onLog(res.message)
+      } else {
+        setView(res.value as AgentSessionView)
+      }
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleStop() {
+    if (!bridge?.agent) return
+    await bridge.agent({ kind: 'abort' }).catch(() => {})
+  }
+
+  async function handleNewChat() {
+    if (!bridge?.agent || isRunning) return
+    setAgentError(null)
+    const res = await bridge.agent({ kind: 'newSession' })
+    if (res.status === 'ok') setView(res.value as AgentSessionView)
+    else setAgentError(res.message)
+  }
+
+  async function handleSelectSession(sessionId: string) {
+    if (!bridge?.agent || isRunning) return
+    setAgentError(null)
+    const res = await bridge.agent({ kind: 'selectSession', sessionId })
+    if (res.status === 'ok') setView(res.value as AgentSessionView)
+    else setAgentError(res.message)
+  }
+
+  const pinnedResource = agentContext.pinnedResource
+
+  return (
+    <div className="inspector-content agent-dock" data-agent-dock="ready">
+      <div className="agent-topbar">
+        <select
+          aria-label={t('agent.sessionSelect')}
+          className="agent-session-select"
+          disabled={isRunning || !view?.sessions.length}
+          value={view?.sessionId ?? ''}
+          onChange={e => void handleSelectSession(e.target.value)}
+        >
+          {view?.sessions.length ? (
+            view.sessions.map(s => (
+              <option key={s.sessionId} value={s.sessionId}>
+                {s.title} ({s.entryCount})
+              </option>
+            ))
+          ) : (
+            <option value="">{projectName ?? 'Workbench'}</option>
+          )}
+        </select>
+        <button type="button" className="agent-icon-btn" disabled={isRunning} onClick={() => void handleNewChat()}>
+          + {t('agent.newChat')}
+        </button>
+        <button
+          type="button"
+          className="agent-icon-btn"
+          aria-expanded={settingsOpen}
+          onClick={() => setSettingsOpen(open => !open)}
+        >
+          ⚙ {t('agent.settings')}
+        </button>
+      </div>
+
+      <div className="agent-meta-strip">
+        <span className="badge">
+          {view?.scopeMode === 'project' ? t('agent.scopeProject') : t('agent.scopeWorkbench')}
+        </span>
+        <button
+          type="button"
+          className={`agent-provider-pill ${view?.provider.ready ? 'ready' : 'warn'}`}
+          onClick={() => setSettingsOpen(open => !open)}
+        >
+          {view?.provider.ready
+            ? `${view.provider.provider === 'anthropic' ? 'Anthropic' : view.provider.provider === 'ollama' ? 'Ollama' : 'OpenAI'} · ${view.provider.model}`
+            : t('agent.needConfig')}
+        </button>
+      </div>
+
+      {settingsOpen && (
+        <div className="agent-settings-card">
+          <label>
+            {t('agent.providerLabel')}
+            <select
+              value={providerKind}
+              disabled={isRunning}
+              onChange={e => switchProviderTab(e.target.value as AgentProviderKind)}
+            >
+              <option value="openai_compatible">{t('agent.provider.openai_compatible')}</option>
+              <option value="anthropic">{t('agent.provider.anthropic')}</option>
+              <option value="ollama">{t('agent.provider.ollama')}</option>
+            </select>
+          </label>
+          <label>
+            {t('agent.baseUrl')}
+            <input
+              type="url"
+              value={baseUrl}
+              disabled={isRunning}
+              onChange={e => setBaseUrl(e.target.value)}
+            />
+          </label>
+          <label>
+            {t('agent.model')}
+            <input
+              type="text"
+              value={model}
+              disabled={isRunning}
+              onChange={e => setModel(e.target.value)}
+            />
+          </label>
+          <label>
+            {t('agent.apiKey')}
+            <input
+              type="password"
+              autoComplete="off"
+              placeholder={providerKind === 'ollama' ? t('agent.apiKeyOllamaHint') : t('agent.apiKeyPlaceholder')}
+              value={apiKeyDraft}
+              disabled={isRunning}
+              onChange={e => setApiKeyDraft(e.target.value)}
+            />
+          </label>
+          {activeProfile?.hasApiKey && (
+            <small className="agent-key-hint">
+              {t('agent.keySavedMask', { mask: activeProfile.maskedApiKey })}
+            </small>
+          )}
+          {view && !view.provider.encryptionAvailable && (
+            <small className="agent-key-hint warning">{t('agent.keyMemoryOnly')}</small>
+          )}
+          <div className="agent-settings-actions">
+            <button type="button" className="primary" disabled={isRunning} onClick={() => void saveProvider(false)}>
+              {t('agent.saveSettings')}
+            </button>
+            {activeProfile?.hasApiKey && (
+              <button type="button" disabled={isRunning} onClick={() => void saveProvider(true)}>
+                {t('agent.clearKey')}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <details className="agent-context-drawer">
+        <summary>
+          <span>{t('agent.contextDrawer')}</span>
+          <strong>{projectName ?? t('common.none')}</strong>
+        </summary>
+        <div className="agent-context-body">
+          <div className="inspector-row"><span>{t('agent.ctxProject')}</span><strong>{projectName ?? t('common.none')}</strong></div>
+          <div className="inspector-row"><span>{t('agent.ctxSelected')}</span><strong>{agentContext.activeProject?.selectedEntityId ?? t('common.none')}</strong></div>
+          <div className="inspector-row">
+            <span>{t('agent.ctxResource')}</span>
+            <strong>{pinnedResource ? `${pinnedResource.id} (${pinnedResource.title})` : t('common.none')}</strong>
+          </div>
+          {pinnedResource && (
+            <button type="button" className="agent-mini-btn" onClick={onUnpinResource}>{t('agent.unpin')}</button>
+          )}
+          <div className="inspector-row"><span>{t('agent.ctxRun')}</span><strong>{agentContext.latestRun ? `exit ${agentContext.latestRun.exitCode ?? '?'}` : t('common.none')}</strong></div>
+          <div className="agent-actions">
+            <button type="button" disabled={busy || isRunning} onClick={onOpenBriefWizard}>{t('agent.editBrief')}</button>
+            <button type="button" disabled={busy || isRunning} onClick={onMatchBrief}>{t('agent.matchBrief')}</button>
+            <button type="button" onClick={onCopyPrompt}>{t('agent.copyBrief')}</button>
+          </div>
+          <pre className="agent-prompt-preview">{agentPromptText}</pre>
+        </div>
+      </details>
+
+      <div className="agent-chat-stream" role="log" aria-live="polite">
+        {(!view || view.items.length === 0) && !isRunning ? (
+          <div className="agent-empty">
+            <h2>{t('agent.title')}</h2>
+            <p className="inspector-callout">{t('agent.emptyHint')}</p>
+            <div className="agent-starters">
+              <button type="button" disabled={busy} onClick={() => void sendMessage(t('agent.quickInspect'))}>
+                {t('agent.quickInspect')}
+              </button>
+              <button type="button" disabled={busy} onClick={() => void sendMessage(t('agent.quickSearch'))}>
+                {t('agent.quickSearch')}
+              </button>
+              <button type="button" disabled={busy} onClick={() => void sendMessage(t('agent.quickSimulate'))}>
+                {t('agent.quickSimulate')}
+              </button>
+            </div>
+          </div>
+        ) : (
+          view?.items.map(item => {
+            if (item.kind === 'user') {
+              return (
+                <article key={item.id} className="agent-msg agent-msg-user">
+                  <header>{t('agent.roleUser')}</header>
+                  <div className="agent-msg-body">{item.content}</div>
+                </article>
+              )
+            }
+            if (item.kind === 'assistant') {
+              return (
+                <article key={item.id} className="agent-msg agent-msg-assistant">
+                  <header>{t('agent.roleAssistant')}</header>
+                  {item.content && <div className="agent-msg-body">{item.content}</div>}
+                  {item.toolCalls && item.toolCalls.length > 0 && (
+                    <div className="agent-tool-chips">
+                      {item.toolCalls.map(tc => (
+                        <details key={tc.id} className="agent-tool-chip">
+                          <summary>⚙ {tc.name}</summary>
+                          <pre>{tc.arguments}</pre>
+                        </details>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              )
+            }
+            if (item.kind === 'tool_result') {
+              return (
+                <details key={item.id} className={`agent-tool-result ${item.success ? 'ok' : 'err'}`}>
+                  <summary>
+                    <span>{item.success ? '✓' : '✕'} {item.toolName}</span>
+                  </summary>
+                  <p>{item.message}</p>
+                </details>
+              )
+            }
+            return (
+              <div key={item.id} className={`agent-note agent-note-${item.tone}`}>
+                {item.text}
+              </div>
+            )
+          })
+        )}
+
+        {isRunning && (
+          <article className="agent-msg agent-msg-assistant streaming">
+            <header>{t('agent.roleAssistant')}</header>
+            {streamingText ? (
+              <div className="agent-msg-body">{streamingText}</div>
+            ) : (
+              <div className="agent-thinking">{t('agent.thinking')}</div>
+            )}
+            {streamingCalls.length > 0 && (
+              <div className="agent-tool-chips">
+                {streamingCalls.map(tc => (
+                  <div key={tc.id} className="agent-tool-running">
+                    {t('agent.toolCalling', { name: tc.name })}
+                  </div>
+                ))}
+              </div>
+            )}
+          </article>
+        )}
+
+        {view?.pendingApproval && (
+          <section className="agent-approval-card" aria-label={t('agent.approvalTitle')}>
+            <div className="agent-approval-head">
+              <strong>{t('agent.approvalTitle')}</strong>
+              <code>{view.pendingApproval.toolName}</code>
+            </div>
+            <p className="agent-approval-summary">
+              {view.pendingApproval.proposal?.summary ?? view.pendingApproval.reason}
+            </p>
+            {view.pendingApproval.proposal?.scopeNote && (
+              <p className="agent-approval-scope">{view.pendingApproval.proposal.scopeNote}</p>
+            )}
+            {view.pendingApproval.proposal?.fields && view.pendingApproval.proposal.fields.length > 0 && (
+              <table className="agent-diff-table">
+                <thead>
+                  <tr>
+                    <th>{t('agent.approvalField')}</th>
+                    <th>{t('agent.approvalBefore')}</th>
+                    <th>{t('agent.approvalAfter')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {view.pendingApproval.proposal.fields.map((f, idx) => (
+                    <tr key={idx}>
+                      <td>{f.label}</td>
+                      <td><code>{f.before}</code></td>
+                      <td><code>{f.after}</code></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {view.pendingApproval.proposal?.warning && (
+              <p className="agent-approval-warn">{view.pendingApproval.proposal.warning}</p>
+            )}
+            {view.staleBindingConflict && (
+              <p className="agent-approval-warn">{t('agent.approvalStale')}</p>
+            )}
+            <div className="agent-approval-actions">
+              <button
+                type="button"
+                className="primary"
+                disabled={isRunning || view.staleBindingConflict}
+                onClick={() => void handleApproval('allow')}
+              >
+                {t('agent.approve')}
+              </button>
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => void handleApproval('deny')}
+              >
+                {t('agent.deny')}
+              </button>
+            </div>
+          </section>
+        )}
+
+        {view?.resumableRunId && !view.pendingApproval && !isRunning && (
+          <div className="agent-resume-banner">
+            <span>{t('agent.interruptedBanner')}</span>
+            <button type="button" onClick={() => void handleResume()}>{t('agent.resume')}</button>
+          </div>
+        )}
+
+        {agentError && <div className="agent-note agent-note-error">{agentError}</div>}
+        <div ref={streamEndRef} />
+      </div>
+
+      <form
+        className="agent-composer"
+        onSubmit={e => {
+          e.preventDefault()
+          void sendMessage()
+        }}
+      >
+        <textarea
+          rows={2}
+          placeholder={t('agent.inputPlaceholder')}
+          value={draft}
+          disabled={isRunning}
+          onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              void sendMessage()
+            }
+          }}
+        />
+        {isRunning ? (
+          <button type="button" className="agent-stop-btn" onClick={() => void handleStop()}>
+            ■ {t('agent.stop')}
+          </button>
+        ) : (
+          <button type="submit" className="primary" disabled={!draft.trim() || busy}>
+            {t('agent.send')}
+          </button>
+        )}
+      </form>
+    </div>
+  )
+}

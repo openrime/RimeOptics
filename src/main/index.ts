@@ -2,7 +2,9 @@ import { Optimization } from './optimization'
 import { validateOptimizeRequest } from '../shared/optimization'
 import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session } from 'electron'
+import { AgentService } from './agent-service'
+import { validateAgentRequest, type AgentStreamPacket } from '../shared/agent'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, session } from 'electron'
 import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { analysisSvg } from './science-export'
@@ -25,9 +27,17 @@ import { homedir } from 'node:os'
 import { nativeText, createLocalePersistence } from './native-i18n'
 let operations: OperationHistory
 let workspace: Workspace
+let agentService: AgentService | undefined
 
 let window: BrowserWindow | null = null
 let busy = false
+const emitAgentPacket = (packet: AgentStreamPacket) => {
+  if (window && !window.isDestroyed()) window.webContents.send(channels.agentEvent, packet)
+}
+const notifyAgentState = () => {
+  if (!agentService || !window || window.isDestroyed()) return
+  void agentService.getState().then(view => emitAgentPacket({ kind: 'state', view })).catch(() => {})
+}
 const store = new ProjectStore()
 let appUrl = ''
 let locale: Locale = 'zh-CN'
@@ -132,7 +142,10 @@ async function perform(action: Action, requestedTemplate?: ProjectTemplateId): P
   } catch (error) {
     const formatted = formatFileError(error, t)
     return { status: 'error', ...formatted }
-  } finally { busy = false }
+  } finally {
+    busy = false
+    notifyAgentState()
+  }
 }
 const appIconPath = join(__dirname, '../../docs/images/rimeoptics-icon.png')
 if (process.platform === 'win32') app.setAppUserModelId('org.rimeoptics.desktop')
@@ -188,7 +201,7 @@ void app.whenReady().then(async () => {
         if(v.kind==='studyStatus'||v.kind==='studyAggregate')return {status:'ok' as const,value:await optimization.studyRead(v.studyId,v.kind==='studyStatus'?'status':'aggregate')}
         return {status:'ok' as const,value:v.kind==='load'?await optimization.load():v.kind==='run'?await optimization.run(v.spec):await optimization.read((v as {kind:'read';taskId:string}).taskId)}
       },v.kind!=='adopt'&&v.kind!=='read'&&v.kind!=='studyStatus'&&v.kind!=='studyAggregate')
-    }catch(e){return {status:'error',message:e instanceof Error?e.message:'Optimization failed.'}}finally{busy=false}
+    }catch(e){return {status:'error',message:e instanceof Error?e.message:'Optimization failed.'}}finally{busy=false;notifyAgentState()}
   })
   const interop=new Interop(workspace.engine)
   ipcMain.handle(channels.interop,async(event,...args:unknown[])=>{
@@ -222,7 +235,9 @@ void app.whenReady().then(async () => {
         const chosen=await dialog.showSaveDialog(window,{title:t('dialog.copyResource'),defaultPath:suggestNewDestination(baseDir,'resource-project.json'),filters:[{name:t('dialog.nativeProject'),extensions:['json']}]})
         if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
         const path=await interop.publish(v.token,chosen.filePath)
-        return {status:'ok',project:await store.load(path),action:'opened'}
+        const loaded = await store.load(path)
+        notifyAgentState()
+        return {status:'ok',project:loaded,action:'opened'}
       }
       if(!store.loaded)throw new Error(t('error.openProject'))
       const doc=JSON.parse(store.snapshot().text)
@@ -251,6 +266,35 @@ void app.whenReady().then(async () => {
     })
   }
   const trusted=(event: Electron.IpcMainInvokeEvent)=>!!window&&isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])
+  agentService = new AgentService({
+    workspace,
+    operations,
+    interop,
+    optimization,
+    providerConfigPath: join(app.getPath('userData'), 'agent-providers.json'),
+    cipher: {
+      isAvailable: () => safeStorage.isEncryptionAvailable(),
+      encrypt: plainText => safeStorage.encryptString(plainText).toString('base64'),
+      decrypt: cipherTextBase64 => safeStorage.decryptString(Buffer.from(cipherTextBase64, 'base64')),
+    },
+    fetchImpl: (input, init) => net.fetch(String(input), init),
+    getLocale: () => locale,
+    acquireBusy: () => { if (busy) return false; busy = true; return true },
+    releaseBusy: () => { busy = false },
+    emitPacket: emitAgentPacket,
+    emitProjectChanged: result => { if (window && !window.isDestroyed()) window.webContents.send(channels.changed, result) },
+    emitProgress: text => { if (window && !window.isDestroyed()) window.webContents.send(channels.progress, text) },
+  })
+  ipcMain.handle(channels.agent, async (event, ...args: unknown[]) => {
+    if (!trusted(event) || args.length !== 1 || !agentService) return { status: 'error', message: t('error.denied') }
+    try {
+      const req = validateAgentRequest(args[0])
+      return { status: 'ok', value: await agentService.handle(req) }
+    } catch (e) {
+      const code = (e as { code?: string })?.code
+      return { status: 'error', message: e instanceof Error ? e.message : 'Agent request failed.', ...(code === 'BUSY' ? { code: 'BUSY' as const } : {}) }
+    }
+  })
   ipcMain.handle(channels.taskList, async (event, ...args: unknown[]) => { if (!trusted(event) || args.length) return {status:'error',message:t('error.denied')}; try { return {status:'ok',value:(await operations.current()).list().map(r=>({...r,cancellable:operations.cancellable(r.id)}))} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Task list failed.'} } })
   ipcMain.handle(channels.taskGet, async (event, ...args: unknown[]) => { try { if(!trusted(event)||args.length!==1)throw Error(t('error.denied')); return {status:'ok',value:await operations.detail(args[0])} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Invalid task.'} } })
   ipcMain.handle(channels.taskExport, async (event, ...args: unknown[]) => { try { if(!trusted(event)||args.length!==1)throw Error(t('error.denied')); const id=args[0];if(typeof id!=='string')throw Error('Invalid task id.'); const value=(await operations.current()).exportRecord(id); const chosen=await dialog.showSaveDialog(window!,{title:t('dialog.exportTask'),defaultPath:`task-${id.slice(0,8)}.json`,filters:[{name:'JSON',extensions:['json']}]});if(!chosen.canceled&&chosen.filePath){const {lstat}=await import('node:fs/promises');try{const stat=await lstat(chosen.filePath);if(stat.isSymbolicLink()||!stat.isFile())throw Error(t('dialog.destinationRegular'))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}await atomicWrite(chosen.filePath,Buffer.from(JSON.stringify(value,null,2)))}return {status:'ok',value:{exported:!chosen.canceled}} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Export failed.'} } })
@@ -298,13 +342,13 @@ void app.whenReady().then(async () => {
           return {status:'ok',value:await importDeclaredResource(dirname(store.path!),store.snapshot().text,v.name,chosen.filePaths[0])}
         }
         if (action === 'resources') return {status:'ok',value:await inspectResources(dirname(store.path!),store.snapshot().text)}
-        if (action === 'undo' || action === 'redo') return {status:'ok',project:await store.travel(action),action:'saved'}
-        if (action === 'editModel') return {status:'ok',project:await workspace.editModel(args[0]),action:'saved'}
-        if (action === 'edit') return { status: 'ok', project: await workspace.edit(validateEdit(args[0])), action: 'saved' }
+        if (action === 'undo' || action === 'redo') { const project = await store.travel(action); return {status:'ok',project,action:'saved'} }
+        if (action === 'editModel') { const project = await workspace.editModel(args[0]); return {status:'ok',project,action:'saved'} }
+        if (action === 'edit') { const project = await workspace.edit(validateEdit(args[0])); return { status: 'ok', project, action: 'saved' } }
         const envAction = action as string
         const executeAction = async (): Promise<unknown> => {
           if (envAction === 'analyze') return workspace.analyze(args[0], progress)
-          if (envAction === 'run') return workspace.run(progress)
+          if (envAction === 'run') { const report = await workspace.run(progress); agentService?.recordLatestRun(report); return report }
           if (envAction === 'setup') return workspace.engine.setup(progress)
           if (envAction === 'updates') return workspace.engine.updateStatus()
           if (envAction === 'prepareCandidate') return workspace.engine.prepareCandidate(progress)
@@ -317,7 +361,10 @@ void app.whenReady().then(async () => {
         const value = trackedActions.includes(envAction) ? await operations.run(envAction, executeAction, !['activateCandidate', 'rollbackEnvironment', 'environment'].includes(envAction)) : await executeAction()
         return { status: 'ok', value }
       } catch (e) { return { status: 'error', message: e instanceof Error ? e.message : 'Operation failed.' } }
-      finally { busy = false }
+      finally {
+        busy = false
+        if (['undo', 'redo', 'editModel', 'edit', 'run', 'activateCandidate', 'rollbackEnvironment'].includes(action)) notifyAgentState()
+      }
     })
   }
   buildMenu()

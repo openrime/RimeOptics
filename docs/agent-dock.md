@@ -1,0 +1,46 @@
+---
+id: rimeoptics-agent-dock
+type: module-design
+status: active
+title: RimeAgent collaboration dock and durable execution contract
+parent: rimeoptics-architecture
+references: [rimeoptics-ui, rimeoptics-model-editing, rimeoptics-resources-interop]
+---
+
+# RimeAgent 协同面板与持久化执行契约
+
+## 职责与上游身份
+
+RimeOptics 右侧 `AI 协同`（Agent Dock）内置智能体采用 [`openrime/RimeAgent`](https://github.com/openrime/RimeAgent) 领域中立运行时（`0.9.0`，固定修订 `d02c6744db72586b696a28ed93b7c6acda4edb34`，通过 HTTPS 不可变归档加 SHA-512 完整性锁定，并在 `electron-vite` 主进程构建中内联编译）。
+
+- **Main 托管运行时**：`createAgentRuntime` 实例运行在 Electron `main` 进程（[agent-service.ts](../src/main/agent-service.ts)），直接同步读取 `ProjectStore` 的权威字节快照，不放宽 Renderer 的 `connect-src 'self'` CSP，也不向 Renderer 暴露 API 凭据或任意文件路径。
+- **窄 Preload IPC**：Renderer 仅通过冻结的 `window.project.agent(request)`（经 [agent.ts](../src/shared/agent.ts) 严格精确键校验）发送受控动作，并通过 `window.project.onAgentEvent` 订阅流式文本增量、工具状态与会话视图快照。
+
+## 会话存储与凭据边界
+
+1. **项目旁置存储（`.rimeoptics/agent/`）**：
+   - 已打开项目时，会话历史、Checkpoint、工具结果 Artifact 与幂等重放 Ledger 均保存在 `<projectDir>/.rimeoptics/agent/projects/<slug-hash>/` 下（[agent-store.ts](../src/main/agent-store.ts)）。
+   - 同目录下多个原生 `.json` 项目各自拥有独立的 `scopeId`、会话索引与 Ledger，互不串用。
+   - 所有目录与文件读写均做祖先符号链接/重解析点拒绝校验（`lstat` + `realpath`），经同目录临时文件 `sync` 验证后原子替换（`atomicWrite`），并在落盘前扫描拒绝包含当前活动 API Key 的序列化内容。
+   - 未打开项目（启动选型阶段）时使用内存级 `InMemorySessionStore` / `InMemoryArtifactStore` / `InMemoryLedger`，不向磁盘写孤立目录。
+2. **BYOK 模型接入与密钥保护**：
+   - 首期支持三类 BYOK 接口（[agent-backend.ts](../src/main/agent-backend.ts)）：
+     - `openai_compatible`（OpenAI 及各类兼容 `/v1/chat/completions` 的推理网关）
+     - `anthropic`（Anthropic 官方及兼容 `/v1/messages` SSE 协议网关）
+     - `ollama`（默认 `http://127.0.0.1:11434/v1`，免 API Key 本地推理）
+   - 供应商配置保存在应用 `userData/agent-providers.json`，API Key 由 Electron `safeStorage`（Windows DPAPI）加密；若运行环境不支持系统凭据加密，密钥仅保留在主进程当次运行内存中，绝不明文落盘，也绝不进入 `.rimeoptics/agent/` 或回传给 Renderer（Renderer 仅见 `hasApiKey` 与掩码摘要）。
+   - 主进程使用 `electron.net.fetch` 发起流式 SSE 请求，自动继承操作系统网络代理配置。
+
+## 状态链绑定、自动触发与差异审批契约
+
+1. **`HostSnapshot` 与乐观状态链（Fail-Closed）**：
+   - 活动项目的 `ExternalStateBinding` 为 `{ scopeId, version: "<projectBytesSha256>@<activeEnvId>" }`。
+   - `authoritativeContext` 自动汇集当前项目结构、选中实体、固定的处方/案例参考（`pinnedResource`）、目标光学规格简报（`DesignBrief`）以及最新计算 `inputSha256` 与当前字节的一致性（`CURRENT` vs `STALE`）。
+   - 当用户在 GUI 手动编辑处方、执行 `Undo/Redo` 或外部修改文件导致 `version` 变化时，未决修改提案会自动标记 `staleBindingConflict` 并拒绝放行，防止覆盖人工修改。
+2. **工具分级与审批策略**（[agent-tools.ts](../src/main/agent-tools.ts)）：
+   - **自动执行（免审批）**：
+     - 只读探查：`inspect_project`、`inspect_optical_model`、`search_lens_library`（2,803 份离线处方库，保留 `UNCONFIRMED` 证据语义）、`inspect_library_resource`（21 个 Kit 案例与处方详情）、`list_project_tasks`。
+     - 非破坏性仿真与分析：`run_simulation`（实时同步刷新工作台光路与计算视图）、`analyze_simulation`（`describe` / `power-budget` / `targets` / `readings` / `rays` / `wavefront` / `sensor-imaging`）、`run_kit_optimization`（写出候选并检验 `REPRODUCED` + `dense` 验证门，不覆盖当前项目文件）。上述工具记录 `ExecutionReceipt.operationId`，不改变项目 `stateChange`。
+   - **挂起人工审批（Proposal Diff 卡）**：
+     - 权威项目写事务：`edit_component_pose`、`edit_optical_model`（显式展示共享模型 `scope: 'all' | 'instance'` 波及范围与字段前后对比）、`adopt_optimization_candidate`（显式展示验证门状态）。
+     - 预检阶段生成带 `proposalDigest` 的结构化差异提案并进入 `run_awaiting_approval`；仅在用户点击“批准并写入项目”后执行 Engine 正逆校验事务、生成 `.backup-<uuid>`、推进 `stateChange: { before, after }` 并通知工作台刷新。
