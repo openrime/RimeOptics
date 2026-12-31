@@ -1,0 +1,126 @@
+import { useI18n } from './i18n'
+import { validScene, validRayResult, vector } from '../shared/science-shapes'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { historyReader } from './science-history'
+import { SensorEditor, SensorResult, defaultSensor } from './sensor-view'
+import type { ProjectBridge } from '../shared/contracts'
+// Upstream fields are retained verbatim; absent quantities are never coerced to zero.
+type Data = Record<string, any>
+export function worldPoint(p: number[], q: number[], v: number[]): number[] {
+  const [w,x,y,z] = q, [a,b,c] = v
+  return [p[0]+(1-2*y*y-2*z*z)*a+(2*x*y-2*z*w)*b+(2*x*z+2*y*w)*c,p[1]+(2*x*y+2*z*w)*a+(1-2*x*x-2*z*z)*b+(2*y*z-2*x*w)*c,p[2]+(2*x*z-2*y*w)*a+(2*y*z+2*x*w)*b+(1-2*x*x-2*y*y)*c]
+}
+export function sceneLines(scene: Data) {
+  const lines: { id: string; points: number[][]; kind: string }[] = []
+  for (const path of (scene.beam_paths ?? []).slice(0,128)) {
+    for (const [i,ray] of [path.chief_ray,...(path.pupil_rays ?? [])].slice(0,129).entries()) if (ray?.points_mm) lines.push({ id: `${path.path_id}/${i}`, points: ray.points_mm.slice(0,2048), kind: i ? 'pupil' : 'chief' })
+  }
+  return lines.filter(l => l.points.every(p => p.length === 3 && p.every(Number.isFinite)))
+}
+export function outlinePoints(e: Data): number[][] | null {
+ const p=e.pose?.position_mm,q=e.pose?.quaternion_wxyz
+ if(!vector(p,3)||!vector(q,4))return null
+ const a=e.aperture, offset=a?.center_offset_mm ?? [0,0]
+ let local:number[][]
+ if(e.observation_id!==undefined) {
+   if(!a||!vector(offset,2))return null
+   const shape=String(a.shape).toLowerCase(), w=a.half_width_mm,h=a.half_height_mm,r=a.radius_mm
+   if(shape==='rectangle'&&Number.isFinite(w)&&w>0&&Number.isFinite(h)&&h>0)
+     local=[[-w,-h],[w,-h],[w,h],[-w,h],[-w,-h]]
+   else if(shape==='circle'&&Number.isFinite(r)&&r>0)
+     local=Array.from({length:65},(_,k)=>[r*Math.cos(k*Math.PI/32),r*Math.sin(k*Math.PI/32)])
+   else return null
+   local=local.map(v=>[v[0]+offset[0],v[1]+offset[1],0])
+ } else {
+   const r=e.geometry?.edge_radius_mm ?? e.geometry?.emitter_radius_mm
+   if(!Number.isFinite(r)||r<=0)return null
+   local=Array.from({length:65},(_,k)=>[r*Math.cos(k*Math.PI/32),r*Math.sin(k*Math.PI/32),0])
+ }
+ return local.map(v=>worldPoint(p,q,v))
+}
+export function projectPoint(p:number[],plane:string,orbit=[.5,.4]):number[] {
+ return plane!=='3D'?p:[Math.cos(orbit[0])*p[0]-Math.sin(orbit[0])*p[2],Math.sin(orbit[1])*(Math.sin(orbit[0])*p[0]+Math.cos(orbit[0])*p[2])+Math.cos(orbit[1])*p[1],0]
+}
+export function resolveSelection(scene:Data|undefined,monitor:string,path:string,crossing:number) {
+ if(!validScene(scene))scene=undefined
+ const monitors=Array.isArray(scene?.observation_planes)?scene.observation_planes:[], paths=Array.isArray(scene?.beam_paths)?scene.beam_paths:[]
+ return {monitors,paths,selectedMonitor:monitors.find((m:Data)=>m.observation_id===monitor)?.observation_id??monitors[0]?.observation_id,
+ selectedPath:paths.find((p:Data)=>p.path_id===path)?.path_id??paths[0]?.path_id,
+ validCrossing:Number.isInteger(crossing)&&crossing>=0&&crossing<=100}
+}
+export function OpticalLayout({ report, onSelect }: { report: Data | null; onSelect: (id: string) => void }) {
+ const { t } = useI18n()
+
+  const [plane,setPlane] = useState('XY'), [zoom,setZoom] = useState(1), [pan,setPan] = useState([0,0]), [orbit,setOrbit] = useState([.5,.4])
+  const scene = report?.science?.['optical_scene.json']
+  if (!scene || scene.schema !== 'opensci.optical_simulation_scene' || scene.schema_version !== '3.0' || !validScene(scene)) return <p className="source-note">{t('layout.noScene')} {report?.scienceErrors?.join(' ')}</p>
+  const axis = plane === 'XZ' ? 2 : 1, nativeLines = sceneLines(scene)
+  const project = (p:number[]) => projectPoint(p,plane,orbit)
+  const lines = nativeLines.map(l=>({...l,points:l.points.map(project)}))
+  const elements = [...(scene.elements ?? []),...(scene.observation_planes ?? [])].slice(0,512)
+  const points = lines.flatMap(l => l.points).concat(elements.flatMap(e => outlinePoints(e) ?? [e.pose.position_mm]).map(project))
+  if (!points.length) return <p>{t('layout.noGeometry')} </p>
+  const xs = points.map(p=>p[0]), ys=points.map(p=>p[axis]), minX=Math.min(...xs), maxX=Math.max(...xs), minY=Math.min(...ys), maxY=Math.max(...ys)
+  const scale = Math.min(700/Math.max(maxX-minX,1),220/Math.max(maxY-minY,25)), cx=(minX+maxX)/2, cy=(minY+maxY)/2
+  const screenProjected = (p: number[]) => [400+(p[0]-cx)*scale,150-(p[axis]-cy)*scale]
+  const screen = (p:number[]) => screenProjected(project(p))
+  return <><div className="plot-controls"><select aria-label={t('layout.projection')} value={plane} onChange={e=>setPlane(e.target.value)}><option>XY</option><option>XZ</option><option>3D</option></select><button onClick={()=>setZoom(Math.min(32,zoom*1.5))}>{t('layout.zoomIn')} </button><button onClick={()=>setZoom(Math.max(.2,zoom/1.5))}>{t('layout.zoomOut')} </button><button onClick={()=>{setZoom(1);setPan([0,0])}}>{t('layout.fit')} </button></div><svg className="optics-svg" viewBox="0 0 800 300" aria-label={t('layout.label', { plane })} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId); e.currentTarget.dataset.last=`${e.clientX},${e.clientY}`}} onPointerMove={e=>{if(!e.currentTarget.hasPointerCapture(e.pointerId))return;const last=e.currentTarget.dataset.last!.split(',').map(Number);if(plane==='3D')setOrbit(o=>[o[0]+(e.clientX-last[0])*.01,o[1]+(e.clientY-last[1])*.01]);else setPan(p=>[p[0]+(e.clientX-last[0])*800/e.currentTarget.clientWidth,p[1]+(e.clientY-last[1])*300/e.currentTarget.clientHeight]);e.currentTarget.dataset.last=`${e.clientX},${e.clientY}`}} onPointerUp={e=>e.currentTarget.releasePointerCapture(e.pointerId)}>
+    <g transform={`translate(${400+pan[0]} ${150+pan[1]}) scale(${zoom}) translate(-400 -150)`}>{lines.map(l=><polyline key={l.id} className={`ray-${l.kind}`} points={l.points.map(p=>screenProjected(p).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke"><title>{t('layout.points', { id: l.id })}</title></polyline>)}
+    {elements.map((e,i)=>{const p=e.pose?.position_mm,q=e.pose?.quaternion_wxyz;if(!p||!q)return null;const outline=outlinePoints(e);const [x,y]=screen(p);return <g key={i} onClick={()=>onSelect(e.element_id ?? e.observation_id)} className="layout-element"><title>{e.label ?? e.observation_id} · {e.geometry?.basis ?? t('layout.observation')}</title>{outline ? <polyline className="optic-outline" points={outline.map(v=>screen(v).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke"/> : <circle cx={x} cy={y} r={3}/>}<text x={x+4} y={y-18} fontSize={12/zoom}>{e.element_id ?? e.observation_id}{!outline?t('layout.placeholder'):''}</text></g>})}</g>
+    <text x="10" y="288">{t(plane === '3D' ? 'layout.orbitHelp' : 'layout.panHelp', { plane })}</text></svg><p className="source-note">{t('layout.note')} </p></>
+}
+export function flattenData(value: unknown, prefix='', rows: [string,string][]=[], nullText='Unknown / null'): [string,string][] {
+  if(rows.length>=2500)return rows
+  if(value !== null && typeof value==='object') for(const [k,v] of Object.entries(value)) { if(rows.length>=2500)break; flattenData(v,prefix?`${prefix}.${k}`:k,rows,nullText) }
+  else rows.push([prefix,value===null?nullText:String(value)])
+  return rows
+}
+function DataTable({data}:{data:unknown}) {
+ const { t } = useI18n()
+return <><p className="source-note">{t('science.tableHelp')} </p><table className="science-table"><thead><tr><th>{t('science.quantity')} </th><th>{t('science.value')} </th></tr></thead><tbody>{flattenData(data, '', [], t('common.null')).map(([k,v])=><tr key={k}><td>{k}</td><td>{v}</td></tr>)}</tbody></table></>}
+export function RayPlot({data,wave=false}:{data:Data;wave?:boolean}) {
+ const { t } = useI18n()
+
+  if(!validRayResult(data,wave))return <p className="warning">{t('science.badRays')} </p>
+  const rows=(wave?data.rays:data.rows) ?? [], xkey=wave?'pupil_x':'u_mm',ykey=wave?'pupil_y':'v_mm'
+  const valid=rows.filter((r:Data)=>Number.isFinite(r[xkey])&&Number.isFinite(r[ykey])).slice(0,2000)
+  if(!valid.length)return <p>{t('science.noRays')} {data.reason ?? data.status}</p>
+  const extent=Math.max(...valid.flatMap((r:Data)=>[Math.abs(r[xkey]),Math.abs(r[ykey])]),1e-12), size=100/extent
+  return <><svg className="ray-plot" viewBox="0 0 320 270" aria-label={wave?t('science.waveAria'):t('science.rayAria')}><path d="M30 130H290M160 20V240" stroke="currentColor" opacity=".3"/>{valid.map((r:Data,i:number)=><g key={i}><circle cx={160+r[xkey]*size} cy={130-r[ykey]*size} r={wave?4:2.5} fill={wave?(r.opd_waves>=0?'var(--plot-positive)':'var(--plot-negative)'):'var(--plot-positive)'}><title>{t('science.rayPoint', { xkey, x: r[xkey], ykey, y: r[ykey], opd: r.opd_waves ?? t('common.unavailable') })}</title></circle>{wave&&<text x={160+r[xkey]*size+4} y={130-r[ykey]*size} fontSize="7">{Number.isFinite(r.opd_waves)?r.opd_waves.toPrecision(2):'?'}</text>}</g>)}<text x="10" y="262">{wave?t('science.pupilLabel'):t('science.crossingsLabel')}</text></svg><p>{t('science.sampleCount', { shown: valid.length, total: data.total ?? data.ray_count ?? rows.length })} {wave?t('science.waveMetrics', { rms: data.rms_waves ?? t('common.unknown'), pv: data.pv_waves ?? t('common.unknown') }):''}</p></>
+}
+export function ScienceAnalysis({projectKey,report,bridge,busy,onBusy,onLog}:{projectKey?:string;report:Data|null;bridge?:ProjectBridge;busy:boolean;onBusy:(v:boolean)=>void;onLog:(v:string)=>void}) {
+ const { t } = useI18n()
+
+ const [kind,setKind]=useState('describe'),[monitor,setMonitor]=useState(''),[path,setPath]=useState(''),[crossing,setCrossing]=useState(0),[analysis,setAnalysis]=useState<Data|null>(null),[pinState,setPinState]=useState<{key?:string;values:Data[]}>({values:[]}),[view,setView]=useState('overview')
+ const [sensor,setSensor]=useState(defaultSensor),[stop,setStop]=useState('')
+ const pins=pinState.key===projectKey?pinState.values:[]
+ // Component-local single-flight state survives StrictMode effect replay, not project lifetimes.
+ const readHistory=useRef(historyReader()).current
+ useLayoutEffect(()=>{
+   let active=true
+   let retry:ReturnType<typeof setTimeout>|undefined
+   setPinState({key:projectKey,values:[]})
+   const load=async()=>{
+     if(!active||!bridge||!projectKey)return
+     try {
+       const r=await readHistory(bridge,projectKey)
+       if(!active)return
+       if(r.status==='ok')setPinState({key:projectKey,values:r.value as Data[]})
+       else if(r.code==='BUSY')retry=setTimeout(()=>void load(),100)
+       else onLog(r.message)
+     } catch(e) {if(active)onLog(e instanceof Error?e.message:t('science.historyFailed'))}
+   }
+   void load()
+   return ()=>{active=false;clearTimeout(retry)}
+ },[bridge,projectKey,readHistory])
+ const scene=report?.science?.['optical_scene.json'], {monitors,paths,selectedMonitor,selectedPath,validCrossing}=resolveSelection(scene,monitor,path,crossing)
+ const selectionValid=(!['rays','wavefront','readings','sensor-imaging'].includes(kind)||!!selectedMonitor)&&(!['rays','wavefront'].includes(kind)||(!!selectedPath&&validCrossing))
+ const current=analysis?.taskId===report?.taskId?analysis:null
+ async function query(){if(!report||!bridge||!selectionValid)return;setAnalysis(null);onBusy(true);try{const request:any={taskId:report.taskId,kind};if(['rays','wavefront','readings','sensor-imaging'].includes(kind))request.monitor=selectedMonitor;if(['rays','wavefront'].includes(kind)){request.path=selectedPath;request.crossing=crossing}if(kind==='sensor-imaging')Object.assign(request,{sensor,...(stop?{stop}:{})});const r=await bridge.analyze(request);if(r.status==='ok'){setAnalysis(r.value as Data);setView('query');onLog(t('science.returned', { taskId: report.taskId }))}else onLog(r.message)}catch(e){onLog(e instanceof Error?e.message:t('science.queryFailed'))}finally{onBusy(false)}}
+ const pin=async()=>{if(current&&bridge){const r=await bridge.pin(current.analysisId);if(r.status==='ok')setPinState({key:projectKey,values:r.value as Data[]});else onLog(r.message)}}
+ const exportResult=async(format:'json'|'svg')=>{if(current&&bridge){const r=await bridge.exportAnalysis({id:current.analysisId,format});onLog(r.status==='error'?r.message:t('science.exportComplete'))}}
+ return <><div className="tabs" role="tablist">{['overview','query','compare','results'].map(v=><button role="tab" key={v} onClick={()=>setView(v)} aria-pressed={view===v}>{t(({ overview: 'science.overview', query: 'science.query', compare: 'science.compareTab', results: 'science.results' } as const)[v as 'overview' | 'query' | 'compare' | 'results'])}</button>)}</div><div className="analysis-content" id="analysis-panel">{report&&<p><strong>{t('science.taskIdentity', { id: report.taskId })}</strong><br/>{t('science.inputHash', { hash: report.inputSha256 })}<br/>{t('science.execution', { exit: report.command?.exitCode ?? t('common.unknown') })}</p>}
+ <div className="query-form"><label>{t('science.analysis')} <select aria-label={t('science.analysis')} value={kind} onChange={e=>{setKind(e.target.value);setAnalysis(null)}}>{['describe','power-budget','targets','readings','rays','wavefront','sensor-imaging'].map(k=><option key={k} value={k}>{t(({ describe: 'science.describe', 'power-budget': 'science.powerBudget', targets: 'science.targets', readings: 'science.readings', rays: 'science.rays', wavefront: 'science.wavefront', 'sensor-imaging': 'science.sensorImaging' } as const)[k as 'describe' | 'power-budget' | 'targets' | 'readings' | 'rays' | 'wavefront' | 'sensor-imaging'])}</option>)}</select></label>{['rays','wavefront','readings','sensor-imaging'].includes(kind)&&<label>{t('science.monitor')} <select aria-label={t('science.monitor')} value={selectedMonitor??''} onChange={e=>setMonitor(e.target.value)}>{monitors.map((m:Data)=><option key={m.observation_id}>{m.observation_id}</option>)}</select></label>}{['rays','wavefront'].includes(kind)&&<><label>{t('science.path')} <select aria-label={t('science.path')} value={selectedPath??''} onChange={e=>setPath(e.target.value)}>{paths.map((p:Data)=><option key={p.path_id}>{p.path_id}</option>)}</select></label><label>{t('science.crossing')} <input aria-label={t('science.crossing')} type="number" min="0" max="100" value={crossing} onChange={e=>setCrossing(Number(e.target.value))}/></label></>}{kind==='sensor-imaging'&&<><SensorEditor value={sensor} onChange={setSensor}/><label>{t('science.stop')} <input value={stop} onChange={e=>setStop(e.target.value)}/></label></>}<button disabled={busy||!report||!selectionValid} onClick={()=>void query()}>{t('science.run')} </button><button disabled={!current||busy} onClick={()=>void pin()}>{t('science.pin')} </button></div>
+ {view==='results'?(report?<pre>{JSON.stringify(report,null,2)}</pre>:<p>{t('science.noCalculation')} </p>):view==='compare'?<><h3>{t('science.compare')} </h3><p>{t('science.compareHelp')} </p>{pins.length===2&&JSON.stringify(pins[0].request)!==JSON.stringify(pins[1].request)&&<strong className="warning">{t('science.different')} </strong>}<div className="comparison">{pins.map(p=><section key={p.analysisId}><h3>{p.request.kind} · {p.analysisId}</h3>{p.taskId!==report?.taskId&&<strong className="warning">{t('science.historical')} </strong>}<p>{t('science.taskIdentity', { id: p.taskId })}<br/>{t('science.inputHash', { hash: p.inputSha256 })}</p><pre>{JSON.stringify({settings:p.settings,environment:p.environment},null,2)}</pre><DataTable data={p.data??p.error}/></section>)}</div></>:view==='query'?current?<><p>{t('science.analysisIdentity', { id: current.analysisId, exit: current.command.exitCode ?? t('common.unknown') })}</p><button onClick={()=>void exportResult('json')}>{t('science.exportJson')} </button><button disabled={current.request.kind!=='sensor-imaging'} onClick={()=>void exportResult('svg')}>{t('science.exportSvg')} </button><pre>{JSON.stringify(current.settings,null,2)}</pre>{current.error&&<p className="warning">{current.error}</p>}{current.data&&current.request.kind==='sensor-imaging'&&<SensorResult data={current.data}/>} {current.data&&['rays','wavefront'].includes(current.request.kind)&&<RayPlot data={current.data} wave={current.request.kind==='wavefront'}/>}<DataTable data={current.data}/></>:<p>{t('science.noQuery')} </p>:<>{report?<DataTable data={{summary:report.summary,simulation:report.science?.['simulation_result.json'],displayErrors:report.scienceErrors}}/>:<p>{t('science.calculateHelp')} </p>}</>}
+ </div></>
+}

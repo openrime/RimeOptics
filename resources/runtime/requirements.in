@@ -1,0 +1,5 @@
+os-optics==0.19.0
+os-optics-kit==0.10.0
+
+os-optics-lens==0.4.0
+os-optics-lc==0.3.0
