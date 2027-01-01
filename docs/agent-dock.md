@@ -38,7 +38,7 @@ RimeOptics 右侧独立常驻的 `AI 协同`（Agent Dock）面板内置智能�
      - `ollama`（默认 `http://127.0.0.1:11434/v1`，免 API Key 本地推理）
    - 供应商配置保存在应用 `userData/agent-providers.json`，API Key 优先经 Electron 异步 `safeStorage`（`isAsyncEncryptionAvailable` / `encryptStringAsync` / `decryptStringAsync`，Windows DPAPI）加密；若运行环境不支持系统凭据加密，密钥仅保留在主进程当次运行内存中，绝不明文落盘，也绝不进入 `.rimeoptics/agent/` 或回传给 Renderer（Renderer 仅见 `hasApiKey` 与掩码摘要）。
    - 主进程优先使用 `electron.net.fetch` 发起带 `Accept: text/event-stream` 与 `Cache-Control: no-cache` 头的流式 SSE 请求，自动继承操作系统网络代理配置；当 Chromium BoringSSL 遇到 TLS 握手失败或 `net::ERR_CONNECTION_CLOSED`（`net_error -100`）时，自动经 `session.defaultSession.resolveProxy` 解析系统 HTTP 代理规则并无缝回退至 Node.js 原生 OpenSSL 传输（HTTPS 代理场景通过独占单次 `https.Agent` 接管 `CONNECT` TLS 隧道并管理生命周期，同时按 origin 短时缓存回退状态以避免重复握手超时）。
-   - `RimeOpticsLLMBackend` 统一治理连接阶段与文本输出前的流式读取重试（默认最多 `4` 次指数退避，覆盖 `net::ERR_CONNECTION_CLOSED` / `ERR_HTTP2_*` / 缺少协议终止标记的提前 EOF / 截断 `tool_calls` JSON），`AgentService` 对单次运行配置 `AGENT_MAX_ITERATIONS = 999`（受上游 `RimeAgent` 严格要求 `Number.isSafeInteger(maxIterations)` 约束，拒绝 `Infinity`），并在输出后发生可重试断流或缺少终止标记的截断 EOF 时自动执行最多 `2` 次保留历史上下文的无缝续接；若持续断网耗尽重试且项目快照未变，仍暴露 `resumableRunId` 供网络恢复后一键继续运行。
+   - `RimeOpticsLLMBackend` 统一治理连接阶段与文本输出前的流式读取重试（默认最多 `4` 次指数退避，覆盖 `net::ERR_CONNECTION_CLOSED` / `ERR_HTTP2_*` / 缺少协议终止标记的提前 EOF / 截断 `tool_calls` JSON），并在 OpenAI 兼容与 Anthropic 两条 SSE 生成器的全部退出路径（含收到终止事件后网关未关闭 HTTP 响应体、SSE 错误或消费端提前跳出）通过 `teardownSSEStream` 先以非阻塞方式执行 `reader.cancel()` 与 `controller.abort()`，再释放读取锁并解除调用方 `AbortSignal` 监听；`AgentService` 对单次运行配置 `AGENT_MAX_ITERATIONS = 999`（受上游 `RimeAgent` 严格要求 `Number.isSafeInteger(maxIterations)` 约束，拒绝 `Infinity`），并在输出后发生可重试断流或缺少终止标记的截断 EOF 时自动执行最多 `2` 次保留历史上下文的无缝续接；若持续断网耗尽重试且项目快照未变，仍暴露 `resumableRunId` 供网络恢复后一键继续运行。
 
 ## 状态链绑定、自动触发与差异审批契约
 

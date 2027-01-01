@@ -255,6 +255,125 @@ describe('LLM streaming resilience, timeouts, retries, and protocol sanitization
     expect(chunks[1]?.type === 'error' ? chunks[1].message : '').toContain('stalled')
   })
 
+  it('cancels reader and aborts request controller non-blockingly when SSE streams emit terminal events or exit without closing HTTP body', async () => {
+    const encoder = new TextEncoder()
+
+    // 1. OpenAI-compatible terminal events (finish_reason="stop", [DONE], SSE error) + never-closing body & hanging cancel()
+    for (const ssePayload of [
+      'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n',
+      'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}\ndata: [DONE]\n',
+      'data: {"error":{"message":"Gateway quota exceeded"}}\n',
+    ]) {
+      let cancelCalls = 0
+      let requestSignal: AbortSignal | undefined
+      const backend = new RimeOpticsLLMBackend(
+        async (_url, init) => {
+          requestSignal = init?.signal ?? undefined
+          const stream = new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              ctrl.enqueue(encoder.encode(ssePayload))
+              // Deliberately leave HTTP body open after terminal SSE event!
+            },
+            cancel() {
+              cancelCalls++
+              // Return a never-resolving promise to verify teardownSSEStream is non-blocking!
+              return new Promise<void>(() => {})
+            },
+          })
+          return new Response(stream, { status: 200 })
+        },
+        { idleTimeoutMs: 5000 },
+      )
+      const cfg = backend.bindKind({
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'gpt-4.1',
+        provider: 'openai',
+        directMode: true,
+      }, 'openai_compatible')
+
+      const callerController = new AbortController()
+      const chunks = []
+      for await (const chunk of backend.streamChat(cfg, [{ role: 'user', content: 'hi' }], callerController.signal)) {
+        chunks.push(chunk)
+      }
+      expect(chunks.length).toBeGreaterThan(0)
+      expect(cancelCalls).toBe(1)
+      expect(requestSignal?.aborted).toBe(true)
+    }
+
+    // 2. Anthropic terminal events (message_delta stop_reason, message_stop, error) on open HTTP body
+    for (const ssePayload of [
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Optics"}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":5}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      'event: error\ndata: {"type":"error","error":{"message":"Overloaded"}}\n\n',
+    ]) {
+      let cancelCalls = 0
+      let requestSignal: AbortSignal | undefined
+      const backend = new RimeOpticsLLMBackend(
+        async (_url, init) => {
+          requestSignal = init?.signal ?? undefined
+          const stream = new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              ctrl.enqueue(encoder.encode(ssePayload))
+              // Deliberately leave HTTP body open!
+            },
+            cancel() {
+              cancelCalls++
+              return new Promise<void>(() => {})
+            },
+          })
+          return new Response(stream, { status: 200 })
+        },
+        { idleTimeoutMs: 5000 },
+      )
+      const cfg = backend.bindKind({
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant-test',
+        model: 'claude-3-7-sonnet',
+        provider: 'anthropic',
+        directMode: true,
+      }, 'anthropic')
+
+      const chunks = []
+      for await (const chunk of backend.streamChat(cfg, [{ role: 'user', content: 'hi' }])) {
+        chunks.push(chunk)
+      }
+      expect(chunks.length).toBeGreaterThan(0)
+      expect(cancelCalls).toBe(1)
+      expect(requestSignal?.aborted).toBe(true)
+    }
+
+    // 3. Consumer early break from streamChat on a still-open stream also cancels reader & aborts request immediately
+    let breakCancelCalls = 0
+    let breakRequestSignal: AbortSignal | undefined
+    const breakBackend = new RimeOpticsLLMBackend(async (_url, init) => {
+      breakRequestSignal = init?.signal ?? undefined
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"First chunk"},"finish_reason":null}]}\n'))
+        },
+        cancel() {
+          breakCancelCalls++
+        },
+      })
+      return new Response(stream, { status: 200 })
+    })
+    const breakCfg = breakBackend.bindKind({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4.1',
+      provider: 'openai',
+      directMode: true,
+    }, 'openai_compatible')
+    for await (const chunk of breakBackend.streamChat(breakCfg, [{ role: 'user', content: 'hi' }])) {
+      expect(chunk).toEqual({ type: 'content_delta', delta: 'First chunk' })
+      break
+    }
+    expect(breakCancelCalls).toBe(1)
+    expect(breakRequestSignal?.aborted).toBe(true)
+  })
+
   it('preserves parallel unindexed tool_calls and flushes them even when gateway emits finish_reason="stop"', async () => {
     const backend = new RimeOpticsLLMBackend(async () => {
       const encoder = new TextEncoder()
@@ -418,12 +537,13 @@ describe('Task cancel-vs-completion race & Engine crash classification', () => {
       ].join('\n'),
       'utf8',
     )
+    // Keep worker in parent's POSIX process group (-parentPid) on Linux/macOS while detaching from conhost only on Windows
     await writeFile(
       parentScript,
       [
         "const { spawn } = require('node:child_process');",
         "const os = require('node:os');",
-        'const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: true, windowsHide: true, stdio: ["ignore", 1, 2] });',
+        'const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: process.platform === "win32", windowsHide: true, stdio: ["ignore", 1, 2] });',
         'child.unref();',
         'setInterval(() => {}, 1000);',
       ].join('\n'),
@@ -548,7 +668,7 @@ describe('Task cancel-vs-completion race & Engine crash classification', () => {
         [
           "const { spawn } = require('node:child_process');",
           "const os = require('node:os');",
-          `const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: true, windowsHide: true, stdio: ${childStdio} });`,
+          `const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: process.platform === "win32", windowsHide: true, stdio: ${childStdio} });`,
           'child.unref();',
           'setInterval(() => {}, 1000);',
         ].join('\n'),
@@ -652,7 +772,7 @@ describe('Task cancel-vs-completion race & Engine crash classification', () => {
       [
         "const { spawn } = require('node:child_process');",
         "const os = require('node:os');",
-        'const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: true, windowsHide: true, stdio: "ignore" });',
+        'const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: process.platform === "win32", windowsHide: true, stdio: "ignore" });',
         'child.unref();',
         'setInterval(() => {}, 1000);',
       ].join('\n'),

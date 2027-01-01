@@ -1245,6 +1245,33 @@ export class RimeOpticsLLMBackend implements LLMBackend {
     return collected
   }
 
+  private teardownSSEStream(
+    response: Response,
+    reader: ReadableStreamDefaultReader<Uint8Array> | undefined,
+    controller: AbortController,
+    cleanupSignalLink: () => void,
+  ): void {
+    try {
+      if (reader) {
+        void reader.cancel().catch(() => {})
+      } else if (response.body && !response.body.locked) {
+        void response.body.cancel().catch(() => {})
+      }
+      if (!controller.signal.aborted) {
+        controller.abort()
+      }
+      if (reader) {
+        try {
+          reader.releaseLock()
+        } catch {
+          // Lock may already be released or still settling cancel.
+        }
+      }
+    } finally {
+      cleanupSignalLink()
+    }
+  }
+
   private readNextChunkWithIdleTimeout(
     reader: ReadableStreamDefaultReader<Uint8Array>,
     controller: AbortController,
@@ -1337,7 +1364,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       attempt = opened.nextAttempt
 
       const { response, controller, cleanupSignalLink } = opened
-      const reader = response.body!.getReader()
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
       const decoder = new TextDecoder()
       let buffer = ''
       let emittedContentDelta = false
@@ -1439,6 +1466,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       let shouldRetry = false
       let retryWaitMs = 0
       try {
+        reader = response.body!.getReader()
         while (true) {
           const { done, value } = await this.readNextChunkWithIdleTimeout(reader, controller)
           if (done) {
@@ -1482,10 +1510,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           return
         }
       } finally {
-        cleanupSignalLink()
-        void reader.cancel().catch(() => {})
-        try { reader.releaseLock() } catch { /* ignore */ }
-        if (!controller.signal.aborted) controller.abort()
+        this.teardownSSEStream(response, reader, controller, cleanupSignalLink)
       }
 
       if (shouldRetry) {
@@ -1540,7 +1565,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       attempt = opened.nextAttempt
 
       const { response, controller, cleanupSignalLink } = opened
-      const reader = response.body!.getReader()
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
       const decoder = new TextDecoder()
       let buffer = ''
       let currentEvent = ''
@@ -1637,6 +1662,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       let shouldRetry = false
       let retryWaitMs = 0
       try {
+        reader = response.body!.getReader()
         while (true) {
           const { done, value } = await this.readNextChunkWithIdleTimeout(reader, controller)
           if (done) {
@@ -1680,10 +1706,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           return
         }
       } finally {
-        cleanupSignalLink()
-        void reader.cancel().catch(() => {})
-        try { reader.releaseLock() } catch { /* ignore */ }
-        if (!controller.signal.aborted) controller.abort()
+        this.teardownSSEStream(response, reader, controller, cleanupSignalLink)
       }
 
       if (shouldRetry) {
