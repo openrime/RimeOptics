@@ -33,19 +33,33 @@ export const INSTALL_HELPER_SCRIPT = `param(
 $ErrorActionPreference = 'Stop'
 $log = Join-Path $Staging 'installer.log'
 
+function Resolve-CanonicalPath([string]$PathValue) {
+    $full = [System.IO.Path]::GetFullPath($PathValue)
+    if (Test-Path -LiteralPath $full) {
+        return (Get-Item -LiteralPath $full -Force).FullName.TrimEnd('\\', '/')
+    }
+    return $full.TrimEnd('\\', '/')
+}
+
 function Get-ApplicationProcesses([string]$Name, [string]$Executable) {
     foreach ($candidate in [System.Diagnostics.Process]::GetProcessesByName($Name)) {
         try {
             # Retain the original handle before checking identity; never terminate a reused PID.
             $null = $candidate.Handle
-            if (-not $candidate.HasExited -and [string]::Equals(
-                $candidate.MainModule.FileName, $Executable, [System.StringComparison]::OrdinalIgnoreCase
-            )) {
-                $candidate
-                continue
+            if (-not $candidate.HasExited) {
+                $candidatePath = Resolve-CanonicalPath $candidate.MainModule.FileName
+                if ([string]::Equals($candidatePath, $Executable, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $candidate
+                    continue
+                }
             }
         } catch {
-            # A process may exit while being inspected. Other inspection failures must block installation.
+            # A process may exit concurrently while its MainModule is being inspected.
+            try {
+                $candidate.Refresh()
+                $null = $candidate.WaitForExit(100)
+                $candidate.Refresh()
+            } catch {}
             if (-not $candidate.HasExited) { throw }
         }
         $candidate.Dispose()
@@ -70,9 +84,9 @@ try {
     $parent = Get-Process -Id $ParentId -ErrorAction Stop
     # Hold the original process handle so a reused PID cannot identify a new process.
     $null = $parent.Handle
-    $executable = $parent.MainModule.FileName
+    $executable = Resolve-CanonicalPath $parent.MainModule.FileName
     $processName = $parent.ProcessName
-    $destinationFull = [System.IO.Path]::GetFullPath($Destination)
+    $destinationFull = Resolve-CanonicalPath $Destination
     $targets = @(@{ Name = $processName; Executable = $executable })
     $portableFull = ''
 
@@ -80,11 +94,15 @@ try {
         if ([string]::IsNullOrWhiteSpace($PortableTarget)) {
             throw 'Portable target executable path is required.'
         }
-        $portableFull = [System.IO.Path]::GetFullPath($PortableTarget)
+        if (-not (Test-Path -LiteralPath $PortableTarget -PathType Leaf)) {
+            throw 'Application executable does not match the installation directory.'
+        }
+        $portableFull = Resolve-CanonicalPath $PortableTarget
+        $portableDir = Resolve-CanonicalPath ([System.IO.Path]::GetDirectoryName($portableFull))
         if (-not [string]::Equals(
-            [System.IO.Path]::GetDirectoryName($portableFull), $destinationFull,
+            $portableDir, $destinationFull,
             [System.StringComparison]::OrdinalIgnoreCase
-        ) -or -not (Test-Path -LiteralPath $portableFull -PathType Leaf)) {
+        )) {
             throw 'Application executable does not match the installation directory.'
         }
         if (-not [string]::Equals($portableFull, $executable, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -94,8 +112,9 @@ try {
             }
         }
     } else {
+        $exeDir = Resolve-CanonicalPath ([System.IO.Path]::GetDirectoryName($executable))
         if (-not [string]::Equals(
-            [System.IO.Path]::GetDirectoryName($executable), $destinationFull,
+            $exeDir, $destinationFull,
             [System.StringComparison]::OrdinalIgnoreCase
         )) {
             throw 'Application executable does not match the installation directory.'
@@ -122,7 +141,10 @@ try {
     try {
         foreach ($process in $running) {
             if (-not $process.HasExited) {
-                try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
+                try { $process.Kill() } catch {
+                    try { $process.Refresh() } catch {}
+                    if (-not $process.HasExited) { throw }
+                }
             }
         }
         $termination = [System.Diagnostics.Stopwatch]::StartNew()

@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { access, copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 const isWindows = process.platform === 'win32'
 const helperPath = path.resolve(__dirname, 'install-update.ps1')
 
+let longRootDir = ''
 let rootDir = ''
 let probeExe = ''
 let appExe = ''
@@ -30,7 +31,27 @@ async function waitExited(child: ChildProcess, timeoutMs = 14_000): Promise<numb
 
 describe.skipIf(!isWindows)('Windows PowerShell installer handoff helper', () => {
   beforeAll(async () => {
-    rootDir = await mkdtemp(path.join(tmpdir(), "rimeoptics-handoff-' "))
+    const baseTemp = await mkdtemp(path.join(tmpdir(), "rimeoptics-longrunner-handoff-' "))
+    longRootDir = await realpath(baseTemp)
+    const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows'
+    const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+
+    // Convert rootDir to a Windows 8.3 short path (when 8dot3 is enabled on the volume, e.g. RUNNER~1 on GitHub Actions)
+    // so tests explicitly exercise short-path vs Win32 MainModule long-path canonicalization.
+    const shortLookup = spawnSync(
+      powershell,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-EncodedCommand',
+        encodePs(
+          `$ErrorActionPreference='Stop'; Add-Type -Namespace Win32Short -Name PathApi -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetShortPathName(string l, System.Text.StringBuilder s, uint c);'; $sb = New-Object System.Text.StringBuilder 1024; $n = [Win32Short.PathApi]::GetShortPathName(${psLiteral(longRootDir)}, $sb, 1024); if ($n -gt 0) { Write-Output $sb.ToString() } else { Write-Output ${psLiteral(longRootDir)} }`,
+        ),
+      ],
+      { windowsHide: true, encoding: 'utf8' },
+    )
+    rootDir = shortLookup.status === 0 && shortLookup.stdout.trim() ? shortLookup.stdout.trim() : longRootDir
+
     probeExe = path.join(rootDir, 'probe.exe')
     appExe = path.join(rootDir, 'RimeOptics.exe')
     const csharpSource = `
@@ -59,8 +80,6 @@ public class InstallerProbe {
   }
 }
 `
-    const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows'
-    const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     const compiled = spawnSync(
       powershell,
       [
@@ -78,8 +97,8 @@ public class InstallerProbe {
   }, 20_000)
 
   afterAll(async () => {
-    if (rootDir) {
-      await rm(rootDir, { recursive: true, force: true }).catch(() => {})
+    if (longRootDir) {
+      await rm(longRootDir, { recursive: true, force: true }).catch(() => {})
     }
   })
 
@@ -161,6 +180,10 @@ public class InstallerProbe {
           while (!(await exists(readyFile)) && helper.exitCode === null && Date.now() < readyDeadline) {
             await sleep(50)
           }
+          if (!(await exists(readyFile))) {
+            const logText = await readFile(path.join(staging, 'installer.log'), 'utf8').catch(() => 'no installer.log')
+            throw new Error(`helper.ready was not created (exitCode=${helper.exitCode}): ${logText}`)
+          }
           expect((await readFile(readyFile, 'utf8')).trim()).toBe(String(helper.pid))
           expect(await exists(marker)).toBe(false)
 
@@ -170,7 +193,9 @@ public class InstallerProbe {
             await waitExited(parent)
           }
 
-          expect(await waitExited(helper)).toBe(mode === 'corrupt-digest' ? 1 : 0)
+          const exitCode = await waitExited(helper)
+          const logText = await readFile(path.join(staging, 'installer.log'), 'utf8').catch(() => '')
+          expect(exitCode, logText).toBe(mode === 'corrupt-digest' ? 1 : 0)
           if (mode === 'parent-stuck') {
             expect(Date.now() - startedWaiting).toBeGreaterThanOrEqual(4500)
           }
@@ -180,14 +205,12 @@ public class InstallerProbe {
 
           if (mode === 'corrupt-digest') {
             expect(await exists(marker)).toBe(false)
-            expect(await readFile(path.join(staging, 'installer.log'), 'utf8')).toContain(
-              'SHA-256 verification failed',
-            )
+            expect(logText).toContain('SHA-256 verification failed')
           } else {
             const output = await readFile(marker, 'utf8')
             const argsSection = output.split('---ARGS---\n')[1]?.trim().split(/\r?\n/) ?? []
             expect(argsSection.slice(0, 3)).toEqual(['/S', '--updated', '--force-run'])
-            expect(argsSection.slice(3).join(' ')).toBe(`/D=${rootDir}`)
+            expect(argsSection.slice(3).join(' ')).toBe(`/D=${longRootDir}`)
             expect(await exists(staging)).toBe(false)
           }
         } finally {
@@ -268,13 +291,24 @@ public class InstallerProbe {
       while (!(await exists(readyFile)) && helper.exitCode === null && Date.now() < readyDeadline) {
         await sleep(50)
       }
+      if (!(await exists(readyFile))) {
+        const logText = await readFile(path.join(staging, 'installer.log'), 'utf8').catch(() => 'no installer.log')
+        throw new Error(`helper.ready was not created (exitCode=${helper.exitCode}): ${logText}`)
+      }
       expect((await readFile(readyFile, 'utf8')).trim()).toBe(String(helper.pid))
 
+      // Exit inner Electron process first; helper must continue waiting while outer portable wrapper is still alive.
       innerProc.kill()
-      wrapperProc.kill()
-      await Promise.all([waitExited(innerProc), waitExited(wrapperProc)])
+      await waitExited(innerProc)
+      await sleep(250)
+      expect(await exists(marker)).toBe(false)
 
-      expect(await waitExited(helper)).toBe(0)
+      wrapperProc.kill()
+      await waitExited(wrapperProc)
+
+      const exitCode = await waitExited(helper)
+      const logText = await readFile(path.join(staging, 'installer.log'), 'utf8').catch(() => '')
+      expect(exitCode, logText).toBe(0)
       // Wait briefly for the detached relaunched portable exe to write its marker.
       const markerDeadline = Date.now() + 5000
       while (!(await exists(marker)) && Date.now() < markerDeadline) {
