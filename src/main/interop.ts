@@ -341,29 +341,32 @@ export class Interop {
  private previews=new Map<string,Staged>()
  constructor(readonly engine:Engine){}
  private async stage(){const root=join(this.engine.root,'interop');await mkdir(root,{recursive:true});return mkdtemp(join(root,'preview-'))}
- async command(module:'os_optics_lens'|'os_optics_kit',args:string[],cwd=this.engine.root,allowRefused=false){
-  const r=await execute(this.engine.python,['-I','-m',module,...args],cwd,runtimeEnvironment(this.engine.root))
+ async command(module:'os_optics_lens'|'os_optics_kit',args:string[],cwd=this.engine.root,allowRefused=false,signal?:AbortSignal){
+  const r=await execute(this.engine.python,['-I','-m',module,...args],cwd,runtimeEnvironment(this.engine.root),undefined,signal)
+  if(r.cancelled)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
   if(r.truncated)throw new Error('Upstream output exceeded its bound; not accepted.')
   let value:any;try{value=JSON.parse(r.stdout)}catch{throw new Error(`Upstream returned no JSON audit: ${r.stderr.slice(0,1500)}`)}
   if((r.exitCode!==0&&!allowRefused)||value.ok===false)throw new Error(formatUpstreamError(value))
   return value
  }
- async discover(){return {info:await this.command('os_optics_lens',['info']),facets:await this.command('os_optics_lens',['facets']),fields:await this.command('os_optics_lens',['fields','--limit','100']),cases:await this.command('os_optics_kit',['cases','list'])}}
- async search(input:unknown){
+ async discover(signal?:AbortSignal){return {info:await this.command('os_optics_lens',['info'],this.engine.root,false,signal),facets:await this.command('os_optics_lens',['facets'],this.engine.root,false,signal),fields:await this.command('os_optics_lens',['fields','--limit','100'],this.engine.root,false,signal),cases:await this.command('os_optics_kit',['cases','list'],this.engine.root,false,signal)}}
+ async search(input:unknown,signal?:AbortSignal){
   const v=validateInterop(input)
   if(v.kind!=='search')throw new Error('Expected search.')
   const stageDir=await this.stage()
   try{
    await writeFile(join(stageDir,'input.json'),JSON.stringify(v as LensSearchRequest),'utf8')
-   const r=await execute(this.engine.python,['-I','-c',LENS_SEARCH_SCRIPT,stageDir],this.engine.root,runtimeEnvironment(this.engine.root))
+   const r=await execute(this.engine.python,['-I','-c',LENS_SEARCH_SCRIPT,stageDir],this.engine.root,runtimeEnvironment(this.engine.root),undefined,signal)
+   if(r.cancelled)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
    if(r.truncated)throw new Error('Upstream output exceeded its bound; not accepted.')
    let value:any;try{value=JSON.parse(r.stdout)}catch{throw new Error(`Upstream returned no JSON audit: ${r.stderr.slice(0,1500)}`)}
    if(r.exitCode!==0||value.ok===false)throw new Error(formatUpstreamError(value))
    return value
   }finally{await rm(stageDir,{recursive:true,force:true}).catch(()=>{})}
  }
- private async packageMetadata(distName:string,moduleName:string):Promise<{path:string;version:string;license:string}>{
-  const r=await execute(this.engine.python,['-I','-c',PACKAGE_META_SCRIPT,distName,moduleName],this.engine.root,runtimeEnvironment(this.engine.root))
+ private async packageMetadata(distName:string,moduleName:string,signal?:AbortSignal):Promise<{path:string;version:string;license:string}>{
+  const r=await execute(this.engine.python,['-I','-c',PACKAGE_META_SCRIPT,distName,moduleName],this.engine.root,runtimeEnvironment(this.engine.root),undefined,signal)
+  if(r.cancelled)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
   if(r.exitCode!==0||r.truncated)throw new Error('Installed resource package unavailable.')
   const parsed=JSON.parse(r.stdout) as {path:string;version:string;license:string}
   if(!parsed.path||!parsed.version)throw new Error('Installed resource package metadata incomplete.')
@@ -377,13 +380,13 @@ export class Interop {
   if(this.previews.size>12){const key=this.previews.keys().next().value!;this.previews.delete(key)}
   return preview
  }
- async lens(id:string,configuration:string|null){
+ async lens(id:string,configuration:string|null,signal?:AbortSignal){
   validateInterop({kind:'inspect',id,configuration})
-  const details=await this.command('os_optics_lens',['inspect',id,...(configuration?['--configuration',configuration]:[]),'--fields','first_order,aperture,performance,spectrum','--evidence','all','--prescription','full','--max-output-bytes','262144'])
+  const details=await this.command('os_optics_lens',['inspect',id,...(configuration?['--configuration',configuration]:[]),'--fields','first_order,aperture,performance,spectrum','--evidence','all','--prescription','full','--max-output-bytes','262144'],this.engine.root,false,signal)
   const directory=await this.stage(),project=join(directory,'project.json')
-  await this.command('os_optics_lens',['project',id,'--revision',String(details.result.revision),'--out',project])
+  await this.command('os_optics_lens',['project',id,'--revision',String(details.result.revision),'--out',project],this.engine.root,false,signal)
   if(sha256(await readFile(project))!==details.result.native_project.sha256)throw new Error('Lens native handoff hash mismatch.')
-  const lensPkg=await this.packageMetadata('os-optics-lens','os_optics_lens')
+  const lensPkg=await this.packageMetadata('os-optics-lens','os_optics_lens',signal)
   const corpus=join(lensPkg.path,'_data/corpus')
   const attributions=JSON.parse(await readFile(join(corpus,'licenses/attributions.json'),'utf8')),attribution=attributions[id]
   if(!attribution||!Array.isArray(attribution.notice_paths))throw new Error('Record attribution unavailable; copy refused.')
@@ -392,20 +395,21 @@ export class Interop {
   const record=JSON.parse(await readFile(await safeResourcePath(corpus,`records/${id.slice(5,7)}/${id}/record.json`),'utf8'))
   return this.remember(directory,project,'lens',details,{package:'os-optics-lens',version:lensPkg.version,snapshot:details.snapshot,record,attribution,notices})
  }
- async case(id:string){
+ async case(id:string,signal?:AbortSignal){
   validateInterop({kind:'case',id})
-  const index=await this.command('os_optics_kit',['cases','list']),entry=index.cases.find((c:any)=>c.name===id)
+  const index=await this.command('os_optics_kit',['cases','list'],this.engine.root,false,signal),entry=index.cases.find((c:any)=>c.name===id)
   if(!entry)throw new Error('Unknown installed case.')
   const directory=await this.stage()
-  await this.command('os_optics_kit',['cases','copy',id,'--dest',directory])
+  await this.command('os_optics_kit',['cases','copy',id,'--dest',directory],this.engine.root,false,signal)
   const project=join(directory,id,'project.json')
   if(sha256(await readFile(project))!==entry.project_sha256)throw new Error('Case native hash mismatch.')
   // show is Markdown, not JSON. It is displayed, never executed.
-  const shown=await execute(this.engine.python,['-I','-m','os_optics_kit','cases','show',id],this.engine.root,runtimeEnvironment(this.engine.root))
+  const shown=await execute(this.engine.python,['-I','-m','os_optics_kit','cases','show',id],this.engine.root,runtimeEnvironment(this.engine.root),undefined,signal)
+  if(shown.cancelled)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
   if(shown.exitCode!==0||shown.truncated)throw new Error('Case provenance unavailable.')
   const caseRoot=dirname(project),files:Record<string,string>={}
   for(const name of entry.files.filter((p:string)=>/\.(md|json|csv|txt)$/i.test(p))){const path=await safeResourcePath(caseRoot,name),s=await lstat(path);if(s.size>1024*1024)throw new Error('Case evidence too large.');files[name]=await readFile(path,'utf8')}
-  const kitPkg=await this.packageMetadata('os-optics-kit','os_optics_kit')
+  const kitPkg=await this.packageMetadata('os-optics-kit','os_optics_kit',signal)
   if(!kitPkg.license)throw new Error('Installed Kit license metadata unavailable.')
   return this.remember(directory,project,'case',{entry,description:shown.stdout,parameters:JSON.parse(await readFile(project,'utf8'))},{package:'os-optics-kit',version:kitPkg.version,entry,license:kitPkg.license,files,warning:'Scripts are not executed or published. Missing FILE resources require separate explicit import.'})
  }

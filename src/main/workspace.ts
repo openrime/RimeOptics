@@ -1,7 +1,7 @@
 import { validateTemplateId, type ProjectTemplateId } from '../shared/project'
 import { assertPlotShape } from '../shared/science-shapes'
 import { readFile, writeFile, readdir, lstat, unlink, open } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { createTaskDirectory, assertSafeTaskDirectory, assertSafeTaskWrite } from './task-path'
 import { readScientific, scientificJson, validateAnalysis, sensorSettings, chromaticSettings, validateAnalysisReport } from './science'
@@ -337,10 +337,10 @@ export class Workspace {
     try {
       const file = await open(path, 'wx')
       created = true
-      try { await file.writeFile(bytes) } finally { await file.close() }
+      try { await file.writeFile(bytes); await file.sync() } finally { await file.close() }
       await this.store.load(path)
     } catch (error) {
-      if (created) await unlink(path)
+      if (created) await unlink(path).catch(() => {})
       throw error
     }
     return this.store.snapshot()
@@ -467,8 +467,11 @@ export class Workspace {
     }
     const taskId = task.directory.split(/[\\/]/).pop()!
     const inputSha256 = createHash('sha256').update(await readFile(task.input)).digest('hex')
-    if (this.runs.size >= 32) this.runs.delete(this.runs.keys().next().value!)
-    this.runs.set(taskId, { directory: output, resources: task.resources, inputSha256, envId: task.environmentId, root: task.environmentRoot, ...(runConfigurations.length ? { configurations: configurationDirectories } : {}) })
+    const validRunExit = !result.cancelled && typeof result.exitCode === 'number' && [0, 1, 2, 3].includes(result.exitCode)
+    if (validRunExit) {
+      if (this.runs.size >= 32) this.runs.delete(this.runs.keys().next().value!)
+      this.runs.set(taskId, { directory: output, resources: task.resources, inputSha256, envId: task.environmentId, root: task.environmentRoot, ...(runConfigurations.length ? { configurations: configurationDirectories } : {}) })
+    }
     const report = { taskId, createdAt: new Date().toISOString(), environmentId: task.environmentId, environmentRoot: task.environmentRoot, science, scienceErrors, ...(runConfigurations.length ? { runConfigurations, activeConfiguration, configurationScience } : {}), taskDirectory: task.directory, inputSha256, artifactDisplayLimits: 'At most 256 files, depth 8, 32 MiB/file, 64 MiB total hashed; scientific JSON 8 MiB/file; omissions do not imply absent physics.', command: result, summary, artifacts }
     await assertSafeTaskWrite(task.resources, join(task.directory, 'report.json'))
     await atomicWrite(join(task.directory, 'report.json'), Buffer.from(JSON.stringify(report, null, 2)))
@@ -511,9 +514,15 @@ export class Workspace {
     if(hash!==data.inputSha256||meta?.inputSha256!==hash) throw new Error('Analysis input identity mismatch.')
     return data
   }
-  async analyze(value: unknown, progress?: (text: string) => void) {
+  async analyze(value: unknown, progress?: (text: string) => void, signal?: AbortSignal) {
     const request = validateAnalysis(value), run = this.runs.get(request.taskId)
     if (!run) throw new Error('Unknown task identity. Run this project in this session first.')
+    if (this.store.path) {
+      const activeDir = resolve(dirname(this.store.path))
+      const runDir = resolve(run.resources)
+      const matchesDir = process.platform === 'win32' ? activeDir.toLowerCase() === runDir.toLowerCase() : activeDir === runDir
+      if (!matchesDir) throw new Error('Task belongs to another project directory. Run the active project first.')
+    }
     let targetDirectory = run.directory
     if (run.configurations) {
       const cfgKeys = Object.keys(run.configurations)
@@ -534,7 +543,7 @@ export class Workspace {
       await writeFile(file, JSON.stringify(settings))
       command = await this.engine.inEnvironment(
         { envId: run.envId, root: run.root },
-        () => this.engine.pythonCommand(['-c', CHROMATIC_ANALYSIS_PYTHON, targetDirectory, file], run.resources, progress),
+        () => this.engine.pythonCommand(['-c', CHROMATIC_ANALYSIS_PYTHON, targetDirectory, file], run.resources, progress, signal),
       )
     } else {
       const args = ['results', request.kind, targetDirectory]
@@ -548,16 +557,41 @@ export class Workspace {
         await assertSafeTaskWrite(run.resources, file); await writeFile(file, JSON.stringify(settings))
         args.push(request.kind === 'readings' ? '--readings' : '--request', file)
       }
-      command = await this.taskCommand({ environmentId: run.envId, environmentRoot: run.root }, args, run.resources, progress)
+      command = await this.taskCommand({ environmentId: run.envId, environmentRoot: run.root }, args, run.resources, progress, signal)
     }
     await assertSafeTaskWrite(run.resources, join(directory, 'commands.json'))
-    await writeFile(join(directory, 'commands.json'), JSON.stringify([command], null, 2))
+    await atomicWrite(join(directory, 'commands.json'), Buffer.from(JSON.stringify([command], null, 2)))
     let data: unknown = null, error: string | null = null
-    try { if (command.truncated) throw new Error('Analysis output exceeded display limit.'); data = scientificJson(command.stdout); assertPlotShape(request.kind,data) } catch (e) { data = null; error = e instanceof Error ? e.message : 'Unreadable analysis.' }
+    try {
+      if (command.cancelled) throw new Error('Analysis was cancelled.')
+      if (command.truncated) throw new Error('Analysis output exceeded display limit.')
+      if (!command.stdout.trim()) {
+        const stderrDiag = command.stderr.trim().slice(0, 2000)
+        throw new Error(stderrDiag || `Analysis command failed (exit ${command.exitCode ?? 'null'}).`)
+      }
+      const parsed = scientificJson(command.stdout) as any
+      if (command.exitCode !== 0 && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const upstreamErr = parsed.error
+        if (parsed.ok === false || (upstreamErr && typeof upstreamErr === 'object') || typeof upstreamErr === 'string') {
+          const code = typeof upstreamErr?.code === 'string' ? upstreamErr.code : `EXIT_${command.exitCode}`
+          const msg = typeof upstreamErr?.message === 'string'
+            ? upstreamErr.message
+            : typeof upstreamErr === 'string'
+              ? upstreamErr
+              : (command.stderr.trim().slice(0, 1200) || 'Upstream analysis refused.')
+          throw new Error(`Upstream analysis refused (${code}): ${msg}`)
+        }
+      }
+      assertPlotShape(request.kind, parsed)
+      data = parsed
+    } catch (e) {
+      data = null
+      error = e instanceof Error ? e.message : 'Unreadable analysis.'
+    }
     const environment = await readScientific(run.resources, targetDirectory, 'optical_scene.json').then(scene => (scene as any).engine_run ?? null).catch(() => null)
     const answer = { analysisId: directory.split(/[\\/]/).pop(), taskId: request.taskId, inputSha256: run.inputSha256, environment, environmentId: run.envId, environmentRoot: run.root, request, settings, command, data, error }
     await assertSafeTaskWrite(run.resources, join(directory, 'analysis.json'))
-    await writeFile(join(directory, 'analysis.json'), JSON.stringify(answer, null, 2))
+    await atomicWrite(join(directory, 'analysis.json'), Buffer.from(JSON.stringify(answer, null, 2)))
     return answer
   }
 }

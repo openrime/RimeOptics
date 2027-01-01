@@ -5,7 +5,7 @@ export type StudyRequest =
  | {kind:'studyRun'; studyId:string; workers:number; resume?:boolean}
  | {kind:'studyStatus'|'studyAggregate'; studyId:string}
 export type OptimizeRequest = StudyRequest
-export interface OptimizeReport { taskId:string; inputSha256:string; execution:'completed'|'failed'; exitCode:number|null; verified:boolean; candidateAvailable:boolean; result:any; error:string|null }
+export interface OptimizeReport { taskId:string; inputSha256:string; execution:'completed'|'failed'; exitCode:number|null; verified:boolean; candidateAvailable:boolean; result:any; error:string|null; cancelled?:boolean }
 export interface StudyReport { studyId:string; execution:'planned'|'completed'|'failed'; exitCode:number|null; summary:any; error:string|null }
 export function validateOptimizeRequest(v:any):OptimizeRequest {
  if(!v||typeof v!=='object'||Array.isArray(v)||typeof v.kind!=='string')throw new Error('Invalid optimization request.')

@@ -1,0 +1,956 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  RimeOpticsLLMBackend,
+  convertToAnthropicPayload,
+  sanitizeOpenAIMessages,
+  type SecretCipher,
+} from './agent-backend'
+import { AgentService } from './agent-service'
+import { buildMutatingToolProposal, createOpticalTools } from './agent-tools'
+import { Engine, activeProcessCount, execute, terminateActiveProcesses, type ProcessControlOps } from './engine'
+import { OperationHistory } from './operation-history'
+import { ProjectStore } from './project-store'
+import { createQuitCoordinator } from './quit-coordinator'
+import { Workspace } from './workspace'
+import { DEFAULT_DESIGN_BRIEF, buildAgentPromptBrief, type AgentWorkbenchContext } from '../shared/agent-context'
+import { AgentDockPanel } from '../renderer/agent-dock'
+import { I18nProvider } from '../renderer/i18n'
+
+const tempDirs: string[] = []
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'rimeoptics-audit-stability-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  }
+})
+
+const noopCipher: SecretCipher = {
+  isAvailable: () => false,
+  encrypt: s => s,
+  decrypt: s => s,
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+function forceKillPidBestEffort(pid: number): void {
+  if (!isPidAlive(pid)) return
+  try {
+    process.kill(pid, 'SIGKILL')
+  } catch {
+    try { process.kill(pid) } catch {}
+  }
+}
+
+describe('LLM streaming resilience, timeouts, retries, and protocol sanitization', () => {
+  it('retries transient network errors and HTTP 502/429 before first stream chunk, then succeeds', async () => {
+    let attempts = 0
+    const backend = new RimeOpticsLLMBackend(
+      async () => {
+        attempts++
+        if (attempts === 1) {
+          throw new Error('fetch failed: ECONNRESET')
+        }
+        if (attempts === 2) {
+          return new Response('Bad Gateway', {
+            status: 502,
+            headers: { 'Retry-After': '0.05' },
+          })
+        }
+        const encoder = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            // Deliberately omit trailing newline on final SSE event to test EOF buffer flush too!
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Recovered!"},"finish_reason":null}]}\n'))
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200 })
+      },
+      { maxRetries: 2, retryBaseDelayMs: 10, connectTimeoutMs: 2000, idleTimeoutMs: 2000 },
+    )
+
+    const cfg = backend.bindKind({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4.1',
+      provider: 'openai',
+      directMode: true,
+    }, 'openai_compatible')
+
+    const chunks = []
+    for await (const chunk of backend.streamChat(cfg, [{ role: 'user', content: 'ping' }])) {
+      chunks.push(chunk)
+    }
+
+    expect(attempts).toBe(3)
+    expect(chunks.some(c => c.type === 'content_delta' && c.delta === 'Recovered!')).toBe(true)
+    expect(chunks.at(-1)?.type).toBe('done')
+  })
+
+  it('times out and cancels stalled HTTP 502/429 error bodies that never close, allowing retry and error exit without hanging', async () => {
+    let attempts = 0
+    let errorStreamCancelled = 0
+    const backend = new RimeOpticsLLMBackend(
+      async () => {
+        attempts++
+        if (attempts === 1) {
+          const encoder = new TextEncoder()
+          const stalledErrorBody = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('upstream gateway timeout...'))
+              // Deliberately never close or error the 502 response body!
+            },
+            cancel() {
+              errorStreamCancelled++
+            },
+          })
+          return new Response(stalledErrorBody, { status: 502 })
+        }
+        const encoder = new TextEncoder()
+        const okBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Retry succeeded"},"finish_reason":"stop"}]}\n'))
+            controller.close()
+          },
+        })
+        return new Response(okBody, { status: 200 })
+      },
+      { maxRetries: 1, retryBaseDelayMs: 10, errorBodyTimeoutMs: 50, connectTimeoutMs: 1000, idleTimeoutMs: 1000 },
+    )
+
+    const cfg = backend.bindKind({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4.1',
+      provider: 'openai',
+      directMode: true,
+    }, 'openai_compatible')
+
+    const chunks = []
+    for await (const chunk of backend.streamChat(cfg, [{ role: 'user', content: 'hello' }])) {
+      chunks.push(chunk)
+    }
+    expect(attempts).toBe(2)
+    expect(errorStreamCancelled).toBe(1)
+    expect(chunks.some(c => c.type === 'content_delta' && c.delta === 'Retry succeeded')).toBe(true)
+
+    // Also verify non-retryable stalled error body exits promptly with bounded size/timeout
+    let nonRetryCancelled = 0
+    const failBackend = new RimeOpticsLLMBackend(
+      async () => {
+        const neverClosing400 = new ReadableStream<Uint8Array>({
+          start() {
+            // Sends headers only, body hangs forever
+          },
+          cancel() {
+            nonRetryCancelled++
+          },
+        })
+        return new Response(neverClosing400, { status: 400 })
+      },
+      { maxRetries: 0, errorBodyTimeoutMs: 40 },
+    )
+    const failCfg = failBackend.bindKind({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4.1',
+      provider: 'openai',
+      directMode: true,
+    }, 'openai_compatible')
+    const failChunks = []
+    for await (const chunk of failBackend.streamChat(failCfg, [{ role: 'user', content: 'hello' }])) {
+      failChunks.push(chunk)
+    }
+    expect(nonRetryCancelled).toBe(1)
+    expect(failChunks).toHaveLength(1)
+    expect(failChunks[0]?.type).toBe('error')
+    expect(failChunks[0]?.type === 'error' ? failChunks[0].message : '').toContain('API error 400')
+  })
+
+  it('does not retry non-retryable HTTP 401 errors', async () => {
+    let attempts = 0
+    const backend = new RimeOpticsLLMBackend(
+      async () => {
+        attempts++
+        return new Response('Unauthorized', { status: 401 })
+      },
+      { maxRetries: 2, retryBaseDelayMs: 10 },
+    )
+    const cfg = backend.bindKind({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'bad-key',
+      model: 'gpt-4.1',
+      provider: 'openai',
+      directMode: true,
+    }, 'openai_compatible')
+
+    const chunks = []
+    for await (const chunk of backend.streamChat(cfg, [{ role: 'user', content: 'ping' }])) {
+      chunks.push(chunk)
+    }
+    expect(attempts).toBe(1)
+    expect(chunks).toHaveLength(1)
+    expect(chunks[0]?.type).toBe('error')
+  })
+
+  it('aborts stalled half-open SSE streams via idleTimeoutMs instead of hanging forever', async () => {
+    const backend = new RimeOpticsLLMBackend(
+      async () => {
+        const encoder = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Partial..."}}]}\n'))
+            // Never close or enqueue again — simulates a silently dropped NAT/proxy TCP connection
+          },
+        })
+        return new Response(stream, { status: 200 })
+      },
+      { maxRetries: 0, connectTimeoutMs: 500, idleTimeoutMs: 60 },
+    )
+    const cfg = backend.bindKind({
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiKey: '',
+      model: 'qwen2.5:14b',
+      provider: 'openai',
+      directMode: true,
+    }, 'ollama')
+
+    const chunks = []
+    for await (const chunk of backend.streamChat(cfg, [{ role: 'user', content: 'design' }])) {
+      chunks.push(chunk)
+    }
+    expect(chunks[0]).toEqual({ type: 'content_delta', delta: 'Partial...' })
+    expect(chunks[1]?.type).toBe('error')
+    expect(chunks[1]?.type === 'error' ? chunks[1].message : '').toContain('stalled')
+  })
+
+  it('preserves parallel unindexed tool_calls and flushes them even when gateway emits finish_reason="stop"', async () => {
+    const backend = new RimeOpticsLLMBackend(async () => {
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const payload = JSON.stringify({
+            choices: [{
+              delta: {
+                tool_calls: [
+                  { id: 'call_a', type: 'function', function: { name: 'inspect_project', arguments: '{}' } },
+                  { id: 'call_b', type: 'function', function: { name: 'list_project_tasks', arguments: '{"limit":5}' } },
+                ],
+              },
+              finish_reason: 'stop',
+            }],
+          })
+          controller.enqueue(encoder.encode(`data: ${payload}\n`))
+          controller.close()
+        },
+      })
+      return new Response(stream, { status: 200 })
+    })
+
+    const cfg = backend.bindKind({
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiKey: '',
+      model: 'qwen2.5:14b',
+      provider: 'openai',
+      directMode: true,
+    }, 'ollama')
+
+    const chunks = []
+    for await (const chunk of backend.streamChat(cfg, [{ role: 'user', content: 'check' }])) {
+      chunks.push(chunk)
+    }
+    const tcChunk = chunks.find(c => c.type === 'tool_calls_complete')
+    expect(tcChunk?.type).toBe('tool_calls_complete')
+    if (tcChunk?.type === 'tool_calls_complete') {
+      expect(tcChunk.toolCalls).toHaveLength(2)
+      expect(tcChunk.toolCalls[0]).toMatchObject({ id: 'call_a', function: { name: 'inspect_project', arguments: '{}' } })
+      expect(tcChunk.toolCalls[1]).toMatchObject({ id: 'call_b', function: { name: 'list_project_tasks', arguments: '{"limit":5}' } })
+    }
+  })
+
+  it('sanitizes orphaned/unanswered tool messages for OpenAI and merges consecutive roles for Anthropic', () => {
+    const brokenHistory: any[] = [
+      { role: 'system', content: 'Optics system prompt' },
+      // Orphaned leading tool result (e.g. compaction slice started right after assistant tool_calls)
+      { role: 'tool', tool_call_id: 'orphan_call', content: '{"ok":true}' },
+      { role: 'user', content: 'Summary context' },
+      { role: 'user', content: 'Design a 50mm lens' },
+      {
+        role: 'assistant',
+        content: 'Calling two tools...',
+        tool_calls: [
+          { id: 'call_1', type: 'function', function: { name: 'inspect_project', arguments: '{}' } },
+          { id: 'call_2', type: 'function', function: { name: 'run_simulation', arguments: '{}' } },
+        ],
+      },
+      // Only call_1 answered before interruption; call_2 missing!
+      { role: 'tool', tool_call_id: 'call_1', content: '{"success":true}' },
+      { role: 'user', content: 'Continue please' },
+    ]
+
+    const sanitized = sanitizeOpenAIMessages(brokenHistory)
+    expect(sanitized.some(m => m.role === 'tool' && m.tool_call_id === 'orphan_call')).toBe(false)
+    const toolResponses = sanitized.filter(m => m.role === 'tool')
+    expect(toolResponses.map(m => m.tool_call_id)).toEqual(['call_1', 'call_2'])
+    expect(JSON.parse(String(toolResponses[1]!.content)).success).toBe(false)
+
+    const anthropic = convertToAnthropicPayload(brokenHistory)
+    expect(anthropic.system).toBe('Optics system prompt')
+    // Verify strict user -> assistant -> user alternation (zero consecutive same-role messages!)
+    expect(anthropic.messages[0]?.role).toBe('user')
+    for (let i = 1; i < anthropic.messages.length; i++) {
+      expect(anthropic.messages[i]!.role).not.toBe(anthropic.messages[i - 1]!.role)
+    }
+    // Final user message merged both tool_results AND trailing 'Continue please' text block!
+    const lastUser = anthropic.messages.at(-1)!
+    expect(lastUser.role).toBe('user')
+    expect(Array.isArray(lastUser.content)).toBe(true)
+    expect((lastUser.content as any[]).filter(b => b.type === 'tool_result')).toHaveLength(2)
+    expect((lastUser.content as any[]).some(b => b.type === 'text' && b.text === 'Continue please')).toBe(true)
+  })
+})
+
+describe('Task cancel-vs-completion race & Engine crash classification', () => {
+  it('lets a completed operation transition cancelling -> succeeded cleanly on late cancel race', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'race.json')
+    await writeFile(projPath, '{"schema":"opensci.project","project_schema_version":"2.0"}')
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const engine: any = {
+      baseRoot: dir,
+      activeEnvironment: async () => ({ envId: 'runtime-default', root: dir }),
+    }
+    const operations = new OperationHistory(store, engine)
+
+    let releaseFinish!: () => void
+    const gate = new Promise<void>(r => { releaseFinish = r })
+
+    const runPromise = operations.run('analyze', async () => {
+      await gate
+      return { analysisId: '11111111-1111-4111-8111-111111111111', data: { ok: true }, error: null }
+    })
+
+    // Wait until operation is active and transition it to 'cancelling' before it finishes cleanly
+    while (!operations.activeId()) {
+      await new Promise(r => setTimeout(r, 5))
+    }
+    const activeId = operations.activeId()!
+    await operations.cancel(activeId)
+    releaseFinish()
+
+    const value = await runPromise
+    expect(value.error).toBeNull()
+    const record = (await operations.current()).get(activeId)
+    expect(record.status).toBe('succeeded')
+  })
+
+  it('marks crashed os-optics project run (exit 65) as failed rather than succeeded', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'crash.json')
+    await writeFile(projPath, '{"schema":"opensci.project","project_schema_version":"2.0"}')
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const engine: any = {
+      baseRoot: dir,
+      activeEnvironment: async () => ({ envId: 'runtime-default', root: dir }),
+    }
+    const operations = new OperationHistory(store, engine)
+
+    const report = await operations.run('run', async () => ({
+      taskId: '22222222-2222-4222-8222-222222222222',
+      command: { executable: 'python', args: ['project', 'run'], cwd: dir, exitCode: 65, stdout: '', stderr: 'DATAERR', truncated: false },
+      summary: { error: 'Engine refused invalid input' },
+      artifacts: [],
+    }))
+    expect(report.command.exitCode).toBe(65)
+    const latestTask = (await operations.current()).list()[0]!
+    expect(latestTask.status).toBe('failed')
+  })
+
+  it('prevents premature quit, aborts active work synchronously before persistence, and kills parent + SIGTERM-resistant worker trees before guarded final quit', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'quit-cleanup.json')
+    const workerPidFile = join(dir, 'worker.pid')
+    const workerScript = join(dir, 'worker.js')
+    const parentScript = join(dir, 'parent.js')
+
+    await writeFile(projPath, '{"schema":"opensci.project","project_schema_version":"2.0"}')
+    await writeFile(
+      workerScript,
+      [
+        "const fs = require('node:fs');",
+        "process.on('SIGTERM', () => {});",
+        "process.on('SIGINT', () => {});",
+        'fs.writeFileSync(process.argv[2], String(process.pid));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      parentScript,
+      [
+        "const { spawn } = require('node:child_process');",
+        "const os = require('node:os');",
+        'const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: true, windowsHide: true, stdio: ["ignore", 1, 2] });',
+        'child.unref();',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const engine: any = {
+      baseRoot: dir,
+      activeEnvironment: async () => ({ envId: 'runtime-default', root: dir }),
+    }
+    const operations = new OperationHistory(store, engine)
+
+    let observedSignalAbortedSynchronously = false
+    let quitRequests = 0
+    const events: boolean[] = []
+
+    const coordinator = createQuitCoordinator({
+      abortImmediate: () => {
+        operations.abortActiveImmediate()
+      },
+      cleanupAsync: async () => {
+        await Promise.allSettled([
+          operations.shutdown(2200),
+          terminateActiveProcesses({ graceMs: 200, totalTimeoutMs: 2000 }),
+        ])
+      },
+      requestQuit: () => {
+        quitRequests++
+        let prevented = false
+        coordinator.handleBeforeQuit({ preventDefault: () => { prevented = true } })
+        events.push(prevented)
+      },
+      timeoutMs: 2800,
+    })
+
+    let childSignalRef: AbortSignal | undefined
+    let workerPid = 0
+    try {
+      const opPromise = operations.run(
+        'setup',
+        async () => {
+          const { executionContext } = await import('./task-execution')
+          childSignalRef = executionContext()?.signal
+          const rec = await execute(process.execPath, [parentScript, workerScript, workerPidFile], dir)
+          if (rec.cancelled) {
+            throw Object.assign(new Error('Setup aborted during shutdown'), { name: 'AbortError' })
+          }
+          return [rec]
+        },
+        false,
+      )
+
+      // Wait until both parent and SIGTERM-resistant worker child are alive
+      const spawnDeadline = Date.now() + 5000
+      while ((!existsSync(workerPidFile) || activeProcessCount() === 0) && Date.now() < spawnDeadline) {
+        await new Promise(r => setTimeout(r, 15))
+      }
+      workerPid = Number((await readFile(workerPidFile, 'utf8')).trim())
+      expect(activeProcessCount()).toBe(1)
+      expect(isPidAlive(workerPid)).toBe(true)
+
+      // Trigger initial before-quit
+      let initialPrevented = false
+      coordinator.handleBeforeQuit({ preventDefault: () => { initialPrevented = true } })
+      observedSignalAbortedSynchronously = Boolean(childSignalRef?.aborted)
+
+      // 1. Initial quit MUST be prevented synchronously, and abort MUST fire synchronously before any async disk write!
+      expect(initialPrevented).toBe(true)
+      expect(observedSignalAbortedSynchronously).toBe(true)
+
+      // Duplicate before-quit while shutting down is also prevented without double-running cleanup
+      let duplicatePrevented = false
+      coordinator.handleBeforeQuit({ preventDefault: () => { duplicatePrevented = true } })
+      expect(duplicatePrevented).toBe(true)
+
+      await expect(opPromise).rejects.toThrow(/aborted/i)
+
+      // Wait for coordinator final requestQuit callback
+      const quitDeadline = Date.now() + 4000
+      while (quitRequests === 0 && Date.now() < quitDeadline) {
+        await new Promise(r => setTimeout(r, 15))
+      }
+
+      // 2. Both tracked parent handle AND SIGTERM-resistant descendant worker process are completely terminated!
+      expect(activeProcessCount()).toBe(0)
+      expect(isPidAlive(workerPid)).toBe(false)
+      expect(quitRequests).toBe(1)
+      expect(events).toEqual([false])
+
+      // 3. Task record finished persisting terminal cancelled state on disk
+      const savedRecord = (await operations.current()).list()[0]!
+      expect(savedRecord.status).toBe('cancelled')
+    } finally {
+      if (workerPid > 0) forceKillPidBestEffort(workerPid)
+    }
+  })
+
+  it.each(['inherited-open-pipes', 'closed-pipes'] as const)(
+    'POSIX process-group tracking escalates SIGKILL to surviving SIGTERM-resistant workers after parent exits (%s)',
+    async pipeMode => {
+      const dir = await makeTempDir()
+      const workerPidFile = join(dir, `posix-worker-${pipeMode}.pid`)
+      const workerScript = join(dir, `posix-worker-${pipeMode}.js`)
+      const parentScript = join(dir, `posix-parent-${pipeMode}.js`)
+
+      await writeFile(
+        workerScript,
+        [
+          "const fs = require('node:fs');",
+          "process.on('SIGTERM', () => {});",
+          "process.on('SIGINT', () => {});",
+          'fs.writeFileSync(process.argv[2], String(process.pid));',
+          'setInterval(() => {}, 1000);',
+        ].join('\n'),
+        'utf8',
+      )
+      const childStdio = pipeMode === 'inherited-open-pipes' ? '["ignore", 1, 2]' : '"ignore"'
+      await writeFile(
+        parentScript,
+        [
+          "const { spawn } = require('node:child_process');",
+          "const os = require('node:os');",
+          `const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: true, windowsHide: true, stdio: ${childStdio} });`,
+          'child.unref();',
+          'setInterval(() => {}, 1000);',
+        ].join('\n'),
+        'utf8',
+      )
+
+      let workerPid = 0
+      const groupSignals: Array<{ pgid: number; signal: NodeJS.Signals | 0 }> = []
+
+      // Emulates POSIX process-group (-pgid) semantics across platforms using two real OS processes:
+      // - SIGTERM kills the direct parent (setting child.exitCode / child.signalCode, and emitting 'close' early if pipes are closed),
+      //   while the SIGTERM-resistant worker remains genuinely alive in the OS (holding inherited pipes open in 'inherited-open-pipes' mode!).
+      // - kill(-pgid, 0) stays alive (no ESRCH) until BOTH parent and worker have exited.
+      // - SIGKILL terminates all surviving members of the process group (including the worker).
+      const posixGroupOps: ProcessControlOps = {
+        platform: 'linux',
+        killProcessGroup(pgid, sig) {
+          groupSignals.push({ pgid, signal: sig })
+          const parentAlive = isPidAlive(pgid)
+          const workerAlive = workerPid > 0 && isPidAlive(workerPid)
+          if (sig === 0) {
+            if (!parentAlive && !workerAlive) {
+              throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+            }
+            return
+          }
+          if (sig === 'SIGTERM') {
+            if (parentAlive) {
+              // Parent does not ignore SIGTERM -> terminates immediately, leaving worker alive!
+              forceKillPidBestEffort(pgid)
+            }
+            return
+          }
+          if (sig === 'SIGKILL') {
+            if (parentAlive) forceKillPidBestEffort(pgid)
+            if (workerAlive) forceKillPidBestEffort(workerPid)
+          }
+        },
+        killProcess(pid, sig) {
+          if (sig === 0) {
+            if (!isPidAlive(pid)) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+            return
+          }
+          forceKillPidBestEffort(pid)
+        },
+      }
+
+      try {
+        const execPromise = execute(
+          process.execPath,
+          [parentScript, workerScript, workerPidFile],
+          dir,
+          process.env,
+          undefined,
+          undefined,
+          { ops: posixGroupOps, escalationDelayMs: 500, reapPollIntervalMs: 15 },
+        )
+
+        const spawnDeadline = Date.now() + 5000
+        while (!existsSync(workerPidFile) && Date.now() < spawnDeadline) {
+          await new Promise(r => setTimeout(r, 15))
+        }
+        workerPid = Number((await readFile(workerPidFile, 'utf8')).trim())
+        expect(isPidAlive(workerPid)).toBe(true)
+        expect(activeProcessCount()).toBe(1)
+
+        // Run bounded shutdown cleanup: graceMs=120ms sends SIGTERM (killing parent immediately while worker survives),
+        // then escalates to SIGKILL on the surviving process group!
+        await terminateActiveProcesses({ graceMs: 120, totalTimeoutMs: 2000 })
+
+        const rec = await execPromise
+        expect(rec.cancelled).toBe(true)
+        expect(groupSignals.some(s => s.signal === 'SIGTERM')).toBe(true)
+        expect(groupSignals.some(s => s.signal === 'SIGKILL')).toBe(true)
+        expect(isPidAlive(workerPid)).toBe(false)
+        expect(activeProcessCount()).toBe(0)
+      } finally {
+        if (workerPid > 0) forceKillPidBestEffort(workerPid)
+      }
+    },
+  )
+
+  it('retains POSIX escalation timer after direct child closes pipes early, killing surviving SIGTERM-resistant workers on normal abort', async () => {
+    const dir = await makeTempDir()
+    const workerPidFile = join(dir, 'abort-closed-pipes-worker.pid')
+    const workerScript = join(dir, 'abort-closed-pipes-worker.js')
+    const parentScript = join(dir, 'abort-closed-pipes-parent.js')
+
+    await writeFile(
+      workerScript,
+      [
+        "const fs = require('node:fs');",
+        "process.on('SIGTERM', () => {});",
+        'fs.writeFileSync(process.argv[2], String(process.pid));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      parentScript,
+      [
+        "const { spawn } = require('node:child_process');",
+        "const os = require('node:os');",
+        'const child = spawn(process.execPath, [process.argv[2], process.argv[3]], { cwd: os.tmpdir(), detached: true, windowsHide: true, stdio: "ignore" });',
+        'child.unref();',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+      'utf8',
+    )
+
+    let workerPid = 0
+    const groupSignals: Array<NodeJS.Signals | 0> = []
+    const posixGroupOps: ProcessControlOps = {
+      platform: 'linux',
+      killProcessGroup(pgid, sig) {
+        groupSignals.push(sig)
+        const parentAlive = isPidAlive(pgid)
+        const workerAlive = workerPid > 0 && isPidAlive(workerPid)
+        if (sig === 0) {
+          if (!parentAlive && !workerAlive) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+          return
+        }
+        if (sig === 'SIGTERM') {
+          if (parentAlive) forceKillPidBestEffort(pgid)
+          return
+        }
+        if (sig === 'SIGKILL') {
+          if (parentAlive) forceKillPidBestEffort(pgid)
+          if (workerAlive) forceKillPidBestEffort(workerPid)
+        }
+      },
+      killProcess(pid, sig) {
+        if (sig === 0) {
+          if (!isPidAlive(pid)) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+          return
+        }
+        forceKillPidBestEffort(pid)
+      },
+    }
+
+    const abortController = new AbortController()
+    try {
+      const execPromise = execute(
+        process.execPath,
+        [parentScript, workerScript, workerPidFile],
+        dir,
+        process.env,
+        undefined,
+        abortController.signal,
+        { ops: posixGroupOps, escalationDelayMs: 90, reapPollIntervalMs: 15 },
+      )
+
+      const spawnDeadline = Date.now() + 5000
+      while (!existsSync(workerPidFile) && Date.now() < spawnDeadline) {
+        await new Promise(r => setTimeout(r, 15))
+      }
+      workerPid = Number((await readFile(workerPidFile, 'utf8')).trim())
+      expect(isPidAlive(workerPid)).toBe(true)
+
+      // Normal task abort (without terminateActiveProcesses): parent dies & emits 'close' immediately,
+      // handle and escalation timer must remain active until SIGKILL reaps the worker!
+      abortController.abort()
+      const rec = await execPromise
+      expect(rec.cancelled).toBe(true)
+
+      const reapDeadline = Date.now() + 2000
+      while ((isPidAlive(workerPid) || activeProcessCount() > 0) && Date.now() < reapDeadline) {
+        await new Promise(r => setTimeout(r, 15))
+      }
+      expect(groupSignals).toContain('SIGTERM')
+      expect(groupSignals).toContain('SIGKILL')
+      expect(isPidAlive(workerPid)).toBe(false)
+      expect(activeProcessCount()).toBe(0)
+    } finally {
+      if (workerPid > 0) forceKillPidBestEffort(workerPid)
+    }
+  })
+})
+
+describe('Agent tool wiring, system_aperture, run failure isolation, and cross-project scoping', () => {
+  it('exposes system_aperture in inspect_project and resolves configuration overlays in proposal diffs', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'configured.json')
+    const doc = {
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      system_aperture: { kind: 'entrance_pupil_diameter', value: 12.5, primary_wavelength_nm: 587.56 },
+      components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 10], quaternion_wxyz: [1, 0, 0, 0] } }],
+      optical_models: [],
+      observations: [],
+      configurations: [
+        {
+          configuration_id: 'Tele',
+          system_aperture: { kind: 'entrance_pupil_diameter', value: 25.0, primary_wavelength_nm: 587.56 },
+          component_poses: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 42], quaternion_wxyz: [1, 0, 0, 0] } }],
+        },
+      ],
+    }
+    await writeFile(projPath, JSON.stringify(doc, null, 2))
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    const host: any = {
+      workspace: { store },
+      operations: {},
+      interop: {},
+      optimization: {},
+      getBinding: () => undefined,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    }
+
+    const tools = createOpticalTools(host)
+    const inspectTool = tools.find(t => t.name === 'inspect_project')!
+    const res = await inspectTool.execute({})
+    expect(res.result.success).toBe(true)
+    expect((res.result.data as any).systemAperture).toEqual(doc.system_aperture)
+    expect((res.result.data as any).aperture).toEqual(doc.system_aperture)
+
+    const baseApProposal = buildMutatingToolProposal(host, 'edit_optical_model', {
+      edit: { kind: 'aperture', field: 'value', value: '15' },
+    })
+    expect(baseApProposal.fields[0]).toEqual({
+      label: 'system_aperture.value',
+      before: '12.5',
+      after: '15',
+    })
+
+    const cfgApProposal = buildMutatingToolProposal(host, 'edit_optical_model', {
+      edit: { kind: 'aperture', field: 'value', value: '30', configurationId: 'Tele' },
+    })
+    expect(cfgApProposal.fields[0]).toEqual({
+      label: 'system_aperture.value',
+      before: '25',
+      after: '30',
+    })
+    expect(cfgApProposal.scopeNote).toContain('Tele')
+  })
+
+  it('prevents failed or cancelled run_simulation from emitting calculation_completed or claiming success', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'sim-fail.json')
+    await writeFile(projPath, '{"schema":"opensci.project","project_schema_version":"2.0"}')
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    let emittedCalculations = 0
+    let simulatedReport: any = {
+      taskId: '33333333-3333-4333-8333-333333333333',
+      inputSha256: 'a'.repeat(64),
+      command: { exitCode: null, cancelled: true, stdout: '', stderr: '' },
+      summary: { error: 'Aborted' },
+      science: {},
+      scienceErrors: [],
+      artifacts: [],
+    }
+
+    const tools = createOpticalTools({
+      workspace: { store, run: async () => simulatedReport } as any,
+      operations: { run: async (_t: string, fn: () => Promise<unknown>) => fn() } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      getBinding: () => undefined,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => { emittedCalculations++ },
+    })
+    const runTool = tools.find(t => t.name === 'run_simulation')!
+
+    const cancelledExec = await runTool.execute({})
+    expect(cancelledExec.result.success).toBe(false)
+    expect(cancelledExec.result.message).toContain('cancelled')
+    expect(emittedCalculations).toBe(0)
+
+    simulatedReport = {
+      taskId: '44444444-4444-4444-8444-444444444444',
+      inputSha256: 'b'.repeat(64),
+      command: { exitCode: 65, stdout: '', stderr: 'Missing FILE pattern.npy' },
+      summary: { error: 'Missing FILE pattern.npy' },
+      science: {},
+      scienceErrors: ['optical_scene.json unavailable'],
+      artifacts: [],
+    }
+    const crashedExec = await runTool.execute({})
+    expect(crashedExec.result.success).toBe(false)
+    expect(crashedExec.result.message).toContain('exit 65')
+    expect(crashedExec.result.message).toContain('Missing FILE pattern.npy')
+    expect(emittedCalculations).toBe(0)
+  })
+
+  it('isolates latestRunSummary and Workspace.analyze across different project directories even with identical bytes', async () => {
+    const root = await makeTempDir()
+    const dirA = join(root, 'proj-a')
+    const dirB = join(root, 'proj-b')
+    await mkdir(dirA, { recursive: true })
+    await mkdir(dirB, { recursive: true })
+    const identicalJson = JSON.stringify({ schema: 'opensci.project', project_schema_version: '2.0', components: [] }, null, 2)
+    const pathA = join(dirA, 'same.json')
+    const pathB = join(dirB, 'same.json')
+    await writeFile(pathA, identicalJson)
+    await writeFile(pathB, identicalJson)
+    const sha = createHash('sha256').update(Buffer.from(identicalJson)).digest('hex')
+
+    const store = new ProjectStore()
+    await store.load(pathA)
+    const engine = new Engine(process.execPath, root, true, root)
+    const workspace = new Workspace(store, engine)
+    const taskIdA = '55555555-5555-4555-8555-555555555555'
+    ;(workspace as any).runs.set(taskIdA, {
+      directory: join(dirA, '.rimeoptics', 'tasks', taskIdA, 'run'),
+      resources: dirA,
+      inputSha256: sha,
+      envId: 'runtime-default',
+      root,
+    })
+
+    const service = new AgentService({
+      workspace,
+      operations: { activeId: () => null, cancel: async () => ({ id: '', state: '' }) } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(root, 'providers.json'),
+      cipher: noopCipher,
+      getLocale: () => 'en',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    service.recordLatestRun({
+      taskId: taskIdA,
+      inputSha256: sha,
+      command: { exitCode: 0 },
+    })
+    expect((service as any).buildAuthoritativePromptText()).toContain(taskIdA)
+    expect((service as any).buildAuthoritativePromptText()).toContain('CURRENT')
+
+    // Switch to Project B in a different directory with identical bytes!
+    await store.load(pathB)
+    await service.onExternalProjectSwitch()
+    expect((service as any).buildAuthoritativePromptText()).not.toContain(taskIdA)
+    await expect(workspace.analyze({ taskId: taskIdA, kind: 'describe' })).rejects.toThrow(/another project directory/)
+    service.dispose()
+  })
+})
+
+describe('AgentDockPanel persisted live streaming state across tab remounts', () => {
+  it('renders accumulated streamingText and active tool call indicators immediately upon remount', () => {
+    const context: AgentWorkbenchContext = {
+      activeProject: null,
+      latestRun: null,
+      pinnedResource: null,
+      brief: { ...DEFAULT_DESIGN_BRIEF },
+    }
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'zh-CN',
+        children: createElement(AgentDockPanel, {
+          bridge: undefined,
+          busy: true,
+          projectName: null,
+          agentContext: context,
+          agentPromptText: buildAgentPromptBrief(context, 'zh-CN'),
+          persistedState: {
+            view: {
+              sessionId: 'wb_1',
+              sessions: [{ sessionId: 'wb_1', title: 'Workbench', updatedAt: 1, entryCount: 1 }],
+              scopeMode: 'workbench',
+              projectName: null,
+              projectScopeId: null,
+              projectVersion: null,
+              state: 'running',
+              activeRunId: 'run_1',
+              resumableRunId: null,
+              staleBindingConflict: false,
+              pendingApproval: null,
+              items: [{ kind: 'user', id: 'u1', ts: 1, content: '设计扩束器' }],
+              provider: {
+                provider: 'ollama',
+                baseUrl: 'http://127.0.0.1:11434/v1',
+                model: 'qwen2.5:14b',
+                hasApiKey: false,
+                maskedApiKey: '',
+                ready: true,
+                encryptionAvailable: true,
+                profiles: {
+                  openai_compatible: { provider: 'openai_compatible', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1', hasApiKey: false, maskedApiKey: '', ready: false },
+                  anthropic: { provider: 'anthropic', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-20250514', hasApiKey: false, maskedApiKey: '', ready: false },
+                  ollama: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b', hasApiKey: false, maskedApiKey: '', ready: true },
+                },
+              },
+            },
+            streamingText: '正在检索离线镜头库并生成扩束方案…',
+            streamingCalls: [{ id: 'tc_1', name: 'search_lens_library', arguments: '{}' }],
+            agentError: null,
+          },
+          contextSyncedByHost: true,
+          streamManagedByHost: true,
+          onUnpinResource: () => {},
+          onOpenBriefWizard: () => {},
+          onMatchBrief: () => {},
+          onCopyPrompt: () => {},
+          onLog: () => {},
+        }),
+      }),
+    )
+
+    expect(html).toContain('正在检索离线镜头库并生成扩束方案…')
+    expect(html).toContain('search_lens_library')
+  })
+})

@@ -1,11 +1,11 @@
 import { ResourcePanel, createInitialResourceState, type ResourcePanelState } from './resource-panel'
 import { NewProjectModal } from './new-project-modal'
-import { AgentDockPanel } from './agent-dock'
+import { AgentDockPanel, createInitialAgentLiveDockState, type AgentLiveDockState } from './agent-dock'
 import { AboutDialog, DesktopUpdateCard, UpdateIndicator, useDesktopUpdate } from './about-dialog'
 import { connectDesktopUpdater, desktopUpdater } from './desktop-updater'
 import { StrictMode, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import type { AgentStreamPacket } from '../shared/agent'
+import type { AgentSessionView, AgentStreamPacket, AgentUiContextInput } from '../shared/agent'
 import type { ProjectBridge, ProjectResult, ProjectSnapshot, ProjectTemplateId } from '../shared/contracts'
 import './style.css'
 import { I18nProvider, useI18n } from './i18n'
@@ -70,6 +70,7 @@ export function WorkspaceApp() {
   const [pendingPreset, setPendingPreset] = useState<{ kind: 'lenses'; patch: VisualLensCriteriaPatch } | { kind: 'cases' } | { kind: 'import' } | null>(null)
   const [brief, setBrief] = useState<DesignBrief>(DEFAULT_DESIGN_BRIEF)
   const [pinnedResource, setPinnedResource] = useState<PinnedResourceRef | null>(null)
+  const [agentLiveState, setAgentLiveState] = useState<AgentLiveDockState>(createInitialAgentLiveDockState)
 
   const doc = project ? (() => { try { return JSON.parse(project.text) } catch { return null } })() : null
   const navigation: [string, string][] = [
@@ -182,9 +183,33 @@ export function WorkspaceApp() {
   }
 
   useEffect(() => {
+    if (!bridge?.agent) return
+    let active = true
+    void bridge.agent({ kind: 'getState' }).then(res => {
+      if (!active || res.status !== 'ok') return
+      const view = res.value as AgentSessionView
+      setAgentLiveState(prev => ({ ...prev, view }))
+    }).catch(() => {})
+    return () => { active = false }
+  }, [bridge])
+
+  useEffect(() => {
     if (!bridge?.onAgentEvent) return
     return bridge.onAgentEvent((packet: AgentStreamPacket) => {
-      if (packet.kind === 'calculation_completed') {
+      if (packet.kind === 'run_started') {
+        setAgentLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [], agentError: null }))
+      } else if (packet.kind === 'text_delta') {
+        setAgentLiveState(prev => ({ ...prev, streamingText: prev.streamingText + packet.delta }))
+      } else if (packet.kind === 'tool_calls') {
+        setAgentLiveState(prev => ({ ...prev, streamingCalls: packet.calls }))
+      } else if (packet.kind === 'state') {
+        setAgentLiveState(prev => ({
+          ...prev,
+          view: packet.view,
+          ...(prev.view && packet.view.sessionId !== prev.view.sessionId ? { agentError: null } : {}),
+          ...(packet.view.state !== 'running' ? { streamingText: '', streamingCalls: [] } : {}),
+        }))
+      } else if (packet.kind === 'calculation_completed') {
         agentSyncRef.current.onCalculation(packet.report)
       } else if (packet.kind === 'analysis_completed') {
         agentSyncRef.current.onAnalysis(packet.analysis)
@@ -192,8 +217,32 @@ export function WorkspaceApp() {
     })
   }, [bridge])
 
+  const selectedEntityIdForAgent = currentEntity ? String(currentEntity.instance_id ?? currentEntity.observation_id) : null
+  useEffect(() => {
+    if (!bridge?.agent) return
+    const uiContextPayload: AgentUiContextInput = {
+      selectedEntityId: selectedEntityIdForAgent,
+      pinnedResource,
+      brief,
+    }
+    void bridge.agent({ kind: 'syncContext', context: uiContextPayload }).catch(() => {})
+  }, [
+    bridge,
+    selectedEntityIdForAgent,
+    pinnedResource?.id,
+    pinnedResource?.configuration,
+    brief.kind,
+    brief.eflMm,
+    brief.fNumber,
+    brief.imageFormat,
+    brief.band,
+    brief.maxTtlMm,
+    brief.notes,
+  ])
+
   useEffect(() => {
     let active = true
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
     if (!bridge || !project || !doc || !hasDeclaredFileResources(doc)) {
       setResources([])
       return
@@ -202,11 +251,18 @@ export function WorkspaceApp() {
       try {
         const res = await bridge.resources()
         if (!active) return
-        if (res.status === 'ok' && Array.isArray(res.value)) setResources(res.value)
+        if (res.status === 'ok' && Array.isArray(res.value)) {
+          setResources(res.value)
+        } else if (res.status === 'error' && res.code === 'BUSY') {
+          retryTimer = setTimeout(() => void inspectDeclared(), 150)
+        }
       } catch { if (active) setResources([]) }
     }
     void inspectDeclared()
-    return () => { active = false }
+    return () => {
+      active = false
+      if (retryTimer) clearTimeout(retryTimer)
+    }
   }, [bridge, project?.sessionId, project?.text])
 
   function openNewWizard(mode: 'templates' | 'brief' = 'templates') {
@@ -595,6 +651,10 @@ export function WorkspaceApp() {
               projectName={project?.name ?? null}
               agentContext={agentContext}
               agentPromptText={agentPromptText}
+              persistedState={agentLiveState}
+              onStateChange={setAgentLiveState}
+              contextSyncedByHost={true}
+              streamManagedByHost={true}
               onUnpinResource={() => setPinnedResource(null)}
               onOpenBriefWizard={() => openNewWizard('brief')}
               onMatchBrief={() => {

@@ -1,8 +1,15 @@
 import { I18nProvider } from './i18n'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ResourcePanel, buildLensSearchRequest, createInitialResourceState, projectConfigurations } from './resource-panel'
+import {
+  AUTO_DISCOVER_RETRY_DELAYS_MS,
+  ResourcePanel,
+  buildLensSearchRequest,
+  createAutoDiscoverScheduler,
+  createInitialResourceState,
+  projectConfigurations,
+} from './resource-panel'
 import { ResourcePreview } from './resource-preview'
 import { NewProjectModal } from './new-project-modal'
 import { DEFAULT_DESIGN_BRIEF, briefToVisualCriteria, buildAgentPromptBrief } from '../shared/agent-context'
@@ -94,6 +101,108 @@ describe('resource configuration projection', () => {
     expect(modalHtml).toContain('新建光学项目')
     expect(modalHtml).toContain('relay_4f')
     expect(modalHtml).toContain('two_beam_interference')
+  })
+})
+
+describe('automatic resource discovery BUSY backoff scheduler', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('schedules delayed bounded retries on BUSY without immediate retry loops, and recovers once BUSY clears', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    const scheduled: Array<{ attempt: number; delayMs: number }> = []
+    let discovered: unknown = null
+    const errors: string[] = []
+
+    const scheduler = createAutoDiscoverScheduler({
+      retryDelaysMs: [400, 800, 1600],
+      invokeDiscover: async () => {
+        calls++
+        if (calls <= 2) {
+          return { status: 'error', code: 'BUSY', message: 'Another operation is in progress.' }
+        }
+        return { status: 'ok', value: { cases: { cases: [{ name: 'achromatic-imaging' }] } } }
+      },
+      onSuccess: value => { discovered = value },
+      onBusyRetryScheduled: (attempt, delayMs) => scheduled.push({ attempt, delayMs }),
+      onError: msg => errors.push(msg),
+    })
+
+    scheduler.start()
+    // Flush microtasks: only 1 initial probe, NO tight retry loop while timer has not elapsed!
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls).toBe(1)
+    expect(scheduled).toEqual([{ attempt: 1, delayMs: 400 }])
+    expect(errors).toEqual([])
+
+    await vi.advanceTimersByTimeAsync(399)
+    expect(calls).toBe(1)
+
+    // First retry at 400ms still hits BUSY -> schedules second retry at 800ms
+    await vi.advanceTimersByTimeAsync(1)
+    expect(calls).toBe(2)
+    expect(scheduled).toEqual([
+      { attempt: 1, delayMs: 400 },
+      { attempt: 2, delayMs: 800 },
+    ])
+
+    // Second retry at +800ms succeeds -> populates discovery and schedules nothing further
+    await vi.advanceTimersByTimeAsync(800)
+    expect(calls).toBe(3)
+    expect(discovered).toEqual({ cases: { cases: [{ name: 'achromatic-imaging' }] } })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(calls).toBe(3)
+  })
+
+  it('stops retrying after explicit policy exhaustion and cancels pending timers on unmount', async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    let exhausted = 0
+
+    const scheduler = createAutoDiscoverScheduler({
+      retryDelaysMs: AUTO_DISCOVER_RETRY_DELAYS_MS,
+      invokeDiscover: async () => {
+        calls++
+        return { status: 'error', code: 'BUSY', message: 'Another operation is in progress.' }
+      },
+      onSuccess: () => {},
+      onBusyExhausted: () => { exhausted++ },
+      onError: () => {},
+    })
+
+    scheduler.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls).toBe(1)
+
+    for (const delay of AUTO_DISCOVER_RETRY_DELAYS_MS) {
+      await vi.advanceTimersByTimeAsync(delay)
+    }
+    expect(calls).toBe(1 + AUTO_DISCOVER_RETRY_DELAYS_MS.length)
+    expect(exhausted).toBe(1)
+
+    // No more calls after policy exhaustion
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(calls).toBe(1 + AUTO_DISCOVER_RETRY_DELAYS_MS.length)
+
+    // Verify unmount cancellation prevents scheduled timer from firing
+    let cancelCalls = 0
+    const cancelledScheduler = createAutoDiscoverScheduler({
+      retryDelaysMs: [400, 800],
+      invokeDiscover: async () => {
+        cancelCalls++
+        return { status: 'error', code: 'BUSY', message: 'Another operation is in progress.' }
+      },
+      onSuccess: () => {},
+      onError: () => {},
+    })
+    cancelledScheduler.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(cancelCalls).toBe(1)
+    cancelledScheduler.cancel()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(cancelCalls).toBe(1)
   })
 })
 function render(text: string) {

@@ -29,6 +29,43 @@ export interface SecretCipher {
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
+export interface RimeOpticsLLMBackendOptions {
+  connectTimeoutMs?: number
+  idleTimeoutMs?: number
+  errorBodyTimeoutMs?: number
+  maxErrorBodyBytes?: number
+  maxRetries?: number
+  retryBaseDelayMs?: number
+}
+
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504])
+
+function parseRetryAfterMs(headers: Headers | undefined, fallbackMs: number): number {
+  const raw = headers?.get?.('retry-after')?.trim()
+  if (!raw) return fallbackMs
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(10_000, Math.max(50, Math.round(seconds * 1000)))
+  }
+  return fallbackMs
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'))
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('Aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 interface StoredProfile {
   baseUrl: string
   model: string
@@ -228,11 +265,74 @@ export function normalizeAnthropicMessagesUrl(baseUrl: string): string {
   return `${trimmed}/v1/messages`
 }
 
-function convertToAnthropicPayload(messages: OpenAIMessage[], tools?: ToolDefinition[]) {
+const INTERRUPTED_TOOL_RESULT_JSON = JSON.stringify({
+  success: false,
+  message: 'Tool execution was interrupted before completion.',
+})
+
+export function sanitizeOpenAIMessages(messages: readonly OpenAIMessage[]): OpenAIMessage[] {
+  const out: OpenAIMessage[] = []
+  let idx = 0
+  while (idx < messages.length) {
+    const msg = messages[idx]!
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      out.push(msg)
+      const expectedIds = msg.tool_calls.map(tc => tc.id).filter(Boolean)
+      const expectedSet = new Set(expectedIds)
+      const seenIds = new Set<string>()
+      let cursor = idx + 1
+      while (cursor < messages.length && messages[cursor]!.role === 'tool') {
+        const toolMsg = messages[cursor]!
+        const callId = toolMsg.tool_call_id ?? ''
+        if (callId && expectedSet.has(callId) && !seenIds.has(callId)) {
+          seenIds.add(callId)
+          out.push(toolMsg)
+        }
+        cursor++
+      }
+      for (const expectedId of expectedIds) {
+        if (!seenIds.has(expectedId)) {
+          out.push({
+            role: 'tool',
+            tool_call_id: expectedId,
+            content: INTERRUPTED_TOOL_RESULT_JSON,
+          })
+        }
+      }
+      idx = cursor
+      continue
+    }
+    if (msg.role === 'tool') {
+      // Drop orphaned tool result messages whose preceding assistant tool_calls was compacted or truncated away.
+      idx++
+      continue
+    }
+    out.push(msg)
+    idx++
+  }
+  return out
+}
+
+export function convertToAnthropicPayload(messages: OpenAIMessage[], tools?: ToolDefinition[]) {
+  const sanitized = sanitizeOpenAIMessages(messages)
   const systemParts: string[] = []
   const converted: Array<{ role: 'user' | 'assistant'; content: unknown[] | string }> = []
 
-  for (const msg of messages) {
+  const toBlocks = (content: unknown[] | string): unknown[] =>
+    Array.isArray(content) ? content : (content ? [{ type: 'text', text: content }] : [])
+
+  const pushOrMerge = (role: 'user' | 'assistant', content: unknown[] | string) => {
+    if (typeof content === 'string' && content.length === 0) return
+    if (Array.isArray(content) && content.length === 0) return
+    const prev = converted.at(-1)
+    if (prev && prev.role === role) {
+      prev.content = [...toBlocks(prev.content), ...toBlocks(content)]
+    } else {
+      converted.push({ role, content })
+    }
+  }
+
+  for (const msg of sanitized) {
     if (msg.role === 'system') {
       if (typeof msg.content === 'string' && msg.content.trim()) systemParts.push(msg.content)
       continue
@@ -252,7 +352,7 @@ function convertToAnthropicPayload(messages: OpenAIMessage[], tools?: ToolDefini
         }
         blocks.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input })
       }
-      if (blocks.length > 0) converted.push({ role: 'assistant', content: blocks })
+      if (blocks.length > 0) pushOrMerge('assistant', blocks)
       continue
     }
     if (msg.role === 'tool') {
@@ -261,15 +361,17 @@ function convertToAnthropicPayload(messages: OpenAIMessage[], tools?: ToolDefini
         tool_use_id: msg.tool_call_id ?? '',
         content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? ''),
       }
-      const prev = converted.at(-1)
-      if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
-        prev.content.push(block)
-      } else {
-        converted.push({ role: 'user', content: [block] })
-      }
+      pushOrMerge('user', [block])
       continue
     }
-    converted.push({ role: 'user', content: typeof msg.content === 'string' ? msg.content : '' })
+    const userText = typeof msg.content === 'string' ? msg.content : ''
+    if (userText.length > 0) {
+      pushOrMerge('user', userText)
+    }
+  }
+
+  if (converted.length > 0 && converted[0]!.role === 'assistant') {
+    converted.unshift({ role: 'user', content: '(Continued session)' })
   }
 
   const anthropicTools = tools?.length
@@ -290,8 +392,24 @@ function convertToAnthropicPayload(messages: OpenAIMessage[], tools?: ToolDefini
 export class RimeOpticsLLMBackend implements LLMBackend {
   readonly type = 'rimeoptics-byok'
   private readonly kinds = new WeakMap<AgentLLMConfig, AgentProviderKind>()
+  private readonly connectTimeoutMs: number
+  private readonly idleTimeoutMs: number
+  private readonly errorBodyTimeoutMs: number
+  private readonly maxErrorBodyBytes: number
+  private readonly maxRetries: number
+  private readonly retryBaseDelayMs: number
 
-  constructor(private readonly fetchImpl: FetchLike = globalThis.fetch) {}
+  constructor(
+    private readonly fetchImpl: FetchLike = globalThis.fetch,
+    options: RimeOpticsLLMBackendOptions = {},
+  ) {
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 45_000
+    this.idleTimeoutMs = options.idleTimeoutMs ?? 90_000
+    this.errorBodyTimeoutMs = options.errorBodyTimeoutMs ?? Math.min(this.idleTimeoutMs, 10_000)
+    this.maxErrorBodyBytes = options.maxErrorBodyBytes ?? 8192
+    this.maxRetries = options.maxRetries ?? 2
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 400
+  }
 
   bindKind(config: AgentLLMConfig, kind: AgentProviderKind): AgentLLMConfig {
     this.kinds.set(config, kind)
@@ -300,6 +418,232 @@ export class RimeOpticsLLMBackend implements LLMBackend {
 
   handles(config: AgentLLMConfig): boolean {
     return this.kinds.has(config)
+  }
+
+  private async openSSEStream(
+    url: string,
+    headers: Record<string, string>,
+    bodyJson: string,
+    signal?: AbortSignal,
+  ): Promise<
+    | { ok: true; response: Response; controller: AbortController; cleanupSignalLink: () => void }
+    | { ok: false; chunk: StreamChunk }
+  > {
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      if (signal?.aborted) {
+        const reason = signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'Aborted'))
+        return { ok: false, chunk: { type: 'error', message: reason.message, error: normalizeError(reason) } }
+      }
+
+      const controller = new AbortController()
+      const onCallerAbort = () => controller.abort(signal?.reason ?? new Error('Aborted'))
+      signal?.addEventListener('abort', onCallerAbort, { once: true })
+      const cleanupSignalLink = () => signal?.removeEventListener('abort', onCallerAbort)
+
+      let timedOutConnect = false
+      const connectTimer = setTimeout(() => {
+        timedOutConnect = true
+        controller.abort(new Error(`LLM connection timed out after ${this.connectTimeoutMs}ms`))
+      }, this.connectTimeoutMs)
+      connectTimer.unref?.()
+
+      let response: Response
+      try {
+        response = await this.fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: bodyJson,
+          signal: controller.signal,
+        })
+      } catch (err) {
+        clearTimeout(connectTimer)
+        cleanupSignalLink()
+        const effectiveErr = timedOutConnect && !signal?.aborted
+          ? new Error(`LLM connection timed out after ${this.connectTimeoutMs}ms`)
+          : err
+        if (!signal?.aborted && attempt < this.maxRetries) {
+          try {
+            await abortableDelay(this.retryBaseDelayMs * 2 ** attempt, signal)
+            continue
+          } catch (abortErr) {
+            const msg = abortErr instanceof Error ? abortErr.message : 'Aborted'
+            return { ok: false, chunk: { type: 'error', message: msg, error: normalizeError(abortErr) } }
+          }
+        }
+        const msg = effectiveErr instanceof Error ? effectiveErr.message : 'Network error'
+        return { ok: false, chunk: { type: 'error', message: msg, error: normalizeError(effectiveErr) } }
+      } finally {
+        clearTimeout(connectTimer)
+      }
+
+      if (!response.ok) {
+        let text: string
+        try {
+          text = await this.readBoundedErrorBody(response, controller)
+        } finally {
+          cleanupSignalLink()
+        }
+        if (!signal?.aborted && attempt < this.maxRetries && RETRYABLE_HTTP_STATUSES.has(response.status)) {
+          const waitMs = parseRetryAfterMs(response.headers, this.retryBaseDelayMs * 2 ** attempt)
+          try {
+            await abortableDelay(waitMs, signal)
+            continue
+          } catch (abortErr) {
+            const msg = abortErr instanceof Error ? abortErr.message : 'Aborted'
+            return { ok: false, chunk: { type: 'error', message: msg, error: normalizeError(abortErr) } }
+          }
+        }
+        const message = `API error ${response.status}: ${text.slice(0, 1200)}`
+        return {
+          ok: false,
+          chunk: {
+            type: 'error',
+            message,
+            error: normalizeError({ status: response.status, message, responseBody: text }),
+          },
+        }
+      }
+
+      if (!response.body) {
+        cleanupSignalLink()
+        return {
+          ok: false,
+          chunk: { type: 'error', message: 'No response body', error: normalizeError('No response body') },
+        }
+      }
+
+      return { ok: true, response, controller, cleanupSignalLink }
+    }
+
+    return {
+      ok: false,
+      chunk: { type: 'error', message: 'Exhausted LLM request retries', error: normalizeError('Exhausted LLM request retries') },
+    }
+  }
+
+  private async readBoundedErrorBody(
+    response: Response,
+    controller: AbortController,
+  ): Promise<string> {
+    if (!response.body) {
+      controller.abort()
+      return ''
+    }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let collected = ''
+    let receivedBytes = 0
+    let timedOut = false
+    const deadline = Date.now() + this.errorBodyTimeoutMs
+
+    const readChunkBounded = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) {
+        timedOut = true
+        return Promise.reject(new Error(`Error response body timed out after ${this.errorBodyTimeoutMs}ms`))
+      }
+      if (controller.signal.aborted) {
+        const reason = controller.signal.reason
+        return Promise.reject(reason instanceof Error ? reason : new Error(String(reason ?? 'Aborted')))
+      }
+      return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+        let settled = false
+        const finish = (fn: () => void) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          controller.signal.removeEventListener('abort', onAbort)
+          fn()
+        }
+        const onAbort = () => {
+          const reason = controller.signal.reason
+          void reader.cancel().catch(() => {})
+          finish(() => reject(reason instanceof Error ? reason : new Error(String(reason ?? 'Aborted'))))
+        }
+        const timer = setTimeout(() => {
+          timedOut = true
+          const err = new Error(`Error response body timed out after ${this.errorBodyTimeoutMs}ms`)
+          controller.abort(err)
+          void reader.cancel().catch(() => {})
+          finish(() => reject(err))
+        }, remainingMs)
+        timer.unref?.()
+        controller.signal.addEventListener('abort', onAbort, { once: true })
+        reader.read().then(
+          res => finish(() => resolve(res)),
+          err => finish(() => reject(err)),
+        )
+      })
+    }
+
+    try {
+      while (receivedBytes < this.maxErrorBodyBytes) {
+        const { done, value } = await readChunkBounded()
+        if (done) {
+          collected += decoder.decode()
+          break
+        }
+        if (value && value.byteLength > 0) {
+          const allowed = Math.min(value.byteLength, this.maxErrorBodyBytes - receivedBytes)
+          collected += decoder.decode(value.subarray(0, allowed), { stream: allowed === value.byteLength })
+          receivedBytes += allowed
+          if (receivedBytes >= this.maxErrorBodyBytes) {
+            collected += decoder.decode()
+            break
+          }
+        }
+      }
+    } catch {
+      try { collected += decoder.decode() } catch { /* ignore partial UTF-8 tail */ }
+      if (!collected.trim()) {
+        collected = timedOut ? `Error response body timed out after ${this.errorBodyTimeoutMs}ms` : 'Unknown error'
+      }
+    } finally {
+      void reader.cancel().catch(() => {})
+      try { reader.releaseLock() } catch { /* lock may already be released */ }
+      if (!controller.signal.aborted) {
+        controller.abort()
+      }
+    }
+    return collected
+  }
+
+  private readNextChunkWithIdleTimeout(
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+    controller: AbortController,
+  ): Promise<ReadableStreamReadResult<Uint8Array>> {
+    if (controller.signal.aborted) {
+      const reason = controller.signal.reason
+      return Promise.reject(reason instanceof Error ? reason : new Error(String(reason ?? 'Stream aborted')))
+    }
+    return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+      let settled = false
+      const finish = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        clearTimeout(idleTimer)
+        controller.signal.removeEventListener('abort', onAbort)
+        fn()
+      }
+      const onAbort = () => {
+        const reason = controller.signal.reason
+        void reader.cancel().catch(() => {})
+        finish(() => reject(reason instanceof Error ? reason : new Error(String(reason ?? 'Stream aborted'))))
+      }
+      const idleTimer = setTimeout(() => {
+        const err = new Error(`LLM stream stalled (no data received for ${this.idleTimeoutMs}ms)`)
+        controller.abort(err)
+        void reader.cancel().catch(() => {})
+        finish(() => reject(err))
+      }, this.idleTimeoutMs)
+      idleTimer.unref?.()
+
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      reader.read().then(
+        res => finish(() => resolve(res)),
+        err => finish(() => reject(err)),
+      )
+    })
   }
 
   async *streamChat(
@@ -328,9 +672,10 @@ export class RimeOpticsLLMBackend implements LLMBackend {
     if (config.apiKey.trim().length > 0) {
       headers.Authorization = `Bearer ${config.apiKey}`
     }
+    const sanitizedMessages = sanitizeOpenAIMessages(messages)
     const body: Record<string, unknown> = {
       model: config.model,
-      messages,
+      messages: sanitizedMessages,
       stream: true,
     }
     if (config.maxOutputTokens !== undefined) body.max_tokens = config.maxOutputTokens
@@ -339,109 +684,123 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       body.tool_choice = 'auto'
     }
 
-    let response: Response
-    try {
-      response = await this.fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), signal })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network error'
-      yield { type: 'error', message: msg, error: normalizeError(err) }
+    const opened = await this.openSSEStream(url, headers, JSON.stringify(body), signal)
+    if (!opened.ok) {
+      yield opened.chunk
       return
     }
 
-    if (!response.ok) {
-      const text = await response.text().catch(() => 'Unknown error')
-      const message = `API error ${response.status}: ${text.slice(0, 1200)}`
-      yield { type: 'error', message, error: normalizeError({ status: response.status, message, responseBody: text }) }
-      return
-    }
-
-    if (!response.body) {
-      yield { type: 'error', message: 'No response body', error: normalizeError('No response body') }
-      return
-    }
-
-    const reader = response.body.getReader()
+    const { response, controller, cleanupSignalLink } = opened
+    const reader = response.body!.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
     const pendingToolCalls = new Map<number, ToolCall>()
+    const callIdToIndex = new Map<string, number>()
+
+    function* processLines(rawLines: string[]): Generator<StreamChunk, boolean, undefined> {
+      for (const rawLine of rawLines) {
+        const line = rawLine.trim()
+        if (!line || line.startsWith(':')) continue
+        if (!line.startsWith('data:')) continue
+        const data = line.slice(5).trim()
+        if (data === '[DONE]') {
+          if (pendingToolCalls.size > 0) {
+            yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+            pendingToolCalls.clear()
+          }
+          yield { type: 'done' }
+          return true
+        }
+        let parsed: any
+        try {
+          parsed = JSON.parse(data)
+        } catch {
+          continue
+        }
+        if (parsed?.error) {
+          const message = typeof parsed.error?.message === 'string' ? parsed.error.message : JSON.stringify(parsed.error)
+          yield { type: 'error', message, error: normalizeError(parsed.error) }
+          return true
+        }
+        const choice = parsed?.choices?.[0]
+        const delta = choice?.delta ?? choice?.message
+        if (typeof delta?.content === 'string' && delta.content.length > 0) {
+          yield { type: 'content_delta', delta: delta.content }
+        }
+        const rawToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : null
+        if (rawToolCalls) {
+          for (let arrayPos = 0; arrayPos < rawToolCalls.length; arrayPos++) {
+            const tc = rawToolCalls[arrayPos]
+            let idx: number
+            if (typeof tc?.index === 'number') {
+              idx = tc.index
+            } else if (typeof tc?.id === 'string' && tc.id.length > 0) {
+              const known = callIdToIndex.get(tc.id)
+              if (known !== undefined) {
+                idx = known
+              } else {
+                idx = pendingToolCalls.has(arrayPos) ? pendingToolCalls.size : arrayPos
+              }
+            } else {
+              idx = rawToolCalls.length > 1 ? arrayPos : 0
+            }
+            if (typeof tc?.id === 'string' && tc.id.length > 0) {
+              callIdToIndex.set(tc.id, idx)
+            }
+            const existing = pendingToolCalls.get(idx)
+            if (!existing) {
+              pendingToolCalls.set(idx, {
+                id: tc?.id ?? `call_${idx}`,
+                type: 'function',
+                function: {
+                  name: tc?.function?.name ?? '',
+                  arguments: tc?.function?.arguments ?? '',
+                },
+              })
+            } else {
+              if (tc?.id) existing.id = tc.id
+              if (tc?.function?.name) existing.function.name += tc.function.name
+              if (tc?.function?.arguments) existing.function.arguments += tc.function.arguments
+            }
+          }
+        }
+        const usage = parsed?.usage
+          ? {
+            promptTokens: parsed.usage.prompt_tokens,
+            completionTokens: parsed.usage.completion_tokens,
+            totalTokens: parsed.usage.total_tokens,
+          }
+          : undefined
+        const finishReason = choice?.finish_reason
+        if (typeof finishReason === 'string' && finishReason.length > 0) {
+          if (pendingToolCalls.size > 0) {
+            yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+            pendingToolCalls.clear()
+          }
+          yield { type: 'done', usage }
+          return true
+        }
+      }
+      return false
+    }
 
     try {
       while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
+        const { done, value } = await this.readNextChunkWithIdleTimeout(reader, controller)
+        if (done) {
+          buffer += decoder.decode()
+          if (buffer.trim().length > 0) {
+            const finished = yield* processLines(buffer.split('\n'))
+            buffer = ''
+            if (finished) return
+          }
+          break
+        }
         buffer += decoder.decode(value, { stream: true })
         const lines = buffer.split('\n')
         buffer = lines.pop() ?? ''
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim()
-          if (!line || line.startsWith(':')) continue
-          if (!line.startsWith('data:')) continue
-          const data = line.slice(5).trim()
-          if (data === '[DONE]') {
-            if (pendingToolCalls.size > 0) {
-              yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
-              pendingToolCalls.clear()
-            }
-            yield { type: 'done' }
-            return
-          }
-          let parsed: any
-          try {
-            parsed = JSON.parse(data)
-          } catch {
-            continue
-          }
-          if (parsed?.error) {
-            const message = typeof parsed.error?.message === 'string' ? parsed.error.message : JSON.stringify(parsed.error)
-            yield { type: 'error', message, error: normalizeError(parsed.error) }
-            return
-          }
-          const choice = parsed?.choices?.[0]
-          const delta = choice?.delta
-          if (typeof delta?.content === 'string' && delta.content.length > 0) {
-            yield { type: 'content_delta', delta: delta.content }
-          }
-          if (Array.isArray(delta?.tool_calls)) {
-            for (const tc of delta.tool_calls) {
-              const idx = typeof tc.index === 'number' ? tc.index : 0
-              const existing = pendingToolCalls.get(idx)
-              if (!existing) {
-                pendingToolCalls.set(idx, {
-                  id: tc.id ?? `call_${idx}`,
-                  type: 'function',
-                  function: {
-                    name: tc.function?.name ?? '',
-                    arguments: tc.function?.arguments ?? '',
-                  },
-                })
-              } else {
-                if (tc.id) existing.id = tc.id
-                if (tc.function?.name) existing.function.name += tc.function.name
-                if (tc.function?.arguments) existing.function.arguments += tc.function.arguments
-              }
-            }
-          }
-          const usage = parsed?.usage
-            ? {
-              promptTokens: parsed.usage.prompt_tokens,
-              completionTokens: parsed.usage.completion_tokens,
-              totalTokens: parsed.usage.total_tokens,
-            }
-            : undefined
-          if (choice?.finish_reason === 'tool_calls') {
-            if (pendingToolCalls.size > 0) {
-              yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
-              pendingToolCalls.clear()
-            }
-            yield { type: 'done', usage }
-            return
-          }
-          if (choice?.finish_reason === 'stop') {
-            yield { type: 'done', usage }
-            return
-          }
-        }
+        const finished = yield* processLines(lines)
+        if (finished) return
       }
       if (pendingToolCalls.size > 0) {
         yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
@@ -451,6 +810,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       const msg = err instanceof Error ? err.message : 'Stream interrupted'
       yield { type: 'error', message: msg, error: normalizeError(err) }
     } finally {
+      cleanupSignalLink()
       reader.releaseLock()
     }
   }
@@ -482,113 +842,112 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       headers['x-api-key'] = config.apiKey
     }
 
-    let response: Response
-    try {
-      response = await this.fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), signal })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network error'
-      yield { type: 'error', message: msg, error: normalizeError(err) }
+    const opened = await this.openSSEStream(url, headers, JSON.stringify(body), signal)
+    if (!opened.ok) {
+      yield opened.chunk
       return
     }
 
-    if (!response.ok) {
-      const text = await response.text().catch(() => 'Unknown error')
-      const message = `API error ${response.status}: ${text.slice(0, 1200)}`
-      yield { type: 'error', message, error: normalizeError({ status: response.status, message, responseBody: text }) }
-      return
-    }
-
-    if (!response.body) {
-      yield { type: 'error', message: 'No response body', error: normalizeError('No response body') }
-      return
-    }
-
-    const reader = response.body.getReader()
+    const { response, controller, cleanupSignalLink } = opened
+    const reader = response.body!.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
     let currentEvent = ''
     const pendingToolCalls = new Map<number, ToolCall>()
     let fallbackIndex = 0
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim()
-          if (!line) {
-            currentEvent = ''
-            continue
+    function* processLines(rawLines: string[]): Generator<StreamChunk, boolean, undefined> {
+      for (const rawLine of rawLines) {
+        const line = rawLine.trim()
+        if (!line) {
+          currentEvent = ''
+          continue
+        }
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim()
+          continue
+        }
+        if (!line.startsWith('data:')) continue
+        const data = line.slice(5).trim()
+        let parsed: any
+        try {
+          parsed = JSON.parse(data)
+        } catch {
+          continue
+        }
+        const eventKind = currentEvent || parsed?.type
+        if (eventKind === 'content_block_start') {
+          const cb = parsed?.content_block
+          if (cb?.type === 'tool_use' && cb.id && cb.name) {
+            const idx = typeof parsed.index === 'number' ? parsed.index : fallbackIndex++
+            pendingToolCalls.set(idx, {
+              id: cb.id,
+              type: 'function',
+              function: { name: cb.name, arguments: '' },
+            })
           }
-          if (line.startsWith('event:')) {
-            currentEvent = line.slice(6).trim()
-            continue
+        } else if (eventKind === 'content_block_delta') {
+          const delta = parsed?.delta
+          if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
+            yield { type: 'content_delta', delta: delta.text }
+          } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+            const idx = typeof parsed.index === 'number' ? parsed.index : fallbackIndex - 1
+            const tc = pendingToolCalls.get(idx)
+            if (tc) tc.function.arguments += delta.partial_json
           }
-          if (!line.startsWith('data:')) continue
-          const data = line.slice(5).trim()
-          let parsed: any
-          try {
-            parsed = JSON.parse(data)
-          } catch {
-            continue
-          }
-          const eventKind = currentEvent || parsed?.type
-          if (eventKind === 'content_block_start') {
-            const cb = parsed?.content_block
-            if (cb?.type === 'tool_use' && cb.id && cb.name) {
-              const idx = typeof parsed.index === 'number' ? parsed.index : fallbackIndex++
-              pendingToolCalls.set(idx, {
-                id: cb.id,
-                type: 'function',
-                function: { name: cb.name, arguments: '' },
-              })
-            }
-          } else if (eventKind === 'content_block_delta') {
-            const delta = parsed?.delta
-            if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
-              yield { type: 'content_delta', delta: delta.text }
-            } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
-              const idx = typeof parsed.index === 'number' ? parsed.index : fallbackIndex - 1
-              const tc = pendingToolCalls.get(idx)
-              if (tc) tc.function.arguments += delta.partial_json
-            }
-          } else if (eventKind === 'message_delta') {
-            const stopReason = parsed?.delta?.stop_reason
-            if (stopReason === 'tool_use' || stopReason === 'end_turn' || stopReason === 'stop_sequence') {
-              if (pendingToolCalls.size > 0) {
-                yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
-                pendingToolCalls.clear()
-              }
-              const u = parsed?.usage
-              yield {
-                type: 'done',
-                usage: u
-                  ? {
-                    promptTokens: u.input_tokens,
-                    completionTokens: u.output_tokens,
-                    totalTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0),
-                  }
-                  : undefined,
-              }
-              return
-            }
-          } else if (eventKind === 'message_stop') {
+        } else if (eventKind === 'message_delta') {
+          const stopReason = parsed?.delta?.stop_reason
+          if (stopReason === 'tool_use' || stopReason === 'end_turn' || stopReason === 'stop_sequence' || stopReason === 'max_tokens') {
             if (pendingToolCalls.size > 0) {
               yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
               pendingToolCalls.clear()
             }
-            yield { type: 'done' }
-            return
-          } else if (eventKind === 'error') {
-            const message = typeof parsed?.error?.message === 'string' ? parsed.error.message : 'Anthropic API error'
-            yield { type: 'error', message, error: normalizeError(parsed?.error ?? message) }
-            return
+            const u = parsed?.usage
+            yield {
+              type: 'done',
+              usage: u
+                ? {
+                  promptTokens: u.input_tokens,
+                  completionTokens: u.output_tokens,
+                  totalTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0),
+                }
+                : undefined,
+            }
+            return true
           }
+        } else if (eventKind === 'message_stop') {
+          if (pendingToolCalls.size > 0) {
+            yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+            pendingToolCalls.clear()
+          }
+          yield { type: 'done' }
+          return true
+        } else if (eventKind === 'error') {
+          const message = typeof parsed?.error?.message === 'string' ? parsed?.error?.message : 'Anthropic API error'
+          yield { type: 'error', message, error: normalizeError(parsed?.error ?? message) }
+          return true
         }
+      }
+      return false
+    }
+
+    try {
+      while (true) {
+        const { done, value } = await this.readNextChunkWithIdleTimeout(reader, controller)
+        if (done) {
+          buffer += decoder.decode()
+          if (buffer.trim().length > 0) {
+            const finished = yield* processLines(buffer.split('\n'))
+            buffer = ''
+            if (finished) return
+          }
+          break
+        }
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''
+        const finished = yield* processLines(lines)
+        if (finished) return
       }
       if (pendingToolCalls.size > 0) {
         yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
@@ -598,6 +957,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       const msg = err instanceof Error ? err.message : 'Stream interrupted'
       yield { type: 'error', message: msg, error: normalizeError(err) }
     } finally {
+      cleanupSignalLink()
       reader.releaseLock()
     }
   }

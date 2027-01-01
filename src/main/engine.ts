@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { join as joinPath } from 'node:path'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, writeFile, open, unlink, readdir, lstat, copyFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, open, unlink, readdir, lstat, copyFile, rename, rm } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { dirname, join, resolve, relative, sep } from 'node:path'
@@ -16,54 +16,275 @@ const UV_BOOTSTRAP_VERSION = '0.14.0'
 const UV_BOOTSTRAP_SHA256 = '4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f'
 const UV_BOOTSTRAP_URL = `https://github.com/astral-sh/uv/releases/download/${UV_BOOTSTRAP_VERSION}/uv-x86_64-pc-windows-msvc.zip`
 const taskEnvironment = new AsyncLocalStorage<EnvironmentPointer>()
-export async function execute(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env, progress?: (text: string) => void, signal?: AbortSignal): Promise<CommandRecord> {
+export interface ProcessControlOps {
+  readonly platform: NodeJS.Platform
+  killProcessGroup(pgid: number, signal: NodeJS.Signals | 0): void
+  killProcess(pid: number, signal: NodeJS.Signals | 0): void
+}
+
+const defaultProcessControlOps: ProcessControlOps = {
+  platform: process.platform,
+  killProcessGroup(pgid, signal) {
+    process.kill(-pgid, signal)
+  },
+  killProcess(pid, signal) {
+    process.kill(pid, signal)
+  },
+}
+
+export interface ExecuteControlOptions {
+  ops?: ProcessControlOps
+  escalationDelayMs?: number
+  reapPollIntervalMs?: number
+  maxForceReapWaitMs?: number
+}
+
+interface ActiveSubprocessHandle {
+  terminate(forceImmediate?: boolean): void
+  closed: Promise<void>
+}
+
+const activeSubprocesses = new Set<ActiveSubprocessHandle>()
+
+export function activeProcessCount(): number {
+  return activeSubprocesses.size
+}
+
+function waitBounded(promises: Promise<unknown>[], timeoutMs: number): Promise<void> {
+  if (promises.length === 0 || timeoutMs <= 0) return Promise.resolve()
+  return new Promise<void>(resolve => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    timer.unref?.()
+    void Promise.allSettled(promises).then(finish)
+  })
+}
+
+export async function terminateActiveProcesses(options: { graceMs?: number; totalTimeoutMs?: number } = {}): Promise<void> {
+  if (activeSubprocesses.size === 0) return
+  const totalTimeoutMs = Math.max(100, options.totalTimeoutMs ?? 2400)
+  const graceMs = Math.min(totalTimeoutMs, Math.max(50, options.graceMs ?? 600))
+  const initial = [...activeSubprocesses]
+  for (const handle of initial) {
+    handle.terminate(false)
+  }
+  await waitBounded(initial.map(h => h.closed), graceMs)
+  if (activeSubprocesses.size > 0) {
+    const remaining = [...activeSubprocesses]
+    for (const handle of remaining) {
+      handle.terminate(true)
+    }
+    await waitBounded(remaining.map(h => h.closed), Math.max(50, totalTimeoutMs - graceMs))
+  }
+}
+
+export async function execute(
+  executable: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  progress?: (text: string) => void,
+  signal?: AbortSignal,
+  controlOptions?: ExecuteControlOptions,
+): Promise<CommandRecord> {
+  const ops = controlOptions?.ops ?? defaultProcessControlOps
+  const escalationDelayMs = Math.max(20, controlOptions?.escalationDelayMs ?? 1000)
+  const reapPollIntervalMs = Math.max(10, controlOptions?.reapPollIntervalMs ?? 25)
+  const maxForceReapWaitMs = Math.max(100, controlOptions?.maxForceReapWaitMs ?? 5000)
+  const isWindows = ops.platform === 'win32'
+
   const context = executionContext()
   signal = signal ?? context?.signal
   if (signal?.aborted) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { cwd, env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
-    let cancelled = false, settled = false, killTimer: NodeJS.Timeout | undefined
+    let cancelled = false
+    let childSettled = false
+    let childSpawnFailed = false
+    let groupSettled = false
+    let forceKilledAt: number | null = null
+    let killTimer: NodeJS.Timeout | undefined
+    let reapPollTimer: NodeJS.Timeout | undefined
     let stdout = '', stderr = '', truncated = false
     const stdoutDecoder = new StringDecoder('utf8'), stderrDecoder = new StringDecoder('utf8')
     const append = (old: string, text: string) => { const result = old + text; if (result.length > LIMIT) truncated = true; return result.slice(0, LIMIT) }
-    const validPid = Number.isSafeInteger(child.pid) && (child.pid ?? 0) > 0
-    const removeAbort = () => signal?.removeEventListener('abort', terminate)
-    const terminate = () => {
-      if (settled || child.exitCode !== null || child.signalCode !== null) return
-      cancelled = true
-      if (process.platform === 'win32') {
+    const pid = child.pid ?? 0
+    const validPid = Number.isSafeInteger(pid) && pid > 0
+    const pendingKillers = new Set<Promise<void>>()
+    let resolveGroupClosed!: () => void
+    const groupClosed = new Promise<void>(r => { resolveGroupClosed = r })
+
+    const isPosixGroupAlive = (): boolean => {
+      if (isWindows || !validPid || childSpawnFailed) return false
+      try {
+        ops.killProcessGroup(pid, 0)
+        return true
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EPERM') return true
+        if (!childSettled && child.exitCode === null && child.signalCode === null) {
+          try {
+            ops.killProcess(pid, 0)
+            return true
+          } catch (innerErr) {
+            return (innerErr as NodeJS.ErrnoException)?.code === 'EPERM'
+          }
+        }
+        return false
+      }
+    }
+
+    const finalizeGroup = () => {
+      if (groupSettled) return
+      groupSettled = true
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = undefined
+      }
+      if (reapPollTimer) {
+        clearInterval(reapPollTimer)
+        reapPollTimer = undefined
+      }
+      activeSubprocesses.delete(handle)
+      resolveGroupClosed()
+    }
+
+    const tryFinalizeGroup = (): boolean => {
+      if (groupSettled) return true
+      if (!childSettled) return false
+      if (childSpawnFailed) {
+        finalizeGroup()
+        return true
+      }
+      if (isWindows) {
+        if (pendingKillers.size === 0) {
+          finalizeGroup()
+          return true
+        }
+        return false
+      }
+      if (!isPosixGroupAlive()) {
+        finalizeGroup()
+        return true
+      }
+      if (forceKilledAt !== null && Date.now() - forceKilledAt >= maxForceReapWaitMs) {
+        finalizeGroup()
+        return true
+      }
+      return false
+    }
+
+    const ensurePosixReapPolling = () => {
+      if (isWindows || groupSettled || reapPollTimer) return
+      reapPollTimer = setInterval(() => {
+        tryFinalizeGroup()
+      }, reapPollIntervalMs)
+      reapPollTimer.unref?.()
+    }
+
+    const killProcessTree = (forceKill: boolean) => {
+      if (groupSettled || childSpawnFailed) return
+      if (isWindows) {
         if (validPid) {
           const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows'
-          const killer = spawn(joinPath(systemRoot, 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/t', '/f'], { shell: false, windowsHide: true, stdio: 'ignore' })
-          killer.on('error', () => {})
+          const killer = spawn(joinPath(systemRoot, 'System32', 'taskkill.exe'), ['/pid', String(pid), '/t', '/f'], { shell: false, windowsHide: true, stdio: 'ignore' })
+          const killerPromise = new Promise<void>(done => {
+            let finished = false
+            const complete = () => {
+              if (finished) return
+              finished = true
+              done()
+            }
+            killer.on('error', complete)
+            killer.on('close', complete)
+          })
+          pendingKillers.add(killerPromise)
+          void killerPromise.finally(() => {
+            pendingKillers.delete(killerPromise)
+            tryFinalizeGroup()
+          })
           killer.unref()
         }
-      } else if (validPid) { try { process.kill(-child.pid!, 'SIGTERM') } catch { try { child.kill('SIGTERM') } catch {} } }
-      else { try { child.kill('SIGTERM') } catch {} }
-      killTimer = setTimeout(() => {
-        if (settled || child.exitCode !== null || child.signalCode !== null) return
-        if (process.platform === 'win32' && validPid) {
-          const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows'
-          const killer = spawn(joinPath(systemRoot, 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/t', '/f'], { shell: false, windowsHide: true, stdio: 'ignore' })
-          killer.on('error', () => {}); killer.unref()
-        } else { try { process.kill(validPid ? -child.pid! : child.pid!, 'SIGKILL') } catch { try { child.kill('SIGKILL') } catch {} } }
-      }, 1000)
-      killTimer.unref()
+        return
+      }
+
+      const sig: NodeJS.Signals = forceKill ? 'SIGKILL' : 'SIGTERM'
+      if (forceKill && forceKilledAt === null) {
+        forceKilledAt = Date.now()
+      }
+      if (validPid) {
+        try {
+          ops.killProcessGroup(pid, sig)
+        } catch (err) {
+          // Before setsid() completes in a freshly forked child, fallback to the direct PID if still running.
+          if ((err as NodeJS.ErrnoException)?.code === 'ESRCH' && child.exitCode === null && child.signalCode === null) {
+            try { ops.killProcess(pid, sig) } catch {}
+          }
+        }
+      } else {
+        try { child.kill(sig) } catch {}
+      }
+      ensurePosixReapPolling()
+      tryFinalizeGroup()
     }
-    signal?.addEventListener('abort', terminate, { once: true })
+
+    const terminate = (forceImmediate = false) => {
+      if (groupSettled || childSpawnFailed) return
+      // Track process-group cleanup independently of child.exitCode / child.signalCode / childSettled:
+      // a direct child may exit on SIGTERM while a SIGTERM-resistant descendant remains alive in -pid.
+      if (!childSettled) {
+        cancelled = true
+      }
+      if (forceImmediate) {
+        if (killTimer) {
+          clearTimeout(killTimer)
+          killTimer = undefined
+        }
+        killProcessTree(true)
+        return
+      }
+      killProcessTree(false)
+      if (!killTimer && !groupSettled) {
+        killTimer = setTimeout(() => {
+          killTimer = undefined
+          if (groupSettled) return
+          killProcessTree(true)
+        }, escalationDelayMs)
+        killTimer.unref?.()
+      }
+    }
+
+    const handle: ActiveSubprocessHandle = { terminate, closed: groupClosed }
+    activeSubprocesses.add(handle)
+    const onAbort = () => terminate(false)
+    const removeAbort = () => signal?.removeEventListener('abort', onAbort)
+    signal?.addEventListener('abort', onAbort, { once: true })
     child.stdout.on('data', (chunk: Buffer) => { stdout = append(stdout, stdoutDecoder.write(chunk)) })
     child.stderr.on('data', (chunk: Buffer) => { const text = stderrDecoder.write(chunk); stderr = append(stderr, text); progress?.(text.slice(0, 4096)) })
     child.on('error', () => {
-      if (settled) return
-      settled = true; removeAbort(); if (killTimer) clearTimeout(killTimer)
+      if (childSettled) return
+      childSpawnFailed = true
+      childSettled = true
+      removeAbort()
+      finalizeGroup()
       reject(new Error('Cannot start the private runtime. Open Environment and prepare it.'))
     })
     child.on('close', exitCode => {
-      if (settled) return
-      settled = true; removeAbort(); if (killTimer) clearTimeout(killTimer)
+      if (childSettled) return
+      childSettled = true
+      removeAbort()
       stdout = append(stdout, stdoutDecoder.end()); stderr = append(stderr, stderrDecoder.end())
       const record: CommandRecord = { executable, args, cwd, exitCode, stdout, stderr, truncated, ...(cancelled ? { cancelled: true } : {}) }
       context?.onCommand?.({ ...record, argv: [executable, ...args] } as TaskCommandRecord)
+      // Only finalize the tracked group handle if no surviving descendants remain in the process group / pending killers.
+      if (!tryFinalizeGroup()) {
+        ensurePosixReapPolling()
+      }
       resolve(record)
     })
   })
@@ -81,15 +302,17 @@ export class Engine {
   private readonly appCwd: string
   private readonly fixture: boolean
   private readonly lockFile: string
+  private readonly fetchImpl: typeof globalThis.fetch
   get root(): string { return this.state.activeSync().root }
   get python(): string { return this.pythonFor(this.root) }
   get lock(): string { return this.lockFile }
   private pythonFor(root: string): string { return join(root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python') }
   async activeEnvironment(): Promise<EnvironmentPointer> { return this.state.active() }
-  constructor(executable: string, resources: string, development: boolean, cwd: string, fixtureRoot?: string) {
+  constructor(executable: string, resources: string, development: boolean, cwd: string, fixtureRoot?: string, fetchImpl: typeof globalThis.fetch = globalThis.fetch) {
     if (fixtureRoot && !development) throw new Error('Runtime fixture override is development/test only.')
     this.development = development
     this.appCwd = cwd
+    this.fetchImpl = fetchImpl
     this.examples = join(development ? join(cwd, 'resources') : resources, 'examples')
     this.fixture = !!fixtureRoot
     this.baseRoot = resolve(fixtureRoot ?? (development ? join(cwd, '.runtime') : join(dirname(executable), 'runtime')))
@@ -154,7 +377,10 @@ export class Engine {
     const names = ['os-optics', 'os-optics-kit', 'os-optics-lens', 'os-optics-lc']
     const available: Record<string, string> = {}
     for (const name of names) {
-      const response = await fetch(`https://pypi.org/pypi/${name}/json`, { signal: AbortSignal.timeout(15000), headers: { accept: 'application/json' } })
+      const signal = executionContext()?.signal
+        ? AbortSignal.any([executionContext()!.signal!, AbortSignal.timeout(15000)])
+        : AbortSignal.timeout(15000)
+      const response = await this.fetchImpl(`https://pypi.org/pypi/${name}/json`, { signal, headers: { accept: 'application/json' } })
       if (!response.ok) throw new Error(`PyPI metadata check failed for ${name} (HTTP ${response.status}). The installed environment is unchanged.`)
       const metadata = await response.json() as { info?: { version?: unknown } }
       if (typeof metadata.info?.version !== 'string' || !/^\d+\.\d+\.\d+(?:[.+-][A-Za-z0-9.-]+)?$/.test(metadata.info.version)) throw new Error(`Invalid PyPI release metadata for ${name}.`)
@@ -164,15 +390,23 @@ export class Engine {
     return { current, available, active: await this.activeEnvironment(), candidates: await this.state.candidates(), source: 'PyPI JSON latest-release metadata only; no artifacts downloaded, resolved or installed.', install: 'Prepare candidate separately; metadata availability is not compatibility or validation evidence.' }
   }
   private async ensureUv(progress?: (text: string) => void): Promise<void> {
-    if (existsSync(this.uv)) return
+    if (existsSync(this.uv)) {
+      try {
+        const st = await lstat(this.uv)
+        if (st.isFile() && !st.isSymbolicLink() && st.size > 0) return
+      } catch { /* repair missing or broken uv below */ }
+    }
     if (!this.development || process.platform !== 'win32' || process.arch !== 'x64') {
       throw new Error('Bundled uv is missing from application resources; reinstall RimeOptics. No system Python or PATH fallback is used.')
     }
+    const ctxSignal = executionContext()?.signal
+    ctxSignal?.throwIfAborted()
     progress?.(`Downloading official uv ${UV_BOOTSTRAP_VERSION}...\n`)
     const fetchHttps = async (url: string): Promise<Buffer> => {
       if (!url.startsWith('https://')) throw new Error('HTTPS required for uv bootstrap.')
-      const res = await fetch(url, { signal: AbortSignal.timeout(180000) })
-      if (!res.ok || !res.url.startsWith('https://')) throw new Error(`uv bootstrap download failed (${res.status}).`)
+      const signal = ctxSignal ? AbortSignal.any([ctxSignal, AbortSignal.timeout(180000)]) : AbortSignal.timeout(180000)
+      const res = await this.fetchImpl(url, { signal })
+      if (!res.ok || (res.url && !res.url.startsWith('https://'))) throw new Error(`uv bootstrap download failed (${res.status}).`)
       return Buffer.from(await res.arrayBuffer())
     }
     const toolsDir = dirname(this.uv)
@@ -180,53 +414,69 @@ export class Engine {
     const scratchRoot = join(this.appCwd, '.thinkrail', 'context', '_runtime-bootstrap')
     await mkdir(scratchRoot, { recursive: true })
     const scratch = await mkdtemp(join(scratchRoot, 'download-'))
-    const archive = await fetchHttps(UV_BOOTSTRAP_URL)
-    if (createHash('sha256').update(archive).digest('hex') !== UV_BOOTSTRAP_SHA256) {
-      throw new Error('uv archive SHA-256 mismatch; nothing extracted or installed.')
+    const stagedUv = `${this.uv}.${randomUUID()}.tmp`
+    try {
+      const archive = await fetchHttps(UV_BOOTSTRAP_URL)
+      if (createHash('sha256').update(archive).digest('hex') !== UV_BOOTSTRAP_SHA256) {
+        throw new Error('uv archive SHA-256 mismatch; nothing extracted or installed.')
+      }
+      const zip = join(scratch, 'uv.zip'), expanded = join(scratch, 'expanded')
+      await writeFile(zip, archive)
+      const quote = (v: string) => `'${v.replaceAll("'", "''")}'`
+      const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows'
+      const psExe = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      const extract = await execute(
+        existsSync(psExe) ? psExe : 'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${quote(zip)}, ${quote(expanded)})`],
+        scratch,
+      )
+      if (extract.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
+      if (extract.exitCode !== 0) throw new Error(`uv ZIP extraction failed: ${extract.stderr || extract.stdout}`)
+      const extractedUv = join(expanded, 'uv.exe')
+      if (!existsSync(extractedUv)) throw new Error('Official archive is missing uv.exe.')
+      const idCheck = await execute(extractedUv, ['--version'], scratch)
+      if (idCheck.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
+      if (idCheck.exitCode !== 0 || !idCheck.stdout.startsWith(`uv ${UV_BOOTSTRAP_VERSION} `)) {
+        throw new Error('Unexpected uv executable version.')
+      }
+      for (const license of ['LICENSE-MIT', 'LICENSE-APACHE'] as const) {
+        await writeFile(join(toolsDir, license), await fetchHttps(`https://raw.githubusercontent.com/astral-sh/uv/${UV_BOOTSTRAP_VERSION}/${license}`))
+      }
+      await copyFile(extractedUv, stagedUv)
+      await rename(stagedUv, this.uv)
+      await writeFile(join(toolsDir, 'provenance.json'), JSON.stringify({
+        version: UV_BOOTSTRAP_VERSION,
+        release: UV_BOOTSTRAP_URL,
+        sha256: UV_BOOTSTRAP_SHA256,
+        licenses: ['LICENSE-MIT', 'LICENSE-APACHE'],
+      }, null, 2))
+      progress?.(`Verified ${idCheck.stdout.trim()}\n`)
+    } finally {
+      await unlink(stagedUv).catch(() => {})
+      await rm(scratch, { recursive: true, force: true }).catch(() => {})
     }
-    const zip = join(scratch, 'uv.zip'), expanded = join(scratch, 'expanded')
-    await writeFile(zip, archive)
-    const quote = (v: string) => `'${v.replaceAll("'", "''")}'`
-    const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows'
-    const psExe = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const extract = await execute(
-      existsSync(psExe) ? psExe : 'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${quote(zip)}, ${quote(expanded)})`],
-      scratch,
-    )
-    if (extract.exitCode !== 0) throw new Error(`uv ZIP extraction failed: ${extract.stderr || extract.stdout}`)
-    const extractedUv = join(expanded, 'uv.exe')
-    if (!existsSync(extractedUv)) throw new Error('Official archive is missing uv.exe.')
-    const idCheck = await execute(extractedUv, ['--version'], scratch)
-    if (idCheck.exitCode !== 0 || !idCheck.stdout.startsWith(`uv ${UV_BOOTSTRAP_VERSION} `)) {
-      throw new Error('Unexpected uv executable version.')
-    }
-    for (const license of ['LICENSE-MIT', 'LICENSE-APACHE'] as const) {
-      await writeFile(join(toolsDir, license), await fetchHttps(`https://raw.githubusercontent.com/astral-sh/uv/${UV_BOOTSTRAP_VERSION}/${license}`))
-    }
-    await copyFile(extractedUv, this.uv)
-    await writeFile(join(toolsDir, 'provenance.json'), JSON.stringify({
-      version: UV_BOOTSTRAP_VERSION,
-      release: UV_BOOTSTRAP_URL,
-      sha256: UV_BOOTSTRAP_SHA256,
-      licenses: ['LICENSE-MIT', 'LICENSE-APACHE'],
-    }, null, 2))
-    progress?.(`Verified ${idCheck.stdout.trim()}\n`)
   }
   async prepareCandidate(progress?: (text: string) => void): Promise<RuntimeManifest> {
     if (this.fixture) throw new Error('Candidate updates are disabled for development fixture runtimes.')
     await this.ensureUv(progress)
     await this.writable(this.baseRoot)
     const current = await execute(this.pythonFor(this.baseRoot), metadataArgs(false), this.baseRoot, runtimeEnvironment(this.baseRoot))
+    if (current.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
     if (current.exitCode !== 0 || current.truncated) throw new Error('Cannot capture the current package identity; candidate was not created.')
     await this.state.ensureDefaultManifest(JSON.parse(current.stdout) as Record<string, string>)
     const envId = randomUUID(), candidate = this.state.candidateRoot(envId)
     const names = ['os-optics', 'os-optics-kit', 'os-optics-lens', 'os-optics-lc']
     const pins: string[] = []
+    const ctxSignal = executionContext()?.signal
     for (const name of names) {
+      ctxSignal?.throwIfAborted()
       let response: Response
-      try { response = await fetch(`https://pypi.org/pypi/${name}/json`, { signal: AbortSignal.timeout(15000), headers: { accept: 'application/json' } }) }
-      catch { throw new Error(`Cannot reach PyPI for ${name}; active environment is unchanged.`) }
+      const fetchSignal = ctxSignal ? AbortSignal.any([ctxSignal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000)
+      try { response = await this.fetchImpl(`https://pypi.org/pypi/${name}/json`, { signal: fetchSignal, headers: { accept: 'application/json' } }) }
+      catch (err) {
+        if (ctxSignal?.aborted) throw err
+        throw new Error(`Cannot reach PyPI for ${name}; active environment is unchanged.`)
+      }
       if (!response.ok) throw new Error(`PyPI returned HTTP ${response.status} for ${name}; active environment is unchanged.`)
       const metadata = await response.json() as { info?: { version?: unknown } }
       if (typeof metadata.info?.version !== 'string' || !/^\d+\.\d+\.\d+(?:[.+-][A-Za-z0-9.-]+)?$/.test(metadata.info.version)) throw new Error(`Invalid release version for ${name}.`)
@@ -237,10 +487,12 @@ export class Engine {
     const req = join(candidate, 'requirements.in'), lock = join(candidate, 'requirements.lock')
     await writeFile(req, pins.join('\n') + '\n')
     const compile = await execute(this.uv, ['--no-config', 'pip', 'compile', '--generate-hashes', '--only-binary=:all:', '--index-url', 'https://pypi.org/simple', '--python-version', '3.12', req, '-o', lock], candidate, runtimeEnvironment(this.baseRoot), progress)
+    if (compile.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
     if (compile.exitCode !== 0 || compile.truncated) throw new Error(`Candidate lock generation failed: ${compile.stderr || compile.stdout || 'uv compile error'}.`)
     const python = this.pythonFor(candidate)
     for (const args of [ ['python','install','3.12','--no-bin','--no-registry'], ['venv','--allow-existing','--python','3.12','--managed-python',join(candidate,'venv')], ['pip','sync','--python',python,'--require-hashes','--only-binary=:all:','--index-url','https://pypi.org/simple',lock] ]) {
       const result = await execute(this.uv, ['--no-config', ...args], candidate, runtimeEnvironment(candidate), progress)
+      if (result.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
       if (result.exitCode !== 0 || result.truncated) throw new Error(`Candidate installation failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`)
     }
     const manifest: RuntimeManifest = { formatVersion: 1, envId, root: candidate, versions: Object.fromEntries(pins.map(pin => { const [name, version] = pin.split('=='); return [name, version] })), state: 'installed-not-activated', switchable: false, createdAt: new Date().toISOString(), catalogSource: this.baseRoot }
@@ -343,6 +595,7 @@ export class Engine {
     for (const args of setupArgs(this.baseRoot, basePython, this.lock)) {
       const record = await execute(this.uv, ['--no-config', ...args], this.baseRoot, runtimeEnvironment(this.baseRoot), progress); records.push(record)
       await writeFile(join(this.baseRoot, 'setup-log.json'), JSON.stringify(records, null, 2))
+      if (record.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
       if (record.exitCode !== 0) throw new Error('Private runtime setup failed. See runtime/setup-log.json; retry after checking network and disk space.')
     }
     records.push(await this.doctor())

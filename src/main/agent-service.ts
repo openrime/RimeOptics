@@ -303,6 +303,7 @@ export class AgentService {
     taskId: string
     exitCode: number | null
     inputSha256: string
+    projectPath: string | null
     activeConfiguration?: string
   } | null = null
   private cachedEnvId = 'default'
@@ -327,14 +328,32 @@ export class AgentService {
   }
 
   recordLatestRun(report: any): void {
-    if (report && typeof report.taskId === 'string' && typeof report.inputSha256 === 'string') {
-      this.latestRunSummary = {
-        taskId: report.taskId,
-        exitCode: report.command?.exitCode ?? null,
-        inputSha256: report.inputSha256,
-        ...(typeof report.activeConfiguration === 'string' ? { activeConfiguration: report.activeConfiguration } : {}),
-      }
+    if (!report || typeof report.taskId !== 'string' || typeof report.inputSha256 !== 'string') return
+    if (report.command?.cancelled === true) return
+    const exitCode: number | null = report.command?.exitCode ?? null
+    if (exitCode !== null && ![0, 1, 2, 3].includes(exitCode)) return
+    this.latestRunSummary = {
+      taskId: report.taskId,
+      exitCode,
+      inputSha256: report.inputSha256,
+      projectPath: this.options.workspace.store.path ? resolve(this.options.workspace.store.path) : null,
+      ...(typeof report.activeConfiguration === 'string' ? { activeConfiguration: report.activeConfiguration } : {}),
     }
+  }
+
+  private activeProjectLatestRun() {
+    if (!this.latestRunSummary) return null
+    const store = this.options.workspace.store
+    if (!store.loaded || !store.path) return null
+    if (this.latestRunSummary.projectPath) {
+      const activeResolved = resolve(store.path)
+      const runResolved = resolve(this.latestRunSummary.projectPath)
+      const samePath = process.platform === 'win32'
+        ? activeResolved.toLowerCase() === runResolved.toLowerCase()
+        : activeResolved === runResolved
+      if (!samePath) return null
+    }
+    return this.latestRunSummary
   }
 
   private async refreshCachedEnvId(): Promise<void> {
@@ -347,6 +366,9 @@ export class AgentService {
   }
 
   async onExternalProjectSwitch(): Promise<void> {
+    if (!this.activeProjectLatestRun()) {
+      this.latestRunSummary = null
+    }
     if (this.activeRun) return
     if (await this.workbenchHasUnfinishedRun()) {
       await this.workbenchStores.createNewSession()
@@ -477,15 +499,16 @@ export class AgentService {
         selectedEntityId: this.uiContext.selectedEntityId,
       }
     }
+    const scopedLatestRun = this.activeProjectLatestRun()
     const baseText = buildAgentPromptBrief({
       activeProject,
-      latestRun: this.latestRunSummary,
+      latestRun: scopedLatestRun,
       pinnedResource: this.uiContext.pinnedResource,
       brief: this.uiContext.brief,
     }, locale)
 
-    if (currentSha && this.latestRunSummary) {
-      const fresh = this.latestRunSummary.inputSha256 === currentSha
+    if (currentSha && scopedLatestRun) {
+      const fresh = scopedLatestRun.inputSha256 === currentSha
       const freshnessNote = locale === 'zh-CN'
         ? `- 计算结果新鲜度：${fresh ? 'CURRENT（与当前项目字节 SHA-256 完全匹配）' : 'STALE/已过期（项目已被修改，请先重新运行 run_simulation 再评估像质）'}`
         : `- Calculation Freshness: ${fresh ? 'CURRENT (matches active project bytes SHA-256)' : 'STALE (project changed since run; invoke run_simulation before evaluating metrics)'}`
@@ -512,6 +535,8 @@ export class AgentService {
       interop: this.options.interop,
       optimization: this.options.optimization,
       getBinding: () => this.currentBindingSync(stores),
+      getSignal: () => this.activeRun?.controller.signal,
+      onRuntimePrepared: async () => { await this.refreshCachedEnvId() },
       onProgress: (text: string) => this.options.emitProgress(text),
       onProjectMutated: (result: ProjectResult) => {
         this.options.emitProjectChanged(result)
@@ -563,8 +588,12 @@ export class AgentService {
               hints.push('Unknown glass names are strictly refused (never silently substituted): specify a verified public catalog glass (e.g. N-BK7) or an explicit model glass "GLAS ___BLANK 1 0 <nd> <vd>".')
             } else if (/PRESCRIPTION_IMPORT_INVALID|EDGE_INVALID|SURFACE_INVALID/i.test(f.errorMessage)) {
               hints.push('In .zmx prescriptions, DIAM is clear semi-diameter (clear_radius_mm) and every curved surface must satisfy |1/CURV| >= the element max semi-diameter; alternatively load and scale a verified os-optics-lens record via load_library_resource_to_workspace(scaleFactor=...).')
-            } else if (/Unknown task identity|Run this project/i.test(f.errorMessage)) {
-              hints.push('Call run_simulation first in this session and pass its returned taskId to analyze_simulation.')
+            } else if (/Unknown task identity|Run this project|another project directory/i.test(f.errorMessage)) {
+              hints.push('Call run_simulation first on the currently open project in this session and pass its returned taskId to analyze_simulation.')
+            } else if (/Select a monitor/i.test(f.errorMessage)) {
+              hints.push('Pass a valid observationId in monitor (from inspect_project observations[].observationId), and for wavefront/rays pass a valid path ID from describe/simulationResult.')
+            } else if (/resource identities changed/i.test(f.errorMessage)) {
+              hints.push('This Save-As project has a locked .resources.json manifest: preserve declared FILE resource references when editing in place, or open/save a new standalone project destination.')
             }
           }
           return hints.length ? `Recovery hints:\n- ${hints.join('\n- ')}` : ''

@@ -252,12 +252,30 @@ export class ProjectStore {
   }
 }
 
+const TRANSIENT_WIN_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+async function renameWithWindowsRetry(from: string, to: string): Promise<void> {
+  const maxRetries = process.platform === 'win32' ? 3 : 0
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (attempt >= maxRetries || !code || !TRANSIENT_WIN_RENAME_CODES.has(code)) {
+        throw error
+      }
+      await new Promise(resolve => setTimeout(resolve, 15 * (attempt + 1)))
+    }
+  }
+}
+
 export async function atomicWrite(path: string, bytes: Buffer): Promise<void> {
   const temporary = join(dirname(path), `.rimeoptics-${randomUUID()}.tmp`)
   try {
     const file = await open(temporary, 'wx', 0o600)
     try { await file.writeFile(bytes); await file.sync() } finally { await file.close() }
     if (!(await readFile(temporary)).equals(bytes)) throw new Error('Write verification failed.')
-    await rename(temporary, path)
+    await renameWithWindowsRetry(temporary, path)
   } finally { await unlink(temporary).catch(() => {}) }
 }
