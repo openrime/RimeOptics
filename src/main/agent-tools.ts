@@ -95,6 +95,18 @@ function summarizeModelUsages(doc: any): Record<string, string[]> {
 }
 
 export function buildMutatingToolProposal(host: OpticalToolHost, toolName: string, args: Record<string, unknown> | null): AgentProposalPayload {
+  if (toolName === 'prepare_private_runtime') {
+    return {
+      kind: 'prepare_runtime',
+      toolName,
+      summary: 'Prepare isolated Python 3.12 optical runtime (.runtime)',
+      fields: [
+        { label: 'Managed Python', before: 'not installed', after: 'CPython 3.12 (--no-bin --no-registry)' },
+        { label: 'Optical packages', before: 'unavailable', after: 'os-optics 0.19.0 · kit 0.10.0 · lens 0.4.0 · lc 0.3.0' },
+      ],
+      scopeNote: 'Automatically downloads SHA-256 verified official uv & PyPI wheels into app-private .runtime; system Python is never touched.',
+    }
+  }
   const store = host.workspace.store
   if (!store.loaded) {
     return {
@@ -417,9 +429,29 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
   const formatToolError = (e: unknown, fallback: string): string => {
     const msg = e instanceof Error ? e.message : fallback
     if (/Cannot start the private runtime|Bundled uv is missing/i.test(msg)) {
-      return `${msg} (Run "npm run runtime:bootstrap" once in source development, then open top tab "环境 / Environment" and click "准备私有环境 / Prepare private environment" to install isolated Python 3.12 + os-optics-lens.)`
+      return `${msg} Call prepare_private_runtime now to request one-click user approval to automatically bootstrap and install the isolated Python 3.12 + os-optics-lens runtime right inside the chat dock.`
     }
     return msg
+  }
+
+  const prepareRuntimeTool: DurableAgentTool = {
+    name: 'prepare_private_runtime',
+    description: 'Initialize and validate the app-private Python 3.12 optical runtime (.runtime: official uv, os-optics, os-optics-kit, 2,803-prescription os-optics-lens index, os-optics-lc) after one-click user approval in the chat dock. Call this automatically whenever a tool reports "Cannot start the private runtime".',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
+    async execute() {
+      const before = host.getBinding()
+      try {
+        await host.operations.run('setup', () => host.workspace.engine.setup(text => host.onProgress(text)), false)
+        return okResult('Private Python 3.12 optical runtime (.runtime) is now installed and verified. You may immediately proceed with search_lens_library, inspect_library_resource, and run_simulation.')
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(e instanceof Error ? e.message : 'Private runtime setup failed.')
+      }
+    },
   }
 
   const searchLensTool: DurableAgentTool = {
@@ -429,7 +461,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Plain keyword tokens AND-matched against title/brand/patent/facets, e.g. "鱼眼", "fisheye", "Zeiss", "Sonnar", "microscope", "US2024".' },
-        filters: { type: 'array', items: { type: 'string' }, description: 'Optional FACET=VALUE strings (max 8), e.g. ["design_type=camera_lens", "image_format=full_frame", "structure=aspheric"].' },
+        filters: { type: 'array', items: { type: 'string' }, description: 'Optional FACET=VALUE strings (max 8). Valid facets ONLY: design_type=(camera_lens|eyepiece|microscope_objective|endoscope_objective|projection_lens|telescope), image_format=(full_frame|aps_c|one_inch), structure=(fixed_focal_length|zoom|aspheric|cemented_group|retrofocus|refractive), application=(photography|mobile_imaging|machine_vision|microscopy|endoscopy|medical_imaging|astronomy|projection_display), band=(visible|near_infrared). Do NOT invent values like design_type=fisheye; put "fisheye" in query instead.' },
         where: { type: 'array', items: { type: 'string' }, description: 'Optional FACT OP VALUE strings (max 8). Supported aliases: efl, f_number, ttl, bfl, hfov (HALF field angle in deg, e.g. full FOV 200° => "hfov >= 100"), image_circle, wavelength, elements.' },
         eflMinMm: { type: 'number', description: 'Optional minimum effective focal length (mm).' },
         eflMaxMm: { type: 'number', description: 'Optional maximum effective focal length (mm).' },
@@ -684,7 +716,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         }
       } catch (e) {
         if (!sameBinding(before, host.getBinding())) throw e
-        return failResult(e instanceof Error ? e.message : 'Simulation execution failed.')
+        return failResult(formatToolError(e, 'Simulation execution failed.'))
       }
     },
   }
@@ -758,7 +790,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         }
       } catch (e) {
         if (!sameBinding(before, host.getBinding())) throw e
-        return failResult(e instanceof Error ? e.message : 'Analysis failed.')
+        return failResult(formatToolError(e, 'Analysis failed.'))
       }
     },
   }
@@ -818,7 +850,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         }
       } catch (e) {
         if (!sameBinding(before, host.getBinding())) throw e
-        return failResult(e instanceof Error ? e.message : 'Kit optimization failed.')
+        return failResult(formatToolError(e, 'Kit optimization failed.'))
       }
     },
   }
@@ -941,6 +973,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
   return [
     inspectProjectTool,
     inspectModelTool,
+    prepareRuntimeTool,
     searchLensTool,
     inspectResourceTool,
     listTasksTool,

@@ -474,9 +474,14 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
         )}
 
         {view?.pendingApproval && (
-          <section className="agent-approval-card" aria-label={t('agent.approvalTitle')}>
+          <section
+            className="agent-approval-card"
+            aria-label={t(view.pendingApproval.proposal?.kind === 'prepare_runtime' ? 'agent.approvalRuntimeTitle' : 'agent.approvalTitle')}
+          >
             <div className="agent-approval-head">
-              <strong>{t('agent.approvalTitle')}</strong>
+              <strong>
+                {t(view.pendingApproval.proposal?.kind === 'prepare_runtime' ? 'agent.approvalRuntimeTitle' : 'agent.approvalTitle')}
+              </strong>
               <code>{view.pendingApproval.toolName}</code>
             </div>
             <p className="agent-approval-summary">
@@ -518,7 +523,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
                 disabled={isRunning || view.staleBindingConflict}
                 onClick={() => void handleApproval('allow')}
               >
-                {t('agent.approve')}
+                {t(view.pendingApproval.proposal?.kind === 'prepare_runtime' ? 'agent.approveRuntime' : 'agent.approve')}
               </button>
               <button
                 type="button"

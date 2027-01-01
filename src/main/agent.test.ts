@@ -461,6 +461,109 @@ describe('search_lens_library and inspect_library_resource upstream Interop wiri
     expect((discoverExec.result.data as any).fields[1].field).toBe('field.half_field_deg')
   })
 
+  it('guides missing-runtime failures to prepare_private_runtime approval without requiring manual CLI bootstrap', async () => {
+    const dir = await makeTempDir()
+    let runtimeReady = false
+    const mockWorkspace: any = {
+      store: new ProjectStore(),
+      engine: {
+        activeEnvironment: async () => ({ envId: 'runtime-default', root: dir }),
+        async setup() {
+          runtimeReady = true
+          return []
+        },
+      },
+      history: async () => [],
+    }
+    const mockOperations: any = {
+      activeId: () => null,
+      cancel: async () => ({ id: '', state: 'cancelling' }),
+      current: async () => ({ list: () => [] }),
+      run: async (_type: string, fn: () => Promise<unknown>) => fn(),
+    }
+    const mockInterop: any = {
+      async search() {
+        if (!runtimeReady) throw new Error('Cannot start the private runtime. Open Environment and prepare it.')
+        return {
+          ok: true,
+          snapshot: { id: 'snap-1', records: 2803 },
+          result: {
+            mode: 'starting_point',
+            total: { evaluated: 5, MATCH: 1, UNCONFIRMED: 0, DOES_NOT_MATCH: 4, listed: 1 },
+            candidates: [{ record_id: 'us2025099', configuration_id: null, title: '2.6mm Fisheye', outcome: 'MATCH' }],
+            page: { limit: 20, offset: 0, returned: 1, next_cursor: null },
+          },
+        }
+      },
+    }
+
+    let step = 0
+    const mockFetch = async () => {
+      step++
+      if (step === 1) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_search_1","type":"function","function":{"name":"search_lens_library","arguments":"{\\"query\\":\\"fisheye\\",\\"targetEflMm\\":2.6}"}}]},"finish_reason":"tool_calls"}]}',
+          'data: [DONE]',
+        ])
+      }
+      if (step === 2) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_prep_1","type":"function","function":{"name":"prepare_private_runtime","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}',
+          'data: [DONE]',
+        ])
+      }
+      if (step === 3) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_search_2","type":"function","function":{"name":"search_lens_library","arguments":"{\\"query\\":\\"fisheye\\",\\"targetEflMm\\":2.6}"}}]},"finish_reason":"tool_calls"}]}',
+          'data: [DONE]',
+        ])
+      }
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"Found 2.6mm Fisheye (us2025099)."},"finish_reason":"stop"}]}',
+        'data: [DONE]',
+      ])
+    }
+
+    let busy = false
+    const service = new AgentService({
+      workspace: mockWorkspace,
+      operations: mockOperations,
+      interop: mockInterop,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: xorCipher,
+      fetchImpl: mockFetch,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => { if (busy) return false; busy = true; return true },
+      releaseBusy: () => { busy = false },
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await service.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    const suspended = (await service.handle({ kind: 'send', message: '查 2.6mm 鱼眼镜头' })) as AgentSessionView
+    expect(suspended.state).toBe('awaiting_approval')
+    expect(suspended.pendingApproval?.toolName).toBe('prepare_private_runtime')
+    expect(suspended.pendingApproval?.proposal?.kind).toBe('prepare_runtime')
+    const firstFailure = suspended.items.find(i => i.kind === 'tool_result' && !i.success)
+    expect(firstFailure && firstFailure.kind === 'tool_result' ? firstFailure.message : '').not.toContain('runtime:bootstrap')
+    expect(firstFailure && firstFailure.kind === 'tool_result' ? firstFailure.message : '').toContain('prepare_private_runtime')
+
+    const finished = (await service.handle({
+      kind: 'resolveApproval',
+      toolCallId: 'c_prep_1',
+      decision: 'allow',
+    })) as AgentSessionView
+    expect(runtimeReady).toBe(true)
+    expect(finished.state).toBe('settled')
+    expect(finished.items.some(i => i.kind === 'assistant' && i.content.includes('us2025099'))).toBe(true)
+    service.dispose()
+  })
+
   const runtimePython = existsSync(resolve('.runtime/venv/Scripts/python.exe'))
     ? process.cwd()
     : existsSync(resolve('../../.runtime/venv/Scripts/python.exe'))

@@ -289,7 +289,9 @@ export class AgentService {
         buildErrorRecovery: failures => {
           const hints: string[] = []
           for (const f of failures) {
-            if (/Configurations exist|configuration/i.test(f.errorMessage)) {
+            if (/Cannot start the private runtime|Bundled uv is missing/i.test(f.errorMessage)) {
+              hints.push('The private Python optical runtime (.runtime) is not initialized yet: call prepare_private_runtime so the user can approve one-click automatic setup in the chat dock, then retry your search or simulation.')
+            } else if (/Configurations exist|configuration/i.test(f.errorMessage)) {
               hints.push('The project uses multi-configuration overrides: specify configurationId explicitly in edit_optical_model instead of base pose/model edits.')
             } else if (/COMPOUND|edit-all|scope/i.test(f.errorMessage)) {
               hints.push('Shared or COMPOUND child models require explicit scope="all" in edit_optical_model.')

@@ -44,7 +44,7 @@ export interface AgentProposalFieldDiff {
 }
 
 export interface AgentProposalPayload {
-  kind: 'pose_edit' | 'model_edit' | 'adopt_optimization'
+  kind: 'pose_edit' | 'model_edit' | 'adopt_optimization' | 'prepare_runtime'
   toolName: string
   summary: string
   fields: AgentProposalFieldDiff[]

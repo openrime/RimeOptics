@@ -5,7 +5,7 @@
   "description": "Windows-first native Project inspection workspace",
   "main": "out/main/index.js",
   "scripts": {
-    "dev": "electron-vite dev",
+    "dev": "node scripts/bootstrap-runtime.mjs --if-needed && electron-vite dev",
     "build": "npm run typecheck && electron-vite build",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
@@ -16,7 +16,7 @@
     "test:desktop": "npm run build && tsx --test scripts/desktop-smoke.desktop.ts",
     "runtime:bootstrap": "node scripts/bootstrap-runtime.mjs",
     "runtime:validate": "tsx scripts/validate-runtime.ts",
-    "dist:win": "npm run build && electron-builder --win portable --x64"
+    "dist:win": "node scripts/bootstrap-runtime.mjs && npm run build && electron-builder --win portable --x64"
   },
   "dependencies": {
     "react": "19.3.1",
