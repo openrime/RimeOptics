@@ -77,7 +77,7 @@ test('native Electron window, secure bridge, real Engine and preserved source', 
       assert.equal(bridge.require, 'undefined')
       assert.equal(bridge.process, 'undefined')
       assert.equal(bridge.frozen, true)
-      assert.deepEqual(bridge.keys, ['agent','onAgentEvent','optimize','interop','importResource','exportPortable','importPortable','editModel','undo','redo','resources','history','pin','exportAnalysis','getLocale','setLocale','createImaging','analyze', 'create', 'edit', 'environment', 'onChanged', 'onProgress', 'open', 'run', 'save', 'saveAs', 'setup','updates','prepareCandidate','validateCandidate','activateCandidate','rollbackEnvironment','taskControl','taskList','taskGet','taskExport'].sort())
+      assert.deepEqual(bridge.keys, ['appUpdate','onAppUpdateEvent','agent','onAgentEvent','optimize','interop','importResource','exportPortable','importPortable','editModel','undo','redo','resources','history','pin','exportAnalysis','getLocale','setLocale','createImaging','analyze', 'create', 'edit', 'environment', 'onChanged', 'onProgress', 'open', 'run', 'save', 'saveAs', 'setup','updates','prepareCandidate','validateCandidate','activateCandidate','rollbackEnvironment','taskControl','taskList','taskGet','taskExport'].sort())
     })
     const idle = async (notice: string) => {
       await window.locator('footer.status [role="status"]').filter({ hasText: notice }).waitFor()

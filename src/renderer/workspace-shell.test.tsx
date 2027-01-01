@@ -38,5 +38,7 @@ describe('workspace shell layout', () => {
     expect((zh.match(/>重做<\/button>/g) ?? []).length).toBe(1)
     expect(zh).toContain('>AI 协同</button>')
     expect(en).toContain('>AI Agent</button>')
+    expect(zh).toContain('class="status-version-btn"')
+    expect(en).toContain('class="status-version-btn"')
   })
 })

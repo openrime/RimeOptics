@@ -4,7 +4,9 @@ import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
 import { AgentService } from './agent-service'
 import { validateAgentRequest, type AgentStreamPacket } from '../shared/agent'
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, session } from 'electron'
+import { DesktopUpdaterService, createElectronNetTransport, resolveReleaseAdvisoryConfig } from './desktop-updater'
+import { validateAppUpdateRequest, type AppUpdateEvent } from '../shared/release-advisory'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, session, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { analysisSvg } from './science-export'
@@ -28,11 +30,15 @@ import { nativeText, createLocalePersistence } from './native-i18n'
 let operations: OperationHistory
 let workspace: Workspace
 let agentService: AgentService | undefined
+let desktopUpdater: DesktopUpdaterService | undefined
 
 let window: BrowserWindow | null = null
 let busy = false
 const emitAgentPacket = (packet: AgentStreamPacket) => {
   if (window && !window.isDestroyed()) window.webContents.send(channels.agentEvent, packet)
+}
+const emitAppUpdateEvent = (packet: AppUpdateEvent) => {
+  if (window && !window.isDestroyed()) window.webContents.send(channels.appUpdateEvent, packet)
 }
 const notifyAgentState = () => {
   if (!agentService || !window || window.isDestroyed()) return
@@ -187,7 +193,10 @@ void app.whenReady().then(async () => {
   })
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
-  workspace = new Workspace(store, new Engine(process.execPath, process.resourcesPath, !app.isPackaged, process.cwd(), !app.isPackaged ? process.env.RIMEOPTICS_DEV_RUNTIME : undefined))
+  const packagedExecutable = app.isPackaged && process.env.PORTABLE_EXECUTABLE_FILE
+    ? process.env.PORTABLE_EXECUTABLE_FILE
+    : process.execPath
+  workspace = new Workspace(store, new Engine(packagedExecutable, process.resourcesPath, !app.isPackaged, process.cwd(), !app.isPackaged ? process.env.RIMEOPTICS_DEV_RUNTIME : undefined))
   operations = new OperationHistory(store, workspace.engine)
   const optimization=new Optimization(workspace)
   ipcMain.handle(channels.optimize,async(event,...args:unknown[])=>{
@@ -308,6 +317,53 @@ void app.whenReady().then(async () => {
       return { status: 'error', message: e instanceof Error ? e.message : 'Agent request failed.', ...(code === 'BUSY' ? { code: 'BUSY' as const } : {}) }
     }
   })
+  const readPackagedAdvisory = async () => {
+    const pkg = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8')) as {
+      rimeopticsReleaseAdvisory?: unknown
+    }
+    return resolveReleaseAdvisoryConfig({
+      platform: process.platform,
+      arch: process.arch,
+      isPackaged: app.isPackaged,
+      portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE,
+      rawAdvisory: pkg.rimeopticsReleaseAdvisory,
+      envBuiltAt: process.env.RIMEOPTICS_UPDATE_BUILT_AT,
+    })
+  }
+  desktopUpdater = new DesktopUpdaterService({
+    getCurrentVersion: () => app.getVersion(),
+    getProductName: () => 'RimeOptics',
+    getConfig: readPackagedAdvisory,
+    getExecutablePath: () => process.execPath,
+    getPortableExecutablePath: () => (app.isPackaged ? process.env.PORTABLE_EXECUTABLE_FILE : undefined),
+    transport: createElectronNetTransport(net),
+    openExternal: url => shell.openExternal(url),
+    emitProgress: progress => emitAppUpdateEvent({ kind: 'progress', progress }),
+    prepareForInstall: async () => {
+      if (store.loaded) {
+        await store.save()
+      }
+    },
+    exitApp: () => app.exit(0),
+  })
+  ipcMain.handle(channels.appUpdate, async (event, ...args: unknown[]) => {
+    if (!trusted(event) || args.length !== 1 || !desktopUpdater) return { status: 'error', message: t('error.denied') }
+    try {
+      const req = validateAppUpdateRequest(args[0])
+      if (req.kind === 'install') {
+        if (busy) return { status: 'error', code: 'BUSY', message: 'Another operation is in progress.' }
+        busy = true
+        try {
+          return { status: 'ok', value: await desktopUpdater.handle(req) }
+        } finally {
+          busy = false
+        }
+      }
+      return { status: 'ok', value: await desktopUpdater.handle(req) }
+    } catch (e) {
+      return { status: 'error', message: e instanceof Error ? e.message : 'Update operation failed.' }
+    }
+  })
   ipcMain.handle(channels.taskList, async (event, ...args: unknown[]) => { if (!trusted(event) || args.length) return {status:'error',message:t('error.denied')}; try { return {status:'ok',value:(await operations.current()).list().map(r=>({...r,cancellable:operations.cancellable(r.id)}))} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Task list failed.'} } })
   ipcMain.handle(channels.taskGet, async (event, ...args: unknown[]) => { try { if(!trusted(event)||args.length!==1)throw Error(t('error.denied')); return {status:'ok',value:await operations.detail(args[0])} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Invalid task.'} } })
   ipcMain.handle(channels.taskExport, async (event, ...args: unknown[]) => { try { if(!trusted(event)||args.length!==1)throw Error(t('error.denied')); const id=args[0];if(typeof id!=='string')throw Error('Invalid task id.'); const value=(await operations.current()).exportRecord(id); const chosen=await dialog.showSaveDialog(window!,{title:t('dialog.exportTask'),defaultPath:`task-${id.slice(0,8)}.json`,filters:[{name:'JSON',extensions:['json']}]});if(!chosen.canceled&&chosen.filePath){const {lstat}=await import('node:fs/promises');try{const stat=await lstat(chosen.filePath);if(stat.isSymbolicLink()||!stat.isFile())throw Error(t('dialog.destinationRegular'))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}await atomicWrite(chosen.filePath,Buffer.from(JSON.stringify(value,null,2)))}return {status:'ok',value:{exported:!chosen.canceled}} } catch(e) { return {status:'error',message:e instanceof Error?e.message:'Export failed.'} } })
@@ -398,7 +454,11 @@ function buildMenu(): void {
       { type: 'separator' }, { label: t('menu.quit'), role: 'quit' }
     ] },
     { label: t('menu.view'), submenu: [{ label: locale === 'en' ? 'Reset Zoom' : '重置缩放', role: 'resetZoom' }, { label: locale === 'en' ? 'Zoom In' : '放大', role: 'zoomIn' }, { label: locale === 'en' ? 'Zoom Out' : '缩小', role: 'zoomOut' },
-      { type: 'separator' }, { label: locale === 'en' ? 'Toggle Full Screen' : '切换全屏', role: 'togglefullscreen' }] }
+      { type: 'separator' }, { label: locale === 'en' ? 'Toggle Full Screen' : '切换全屏', role: 'togglefullscreen' }] },
+    { label: english ? 'Help' : '帮助', submenu: [
+      { label: english ? 'About RimeOptics / Check for Updates…' : '关于 RimeOptics / 检查更新…', click: () => emitAppUpdateEvent({ kind: 'openAbout' }) }
+    ] }
   ]))
 }
+app.on('before-quit', () => { void desktopUpdater?.dispose() })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })

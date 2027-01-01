@@ -21,6 +21,7 @@
 - **真实物理追迹与科学分析**：调用 `os-optics project run` 与 `results` 生成 2D/3D 光路布局、功率预算、点列光线、瞳面波前 OPD 以及多视场多波长传感器 MTF 曲线（支持 JSON / SVG 导出与历史对比）。
 - **离线处方库与格式互操作**：内置 **2,803 份** `os-optics-lens` 镜头处方检索（支持中英同义词、焦距/光圈/总长/像圆筛选）与 **21 个** `os-optics-kit` 工程案例，支持审计级 `.zmx` / `.seq` / `.len` 导入导出及 `.notices.json` 归属存证。
 - **内置 RimeAgent AI 协同面板**：右侧 **AI 协同** 集成 `openrime/RimeAgent`，支持 BYOK（OpenAI 兼容接口、Anthropic、本地 Ollama）；可自动检索处方库、落地与等比缩放光学方案、自动触发追迹与分析并实时同步至中央设计/光路/分析视图，所有项目写入均通过可视化差异审批卡由用户确认。
+- **程序内安全自动升级**：正式发布包内嵌只读分发元数据（`rimeopticsReleaseAdvisory`），启动时自动检查 `latest.json`（亦可从 **更新** 页或 **帮助 → 关于 RimeOptics / 检查更新…** 手动检查）；由主进程校验安装包字节大小与 SHA-256，确认升级前自动保存当前项目，并通过带 PID 握手与二次哈希校验的 PowerShell 升级助手完成 NSIS 静默升级或便携版原子替换，升级过程完整保留已初始化的私有 `runtime/` 环境。
 
 ---
 
@@ -69,7 +70,13 @@ npm run dev
 | `npm run test:desktop` | 运行完整 Electron + 真实私有 Python 引擎端到端桌面测试 |
 | `npm run build` | 类型检查并构建生产产物至 `out/main`、`out/preload`、`out/renderer` |
 | `npm run preview` | 本地预览已构建的生产版 Electron 应用 |
-| `npm run dist:win` | 引导 `uv`、构建源码并打包 Windows x64 便携版至 `release/RimeOptics-0.1.0-win-x64-portable.exe` |
+| `npm run dist:win` | 引导 `uv`、构建源码并打包 Windows x64 NSIS 安装包与便携版至 `release/`（`*-win-x64-setup.exe` 与 `*-win-x64-portable.exe`） |
+
+---
+
+## 桌面发布与自动升级流水线
+
+[Desktop Release](.github/workflows/desktop-release.yml) 采用提交指纹标签 `release-YYYYMMDD-abcdef`（UTC 日期 + `main` 分支唯一 6 位提交 SHA 前缀），同时生成并发布 `*-win-x64-setup.exe`、`*-win-x64-portable.exe`、对应 `.sha256` 校验文件及 `latest.json` 自动升级清单，且绝不篡改已存在的历史 Release。本地未注入发布元数据的源码开发构建默认禁用在线升级（`unsupported`），不会在后台发起更新请求。
 
 ---
 
