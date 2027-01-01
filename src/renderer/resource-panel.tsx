@@ -1,4 +1,5 @@
 import { ResourcePreview } from './resource-preview'
+import { JsonFold } from './json-fold'
 import { useI18n } from './i18n'
 import type { MessageKey } from '../shared/i18n'
 import { useEffect, useRef, useState } from 'react'
@@ -682,10 +683,12 @@ export function ResourcePanel({
                   {sourceText ? <><strong>{sourceText}</strong> · </> : null}
                   {t('resources.candidateIdentity', { id: c.record_id, configuration: c.configuration_id ?? t('resources.asWritten'), outcome: c.outcome })}
                 </p>
-                <details className="candidate-raw">
-                  <summary>{t('resources.rawEvidence')}</summary>
-                  <pre>{JSON.stringify({ facts: c.facts, constraints: c.constraints, unknowns: c.unknowns, shortfalls: c.shortfalls }, null, 2)}</pre>
-                </details>
+                <JsonFold
+                  compact
+                  className="candidate-raw"
+                  label={t('resources.rawEvidence')}
+                  value={{ facts: c.facts, constraints: c.constraints, unknowns: c.unknowns, shortfalls: c.shortfalls }}
+                />
                 <div className="candidate-actions">
                   <button className="primary" disabled={panelBusy} onClick={() => void openPreview(c)}>{t('resources.inspect')}</button>
                   {onPinResource && (
@@ -822,10 +825,7 @@ export function ResourcePanel({
         </div>
       </div>
 
-      <details>
-        <summary>{t('resources.response')}</summary>
-        <pre>{JSON.stringify(answer, null, 2)}</pre>
-      </details>
+      <JsonFold label={t('resources.response')} value={answer} />
     </section>
   )
 }
