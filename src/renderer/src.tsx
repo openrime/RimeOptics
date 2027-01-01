@@ -601,6 +601,7 @@ export function WorkspaceApp() {
             ) : tab === 'optimization' ? (
               <OptimizationPanel
                 key={project?.sessionId}
+                projectKey={project?.sessionId}
                 projectName={project?.name}
                 projectText={project?.text}
                 bridge={bridge}

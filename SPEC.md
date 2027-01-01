@@ -42,7 +42,8 @@ RimeOptics 是面向光学工程师与研究人员的本地优先（Local-First�
   - `os-optics-lens` 处方检索中的 `UNCONFIRMED` 代表索引缺失该指标证据，默认过滤排除且绝不当作 `0`。
   - `.zmx` / `.seq` / `.len` 处方导入强制开启 `--audit --unknown-glass refuse`，拒绝未知玻璃牌号的静默替换；导出 `.zmx` 同轴子集或制造表必附 `loss-log.json`，不做第三方商业软件兼容性认证宣称。
   - `os-optics-kit optimize` 候选方案必须同时通过 `verification.reproduction.status === 'REPRODUCED'` 与 `verification.dense` 有效性/可行性门禁，方可标记为已验证并允许采用。
-  - **蒙特卡洛公差分母完整性与收敛门禁**：公差与灵敏度分析严格区分「规范拒绝（退出码 `4`）」与「零良率完成（`os-optics-kit tolerance` 退出码 `1`，即 `0/N` 样本达标）」或「局部域偏导缺失（`sensitivity` 退出码 `2`）」；直方图强制披露完整请求分母（`plotted K of M values`）并单独列出 `ERROR` / `OUT_OF_MODEL` 异常样本计数槽，绝不静默剔除失败样本虚增良率；`sensor-mtf` 公差模式强制采用双密度瞳面采样收敛校验对评价全视场最低复色 MTF。
+  - **蒙特卡洛公差分母完整性、参数定位校验与补偿边界门禁**：公差与灵敏度分析严格区分「规范拒绝（退出码 `4`）」与「零良率完成（`os-optics-kit tolerance` 退出码 `1`，即 `0/N` 样本达标）」或「局部域偏导缺失（`sensitivity` 退出码 `2`）」；直方图强制披露完整请求分母（`plotted K of M values`）并单独列出 `ERROR` / `OUT_OF_MODEL` 异常样本计数槽，绝不静默剔除失败样本虚增良率；`sensor-mtf` 公差模式强制采用双密度瞳面采样收敛校验对评价全视场最低复色 MTF，非跨零后焦垫片行程（`focusShimBoundsMm`）仅在允许区间内搜索补偿解（保留零位移仅用于 `As-Built` 基准）；所有公差参数按自由度类别强制校验必需定位字段（表面参数必含 `modelId`/`surfaceIndex`/`nominalValue`，组件位姿参数必含 `instanceId`）并生成无冲突的 `<= 64` 字符安全标识符；前端公差/灵敏度状态严格按项目会话 `sessionId` 隔离，并为良率直方图与灵敏度龙卷风图分别提供独立 SVG 导出入口。
+  - **真比例 2D 光学剖面弦差上界与旋转局部折射一致性**：`Prototype 2D` 与 `Multi-Config` 光学剖面在计算后优先采用 Engine `opensci.optical_section` 1.0 的 `CLEAR_APERTURE` / `RIM` 精确点列，计算前预览及离轴排除元件采用弦差 `<= 0.002 mm` 自适应递归细分，并在元件局部旋转三维坐标系内完成预览光线曲面求交与三维矢量 Snell 折射；画布与导出 SVG 的物理比例尺均依据实际几何 `px/mm` 严格选档绘制，绝不独立钳制像素长度破坏 1:1 比例参照。
 
 ## 已实现子系统与代码覆盖矩阵
 

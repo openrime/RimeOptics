@@ -57,40 +57,48 @@ ref_wl = float(mtf_cfg['referenceWavelengthNm'])
 pupil_samples = int(mtf_cfg['pupilSamples'])
 stop_id = mtf_cfg.get('stopSurfaceId')
 
-shifts = [0.0]
+comp_shifts = []
+eval_shifts = [0.0]
 if study_kind == 'tolerance' and comp_cfg.get('enabled'):
     lo, hi = float(comp_cfg['focusShimBoundsMm'][0]), float(comp_cfg['focusShimBoundsMm'][1])
     steps = max(3, int(comp_cfg.get('focusShimSteps', 9)))
     grid = [round(lo + (hi - lo) * k / (steps - 1), 6) for k in range(steps)]
-    if 0.0 not in grid:
+    if lo - 1e-12 <= 0.0 <= hi + 1e-12 and 0.0 not in grid:
         grid.append(0.0)
-    shifts = sorted(list(set(grid)))
+    comp_shifts = sorted(list(set(grid)))
+    eval_shifts = sorted(list(set([0.0] + comp_shifts)))
 
 def apply_perturbations(doc, deltas):
     ops = []
     for p in active_params:
         name = p['name']
         delta = float(deltas.get(name, 0.0))
+        kind = p['kind']
+        if kind in ('surface_radius', 'surface_vertex_z'):
+            if not p.get('modelId') or p.get('surfaceIndex') is None or p.get('nominalValue') is None:
+                raise ValueError(f"Surface parameter '{name}' is missing modelId, surfaceIndex, or nominalValue.")
+        else:
+            if not p.get('instanceId'):
+                raise ValueError(f"Component parameter '{name}' is missing instanceId.")
         if abs(delta) <= 1e-15:
             continue
-        kind = p['kind']
-        if kind == 'surface_radius' and p.get('modelId') is not None and p.get('surfaceIndex') is not None:
-            nom = float(p.get('nominalValue', 0.0))
+        if kind == 'surface_radius':
+            nom = float(p['nominalValue'])
             ops.append({
                 'op': 'set_optical_model_value',
                 'model_id': p['modelId'],
                 'path': f"/surfaces/{int(p['surfaceIndex'])}/radius_mm",
                 'value': nom + delta,
             })
-        elif kind == 'surface_vertex_z' and p.get('modelId') is not None and p.get('surfaceIndex') is not None:
-            nom = float(p.get('nominalValue', 0.0))
+        elif kind == 'surface_vertex_z':
+            nom = float(p['nominalValue'])
             ops.append({
                 'op': 'set_optical_model_value',
                 'model_id': p['modelId'],
                 'path': f"/surfaces/{int(p['surfaceIndex'])}/vertex_z_mm",
                 'value': nom + delta,
             })
-        elif kind == 'component_axial' and p.get('instanceId'):
+        elif kind == 'component_axial':
             cid = p['instanceId']
             ops.append({
                 'op': 'transform',
@@ -98,7 +106,7 @@ def apply_perturbations(doc, deltas):
                 'frame': {'component': cid},
                 'translation_mm': [0.0, 0.0, delta],
             })
-        elif kind == 'component_decenter_x' and p.get('instanceId'):
+        elif kind == 'component_decenter_x':
             cid = p['instanceId']
             ops.append({
                 'op': 'transform',
@@ -106,7 +114,7 @@ def apply_perturbations(doc, deltas):
                 'frame': {'component': cid},
                 'translation_mm': [delta, 0.0, 0.0],
             })
-        elif kind == 'component_decenter_y' and p.get('instanceId'):
+        elif kind == 'component_decenter_y':
             cid = p['instanceId']
             ops.append({
                 'op': 'transform',
@@ -114,7 +122,7 @@ def apply_perturbations(doc, deltas):
                 'frame': {'component': cid},
                 'translation_mm': [0.0, delta, 0.0],
             })
-        elif kind in ('component_tilt_x', 'component_tilt_y') and p.get('instanceId'):
+        elif kind in ('component_tilt_x', 'component_tilt_y'):
             cid = p['instanceId']
             axis = [1.0, 0.0, 0.0] if kind == 'component_tilt_x' else [0.0, 1.0, 0.0]
             ops.append({
@@ -305,7 +313,7 @@ for idx, vec in enumerate(sample_vectors):
     s_idx = idx + 1
     try:
         cand = apply_perturbations(base_doc, vec)
-        ev = evaluate_worst_mtf(cand, shifts)
+        ev = evaluate_worst_mtf(cand, eval_shifts)
     except Exception as exc:
         ev = {'ok': False, 'code': 'MODEL_EDIT_OUT_OF_BOUNDS', 'message': str(exc)}
     if not ev.get('ok'):
@@ -325,10 +333,12 @@ for idx, vec in enumerate(sample_vectors):
         as_built = by_sh.get(0.0)
         best_sh = None
         best_val = None
-        for sh, v in by_sh.items():
-            if v is not None and (best_val is None or v > best_val):
-                best_val = v
-                best_sh = sh
+        if comp_cfg.get('enabled'):
+            for sh in comp_shifts:
+                v = by_sh.get(sh)
+                if v is not None and (best_val is None or v > best_val):
+                    best_val = v
+                    best_sh = sh
         judged = best_val if comp_cfg.get('enabled') else as_built
         if judged is None:
             outcome = 'OUT_OF_MODEL'

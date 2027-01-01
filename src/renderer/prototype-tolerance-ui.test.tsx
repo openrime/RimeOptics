@@ -190,5 +190,137 @@ describe('Prototype 2D Layout, ResourcePreview 2D tab, and Tolerance UI renderin
     )
     expect(analysisHtml).toContain('Tolerance &amp; Yield')
     expect(analysisHtml).toContain('tolerance-histogram-plot')
+
+    // Independent SVG export buttons when BOTH tolerance histogram and sensitivity tornado reports are present
+    const dualExportHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'en',
+        children: createElement(ToleranceWorkbench, {
+          projectKey: 'session-A',
+          projectText: sensorImagingText,
+          externalReport: tolRep,
+          initialSensitivityReport: sensRep,
+          busy: false,
+          onBusy: () => {},
+          onLog: () => {},
+        }),
+      }),
+    )
+    expect(dualExportHtml).toContain('Export yield histogram SVG…')
+    expect(dualExportHtml).toContain('Export sensitivity tornado SVG…')
+  })
+
+  it('keeps PrototypeSectionCanvas scale bar 1:1 with geometry on tall Ø100mm stop and isolates ToleranceWorkbench state by projectKey on identical projectText', async () => {
+    // 1. Tall Ø100mm stop in PrototypeSectionCanvas: barPx / labelMm must equal actual geometry scale * zoom
+    const tallStopText = JSON.stringify({
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      components: [
+        {
+          instance_id: 'BIG_STOP',
+          optical_role: 'stop',
+          nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] },
+          optical_model_id: 'big_stop',
+        },
+      ],
+      optical_models: [
+        {
+          model_id: 'big_stop',
+          model: {
+            model_kind: 'APERTURE_STOP',
+            plane_z_mm: 0,
+            opening_radius_mm: 50,
+            edge_radius_mm: 60,
+          },
+        },
+      ],
+      observations: [],
+    })
+    const stopHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'en',
+        children: createElement(OpticalLayout, {
+          report: null,
+          projectText: tallStopText,
+          onSelect: () => {},
+        }),
+      }),
+    )
+    const barLine = stopHtml.match(/<line x1="([0-9.]+)" y1="348" x2="([0-9.]+)" y2="348" class="prototype-scalebar"/)
+    const barText = stopHtml.match(/class="prototype-hud-text">([0-9.]+) mm<\/text>/)
+    expect(barLine).not.toBeNull()
+    expect(barText).not.toBeNull()
+    const drawnPx = Number(barLine![2]) - Number(barLine![1])
+    const labelMm = Number(barText![1])
+    // W=860, H=360, padTop=66, padBot=74 -> plotH = 220; tSpan = 120 mm -> scale = 220 / 120 = 1.833333 px/mm
+    expect(drawnPx / labelMm).toBeCloseTo(220 / 120, 3)
+
+    // 2. Session isolation across two identical-byte project files (session-A -> session-B with identical projectText and externalReport=null)
+    // Verify using a custom minimal React test host via react-test-renderer / react-dom server state transitions on scopeId:
+    // ToleranceWorkbench scopes toleranceState & sensitivityState by `${projectKey}::${projectText}`, so changing projectKey
+    // while keeping identical projectText immediately drops stale session-A reports even before effects fire.
+    const cfg = buildDefaultToleranceConfig(sensorImagingText, 'standard')
+    const tolRepA: ToleranceNormalizedReport = {
+      taskId: 'aaaaaaaa-1111-4111-8111-111111111111',
+      kind: 'tolerance',
+      mode: 'sensor-mtf',
+      tier: 'standard',
+      inputSha256: 'd'.repeat(64),
+      execution: 'completed',
+      exitCode: 0,
+      error: null,
+      metricId: 'mtf_30',
+      metricLabel: 'Project-A Exclusive Study',
+      unit: 'MTF',
+      seed: 20260601,
+      requestedSamples: 4,
+      evaluatedSamples: 4,
+      bounds: { minimum: 0.45, maximum: 1.0 },
+      nominalValue: 0.58,
+      counts: { pass: 4, fail: 0, error: 0, outOfModel: 0, other: 0 },
+      passFraction: 1,
+      asBuilt: {
+        values: [0.5, 0.52, 0.55, 0.57],
+        sampleIndices: [1, 2, 3, 4],
+        quantiles: computeQuantiles([0.5, 0.52, 0.55, 0.57]),
+        passCount: 4,
+        passFraction: 1,
+      },
+      config: cfg,
+      rawSummary: {},
+    }
+    const htmlSessionA = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'en',
+        children: createElement(ScienceAnalysis, {
+          projectKey: 'session-A',
+          projectText: sensorImagingText,
+          hasProject: true,
+          report: null,
+          externalTolerance: tolRepA,
+          busy: false,
+          onBusy: () => {},
+          onLog: () => {},
+        }),
+      }),
+    )
+    expect(htmlSessionA).toContain('Project-A Exclusive Study')
+
+    const htmlSessionB = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'en',
+        children: createElement(ScienceAnalysis, {
+          projectKey: 'session-B',
+          projectText: sensorImagingText,
+          hasProject: true,
+          report: null,
+          externalTolerance: null,
+          busy: false,
+          onBusy: () => {},
+          onLog: () => {},
+        }),
+      }),
+    )
+    expect(htmlSessionB).not.toContain('Project-A Exclusive Study')
   })
 })

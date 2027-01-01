@@ -112,6 +112,28 @@ describe('Main-process Prototype Section, ToleranceService, Report Export & Agen
       expect(mtfTol.compensated?.values.length).toBe(4)
       expect(await tolerance.read(mtfTol.taskId)).toEqual(mtfTol)
 
+      // Non-zero-crossing focusShimBoundsMm [0.12, 0.20]: As-Built still evaluates 0.0, while compensated bestShiftMm stays strictly in [0.12, 0.20]
+      const nonZeroShimCfg = structuredClone(mtfCfg)
+      nonZeroShimCfg.samples = 3
+      nonZeroShimCfg.verifySeed = false
+      nonZeroShimCfg.compensation.enabled = true
+      nonZeroShimCfg.compensation.focusShimBoundsMm = [0.12, 0.20]
+      nonZeroShimCfg.compensation.focusShimSteps = 5
+      const nonZeroShimTol = await tolerance.runTolerance(nonZeroShimCfg)
+      expect(nonZeroShimTol.execution).toBe('completed')
+      expect(nonZeroShimTol.asBuilt?.values.length).toBe(3)
+      expect(nonZeroShimTol.compensated?.shiftsMm?.length).toBe(3)
+      for (const sh of nonZeroShimTol.compensated?.shiftsMm ?? []) {
+        expect(sh).toBeGreaterThanOrEqual(0.12 - 1e-9)
+        expect(sh).toBeLessThanOrEqual(0.20 + 1e-9)
+      }
+      for (const ws of nonZeroShimTol.worstSamples ?? []) {
+        if (ws.bestShiftMm !== null) {
+          expect(ws.bestShiftMm).toBeGreaterThanOrEqual(0.12 - 1e-9)
+          expect(ws.bestShiftMm).toBeLessThanOrEqual(0.20 + 1e-9)
+        }
+      }
+
       const mtfExportDir = join(scratch, 'export-mtf-tol')
       const mtfCtx = await tolerance.resolveStudyForExport(mtfTol.taskId, mtfSens.taskId)
       const mtfExported = await interop.exportProject(sensorPath, store.bytes(), mtfExportDir, 'tolerance-report', null, mtfCtx)

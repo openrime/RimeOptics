@@ -62,6 +62,52 @@ describe('Tolerance & sensitivity specification builder, validator, and statisti
         parameters: [{ ...base.parameters[0]!, name: '../bad' }],
       }),
     ).toThrow('Invalid parameter identifier')
+
+    // Surface parameters MUST carry modelId, surfaceIndex, and finite non-zero nominalValue
+    const surfParam = base.parameters.find(p => p.kind === 'surface_radius')!
+    expect(() =>
+      validateToleranceConfig({
+        ...base,
+        parameters: [{ ...surfParam, modelId: undefined }],
+      }),
+    ).toThrow('requires a valid modelId')
+    expect(() =>
+      validateToleranceConfig({
+        ...base,
+        parameters: [{ ...surfParam, surfaceIndex: undefined }],
+      }),
+    ).toThrow('requires a valid surfaceIndex')
+    expect(() =>
+      validateToleranceConfig({
+        ...base,
+        parameters: [{ ...surfParam, nominalValue: undefined }],
+      }),
+    ).toThrow('requires a finite nominalValue')
+
+    // Component pose parameters MUST carry instanceId
+    const compParam = base.parameters.find(p => p.kind === 'component_axial')!
+    expect(() =>
+      validateToleranceConfig({
+        ...base,
+        parameters: [{ ...compParam, instanceId: undefined }],
+      }),
+    ).toThrow('requires a valid instanceId')
+  })
+
+  it('preserves <= 64-char unique parameter identifiers even when long component/surface IDs collide at prefix 64', () => {
+    const sharedPrefix = 'VERY_LONG_OPTICAL_SUBASSEMBLY_COMPONENT_IDENTIFIER_PREFIX_1234567890'
+    const longDoc = structuredClone(sensorImagingDoc)
+    longDoc.components[1].instance_id = `${sharedPrefix}_GROUP_A`
+    longDoc.components[2].instance_id = `${sharedPrefix}_GROUP_B`
+    const cfg = buildDefaultToleranceConfig(longDoc, 'standard')
+    expect(cfg.parameters.length).toBeGreaterThan(6)
+    const names = new Set<string>()
+    for (const p of cfg.parameters) {
+      expect(p.name.length).toBeLessThanOrEqual(64)
+      expect(names.has(p.name)).toBe(false)
+      names.add(p.name)
+    }
+    expect(() => validateToleranceConfig(cfg)).not.toThrow()
   })
 
   it('computes quantiles, preserves complete denominators (including 0/N yield & error trials), and exports histogram/tornado SVGs', () => {

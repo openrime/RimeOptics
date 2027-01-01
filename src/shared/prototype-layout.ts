@@ -167,6 +167,14 @@ function dotVec(a: Vec3, b: Vec3): number {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+function crossVec(a: Vec3, b: Vec3): Vec3 {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ]
+}
+
 function scaleVec(a: Vec3, s: number): Vec3 {
   return [a[0] * s, a[1] * s, a[2] * s]
 }
@@ -387,19 +395,108 @@ function classifyMaterial(
   return { category: 'crown', nd, vd }
 }
 
-function pickNiceScaleBarMm(spanMm: number): number {
-  const target = Math.max(0.2, spanMm * 0.16)
-  const candidates = [0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 500]
-  let best = candidates[0]!
+export const PROTOTYPE_CHORD_TOLERANCE_MM = 0.002
+
+export function pointToSegmentDistanceMm(
+  p: readonly [number, number],
+  a: readonly [number, number],
+  b: readonly [number, number],
+): number {
+  const dx = b[0] - a[0]
+  const dy = b[1] - a[1]
+  const len2 = dx * dx + dy * dy
+  if (len2 <= 1e-18) return Math.hypot(p[0] - a[0], p[1] - a[1])
+  const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2))
+  return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy))
+}
+
+export function sampleAdaptiveSurfaceProfile(
+  minTau: number,
+  maxTau: number,
+  evalAtTau: (tau: number) => [number, number],
+  chordTolMm = PROTOTYPE_CHORD_TOLERANCE_MM,
+): [number, number][] {
+  if (!(maxTau > minTau + 1e-12)) return [evalAtTau(minTau)]
+  const coarseSegments = 32
+  const out: [number, number][] = []
+  const maxDepth = 12
+
+  const subdivide = (
+    t0: number,
+    p0: [number, number],
+    t1: number,
+    p1: [number, number],
+    depth: number,
+  ) => {
+    const tm = 0.5 * (t0 + t1)
+    const pm = evalAtTau(tm)
+    const pq1 = evalAtTau(0.75 * t0 + 0.25 * t1)
+    const pq3 = evalAtTau(0.25 * t0 + 0.75 * t1)
+    const err = Math.max(
+      pointToSegmentDistanceMm(pm, p0, p1),
+      pointToSegmentDistanceMm(pq1, p0, p1),
+      pointToSegmentDistanceMm(pq3, p0, p1),
+    )
+    if (depth < maxDepth && err > chordTolMm) {
+      subdivide(t0, p0, tm, pm, depth + 1)
+      subdivide(tm, pm, t1, p1, depth + 1)
+    } else {
+      out.push(p1)
+    }
+  }
+
+  let prevTau = minTau
+  let prevPt = evalAtTau(minTau)
+  out.push(prevPt)
+  for (let k = 1; k <= coarseSegments; k++) {
+    const nextTau = minTau + ((maxTau - minTau) * k) / coarseSegments
+    const nextPt = evalAtTau(nextTau)
+    subdivide(prevTau, prevPt, nextTau, nextPt, 0)
+    prevTau = nextTau
+    prevPt = nextPt
+  }
+  return out
+}
+
+export function pickScaleBarForPixelsPerMm(
+  pxPerMm: number,
+  targetPx = 96,
+  minPx = 32,
+  maxPx = 180,
+): { scaleMm: number; barPx: number } {
+  if (!Number.isFinite(pxPerMm) || pxPerMm <= 0) {
+    return { scaleMm: 1, barPx: targetPx }
+  }
+  const idealMm = targetPx / pxPerMm
+  const baseExp = Math.floor(Math.log10(Math.max(1e-12, idealMm)))
+  const candidates: number[] = []
+  for (let exp = baseExp - 3; exp <= baseExp + 3; exp++) {
+    const decade = 10 ** exp
+    for (const mult of [1, 2, 5]) {
+      const val = Number((mult * decade).toPrecision(6))
+      if (val > 0 && Number.isFinite(val)) candidates.push(val)
+    }
+  }
+  const inBounds = candidates.filter(c => {
+    const px = c * pxPerMm
+    return px >= minPx && px <= maxPx
+  })
+  const pool = inBounds.length > 0 ? inBounds : candidates
+  let best = pool[0] ?? 1
   let bestDiff = Infinity
-  for (const c of candidates) {
-    const diff = Math.abs(Math.log(c / target))
+  for (const c of pool) {
+    const diff = Math.abs(Math.log((c * pxPerMm) / targetPx))
     if (diff < bestDiff) {
       bestDiff = diff
       best = c
     }
   }
-  return best
+  return { scaleMm: best, barPx: best * pxPerMm }
+}
+
+function pickNiceScaleBarMm(spanMm: number): number {
+  const approxPxPerMm = 760 / Math.max(1e-6, spanMm)
+  return pickScaleBarForPixelsPerMm(approxPxPerMm).scaleMm
 }
 
 function detectMeridionalBasis(
@@ -432,19 +529,28 @@ function detectMeridionalBasis(
     zAxis = normVec(rotateVec(firstQuat, [0, 0, 1]))
   }
 
-  // Check if any component or observation has off-axis displacement perpendicular to zAxis so tAxis captures it!
+  // Check if any component or observation has off-axis displacement or tilt perpendicular to zAxis so tAxis captures it!
   let bestOffAxis: Vec3 | null = null
   let bestOffMag = 1e-5
   const refOrigin: Vec3 = [0, 0, 0]
   for (const c of [...(doc?.components ?? []), ...(doc?.observations ?? [])]) {
     const pos = parseVec3(c?.nominal_pose?.position_mm ?? c?.pose?.position_mm)
-    if (!pos) continue
-    const rel = subVec(pos, refOrigin)
-    const perp = subVec(rel, scaleVec(zAxis, dotVec(rel, zAxis)))
-    const mag = Math.hypot(...perp)
-    if (mag > bestOffMag) {
-      bestOffMag = mag
-      bestOffAxis = normVec(perp)
+    if (pos) {
+      const rel = subVec(pos, refOrigin)
+      const perp = subVec(rel, scaleVec(zAxis, dotVec(rel, zAxis)))
+      const mag = Math.hypot(...perp)
+      if (mag > bestOffMag) {
+        bestOffMag = mag
+        bestOffAxis = normVec(perp)
+      }
+    }
+    const q = parseQuat(c?.nominal_pose?.quaternion_wxyz ?? c?.pose?.quaternion_wxyz)
+    if (q && bestOffAxis === null) {
+      const compZ = rotateVec(q, [0, 0, 1])
+      const perpTilt = subVec(compZ, scaleVec(zAxis, dotVec(compZ, zAxis)))
+      if (Math.hypot(...perpTilt) > 1e-4) {
+        bestOffAxis = normVec(perpTilt)
+      }
     }
   }
 
@@ -614,6 +720,10 @@ interface CoaxialTraceItem {
   kind: 'surface' | 'stop'
   zVertexMm: number
   centerTMm: number
+  worldPos: Vec3
+  worldQuat: Quat
+  invQuat: Quat
+  localZMm: number
   radiusMm: number | null
   conic: number
   aspheres: number[]
@@ -624,7 +734,8 @@ interface CoaxialTraceItem {
 
 function traceSnellPreviewRays(
   traceItems: readonly CoaxialTraceItem[],
-  sensorZMm: number | null,
+  basis: { originMm: Vec3; zAxis: Vec3; tAxis: Vec3 },
+  sensorPlane: { zMm: number; worldPos: Vec3; worldNormal: Vec3 } | null,
   sensorHalfHeightMm: number,
   wavelengthNm: number,
   zShiftMm: number,
@@ -633,6 +744,7 @@ function traceSnellPreviewRays(
   const sorted = [...traceItems].sort((a, b) => a.zVertexMm - b.zVertexMm)
   const firstZ = sorted[0]!.zVertexMm
   const lastZ = sorted[sorted.length - 1]!.zVertexMm
+  const sensorZMm = sensorPlane?.zMm ?? null
   const targetZ = sensorZMm !== null && sensorZMm > lastZ + 0.05 ? sensorZMm : lastZ + Math.max(5, (lastZ - firstZ) * 0.25)
 
   const stopItem = sorted.find(it => it.kind === 'stop') ?? sorted[0]!
@@ -640,6 +752,11 @@ function traceSnellPreviewRays(
   const firstClear = sorted[0]!.clearRadiusMm
   const pupilRadius = Math.min(stopItem.clearRadiusMm, firstClear) * 0.88
   if (!(pupilRadius > 1e-4)) return { rays: [], legend: [] }
+
+  const projectWorld = (w: Vec3): [number, number] => {
+    const rel = subVec(w, basis.originMm)
+    return [dotVec(rel, basis.zAxis), dotVec(rel, basis.tAxis)]
+  }
 
   // Estimate reasonable maximum half-field angle from sensor half-height and approximate track
   const approxSpan = Math.max(6, targetZ - stopZ)
@@ -651,95 +768,118 @@ function traceSnellPreviewRays(
   const traceSingleRay = (yAtStop: number, angleRad: number): [number, number][] | null => {
     const span = Math.max(8, targetZ - firstZ)
     const zLaunch = firstZ - Math.max(3.5, span * 0.14)
-    let dz = Math.cos(angleRad)
-    let dt = Math.sin(angleRad)
-    let curZ = zLaunch
-    let curT = yAtStop + (zLaunch - stopZ) * Math.tan(angleRad)
+    const tLaunch = stopItem.centerTMm + yAtStop + (zLaunch - stopZ) * Math.tan(angleRad)
+    let rayPos: Vec3 = addVec(
+      basis.originMm,
+      addVec(scaleVec(basis.zAxis, zLaunch), scaleVec(basis.tAxis, tLaunch)),
+    )
+    let rayDir: Vec3 = normVec(
+      addVec(
+        scaleVec(basis.zAxis, Math.cos(angleRad)),
+        scaleVec(basis.tAxis, Math.sin(angleRad)),
+      ),
+    )
     let curN = 1.0
-    const pts: [number, number][] = [[curZ + zShiftMm, curT]]
+    const [z0Proj, t0Proj] = projectWorld(rayPos)
+    const pts: [number, number][] = [[z0Proj + zShiftMm, t0Proj]]
 
     for (const item of sorted) {
+      const pLoc = rotateVec(item.invQuat, subVec(rayPos, item.worldPos))
+      const dLoc = rotateVec(item.invQuat, rayDir)
+
       if (item.kind === 'stop') {
-        if (Math.abs(dz) < 1e-9) return null
-        const s = (item.zVertexMm - curZ) / dz
+        if (Math.abs(dLoc[2]) < 1e-9) return null
+        const s = (item.localZMm - pLoc[2]) / dLoc[2]
         if (s < -1e-5) return null
-        const hitZ = curZ + s * dz
-        const hitT = curT + s * dt
-        if (Math.abs(hitT - item.centerTMm) > item.clearRadiusMm + 1e-5) return null
-        curZ = hitZ
-        curT = hitT
-        pts.push([curZ + zShiftMm, curT])
+        const hitLoc: Vec3 = [pLoc[0] + s * dLoc[0], pLoc[1] + s * dLoc[1], item.localZMm]
+        if (Math.hypot(hitLoc[0], hitLoc[1]) > item.clearRadiusMm + 1e-5) return null
+        rayPos = addVec(item.worldPos, rotateVec(item.worldQuat, hitLoc))
+        const [pz, pt] = projectWorld(rayPos)
+        pts.push([pz + zShiftMm, pt])
         continue
       }
 
-      // Newton-Raphson intersection with curved/conic/aspheric surface
-      let s = Math.abs(dz) > 1e-9 ? (item.zVertexMm - curZ) / dz : 0
+      // 3D Newton-Raphson intersection in the element's exact rotated local frame
+      let s = Math.abs(dLoc[2]) > 1e-9 ? (item.localZMm - pLoc[2]) / dLoc[2] : 0
       let converged = false
-      for (let iter = 0; iter < 14; iter++) {
-        const zTry = curZ + s * dz
-        const tTry = curT + s * dt
-        const rLocal = Math.abs(tTry - item.centerTMm)
+      for (let iter = 0; iter < 18; iter++) {
+        const x = pLoc[0] + s * dLoc[0]
+        const y = pLoc[1] + s * dLoc[1]
+        const z = pLoc[2] + s * dLoc[2]
+        const rLocal = Math.hypot(x, y)
         if (item.radiusMm !== null && Math.abs(item.radiusMm) > 1e-9) {
           const c = 1 / item.radiusMm
           if (1 - (1 + item.conic) * c * c * rLocal * rLocal < 1e-7) break
         }
         const sag = evalSurfaceSagMm(rLocal, item.radiusMm, item.conic, item.aspheres)
-        const f = zTry - (item.zVertexMm + sag)
-        if (Math.abs(f) < 1e-9) {
+        const f = z - (item.localZMm + sag)
+        if (Math.abs(f) < 1e-10) {
           converged = true
           break
         }
         const dSagDr = evalSurfaceSlopeDr(rLocal, item.radiusMm, item.conic, item.aspheres)
-        const signT = tTry >= item.centerTMm ? 1 : -1
-        const dfDs = dz - dSagDr * signT * dt
+        const drDs = rLocal > 1e-12 ? (x * dLoc[0] + y * dLoc[1]) / rLocal : 0
+        const dfDs = dLoc[2] - dSagDr * drDs
         if (Math.abs(dfDs) < 1e-9) break
         s -= f / dfDs
       }
       if (!converged || s < -1e-4) return null
-      const hitZ = curZ + s * dz
-      const hitT = curT + s * dt
-      const relT = hitT - item.centerTMm
-      if (Math.abs(relT) > item.clearRadiusMm + 1e-4) return null
+      const hitLoc: Vec3 = [
+        pLoc[0] + s * dLoc[0],
+        pLoc[1] + s * dLoc[1],
+        pLoc[2] + s * dLoc[2],
+      ]
+      const rHit = Math.hypot(hitLoc[0], hitLoc[1])
+      if (rHit > item.clearRadiusMm + 1e-4) return null
 
-      const slope = evalSurfaceSlopeDr(Math.abs(relT), item.radiusMm, item.conic, item.aspheres)
-      const signT = relT >= 0 ? 1 : -1
-      // Surface f(z, t) = z - z_v - sag(|t|) = 0 -> grad f = (1, -slope * signT)
-      const nLen = Math.hypot(1, slope)
-      let nz = 1 / nLen
-      let nt = (-slope * signT) / nLen
-      // Orient normal against incoming ray so cosI = -(n · d) > 0
-      let cosI = -(nz * dz + nt * dt)
+      const slope = evalSurfaceSlopeDr(rHit, item.radiusMm, item.conic, item.aspheres)
+      const gx = rHit > 1e-12 ? -slope * (hitLoc[0] / rHit) : 0
+      const gy = rHit > 1e-12 ? -slope * (hitLoc[1] / rHit) : 0
+      let nLoc = normVec([gx, gy, 1])
+      let cosI = -dotVec(nLoc, dLoc)
       if (cosI < 0) {
-        nz = -nz
-        nt = -nt
+        nLoc = scaleVec(nLoc, -1)
         cosI = -cosI
       }
 
+      let dLocNext: Vec3
       if (item.reflective) {
-        dz = dz + 2 * cosI * nz
-        dt = dt + 2 * cosI * nt
+        dLocNext = normVec(addVec(dLoc, scaleVec(nLoc, 2 * cosI)))
       } else {
         const nextN = item.nAfter
         const eta = curN / nextN
         const sin2T = eta * eta * Math.max(0, 1 - cosI * cosI)
         if (sin2T > 1) return null // TIR
         const cosT = Math.sqrt(Math.max(0, 1 - sin2T))
-        dz = eta * dz + (eta * cosI - cosT) * nz
-        dt = eta * dt + (eta * cosI - cosT) * nt
-        const dNorm = Math.hypot(dz, dt) || 1
-        dz /= dNorm
-        dt /= dNorm
+        dLocNext = normVec(addVec(scaleVec(dLoc, eta), scaleVec(nLoc, eta * cosI - cosT)))
         curN = nextN
       }
 
-      curZ = hitZ
-      curT = hitT
-      pts.push([curZ + zShiftMm, curT])
+      rayPos = addVec(item.worldPos, rotateVec(item.worldQuat, hitLoc))
+      rayDir = normVec(rotateVec(item.worldQuat, dLocNext))
+      const [pz, pt] = projectWorld(rayPos)
+      pts.push([pz + zShiftMm, pt])
     }
 
-    if (Math.abs(dz) > 1e-6 && targetZ > curZ) {
-      const sEnd = (targetZ - curZ) / dz
-      pts.push([targetZ + zShiftMm, curT + sEnd * dt])
+    if (sensorPlane && sensorZMm !== null && sensorZMm > lastZ + 0.05) {
+      const denom = dotVec(rayDir, sensorPlane.worldNormal)
+      if (Math.abs(denom) > 1e-6) {
+        const sEnd = dotVec(subVec(sensorPlane.worldPos, rayPos), sensorPlane.worldNormal) / denom
+        if (sEnd > 0) {
+          const endWorld = addVec(rayPos, scaleVec(rayDir, sEnd))
+          const [ez, et] = projectWorld(endWorld)
+          pts.push([ez + zShiftMm, et])
+        }
+      }
+    } else {
+      const [curZProj] = projectWorld(rayPos)
+      const dzProj = dotVec(rayDir, basis.zAxis)
+      if (Math.abs(dzProj) > 1e-6 && targetZ > curZProj) {
+        const sEnd = (targetZ - curZProj) / dzProj
+        const endWorld = addVec(rayPos, scaleVec(rayDir, sEnd))
+        const [ez, et] = projectWorld(endWorld)
+        pts.push([ez + zShiftMm, et])
+      }
     }
     return pts.length >= 2 ? pts : null
   }
@@ -912,18 +1052,39 @@ export function buildPrototypeLayout(
   const offAxisElements: PrototypeOffAxisNotice[] = []
   const coaxialTraceItems: CoaxialTraceItem[] = []
   let canTracePreview = catalogPlaceholders.length === 0
+  const bAxis = normVec(crossVec(basis.zAxis, basis.tAxis))
+
+  // Index optional Engine opensci.optical_section 1.0 elements by (unit_id/element_id, member_id)
+  const engineSectionElements = new Map<string, any>()
+  if (
+    options?.engineSection?.section?.schema === 'opensci.optical_section' &&
+    Array.isArray(options.engineSection.section.elements)
+  ) {
+    for (const el of options.engineSection.section.elements) {
+      if (typeof el?.element_id === 'string') {
+        engineSectionElements.set(el.element_id, el)
+      }
+      if (typeof el?.unit_id === 'string' && typeof el?.member_id === 'string') {
+        engineSectionElements.set(`${el.unit_id}/${el.member_id}`, el)
+      }
+    }
+  }
 
   let firstVertexZ: number | null = null
   let lastVertexZ: number | null = null
 
   for (const inst of instances) {
+    const invQuat = conjugateQuat(inst.worldQuat)
     const localZWorld = rotateVec(inst.worldQuat, [0, 0, 1])
     const cosTilt = dotVec(localZWorld, basis.zAxis)
     const tiltRad = Math.acos(Math.max(-1, Math.min(1, Math.abs(cosTilt))))
     const tiltDeg = (tiltRad * 180) / Math.PI
     const folded = Math.abs(cosTilt) < Math.cos((15 * Math.PI) / 180)
+    const relWorld = subVec(inst.worldPos, basis.originMm)
     const [, centerT] = projectWorld(inst.worldPos)
-    const isOffAxis = Math.abs(centerT) > 1e-3 || tiltDeg > 0.02
+    const outOfPlaneMm = Math.abs(dotVec(relWorld, bAxis))
+    const outOfPlaneTiltSin = Math.abs(dotVec(localZWorld, bAxis))
+    const isOffAxis = Math.abs(centerT) > 1e-3 || outOfPlaneMm > 1e-3 || tiltDeg > 0.02
     if (isOffAxis) {
       offAxisElements.push({
         id: inst.memberId ? `${inst.componentId}/${inst.memberId}` : inst.componentId,
@@ -932,12 +1093,13 @@ export function buildPrototypeLayout(
         folded,
       })
     }
-    if (folded || Math.abs(centerT) > 0.25 || tiltDeg > 1.5) {
+    // 3D local-frame Snell preview accurately traces in-plane tilts/decenters up to 15°; disable only when folded or out of the meridional plane
+    if (folded || Math.abs(centerT) > 2.5 || outOfPlaneMm > 1e-3 || outOfPlaneTiltSin > 1e-4) {
       canTracePreview = false
     }
 
     // Local transverse unit vector aligned with global basis.tAxis
-    const tInLocal = rotateVec(conjugateQuat(inst.worldQuat), basis.tAxis)
+    const tInLocal = rotateVec(invQuat, basis.tAxis)
     const perpLen = Math.hypot(tInLocal[0], tInLocal[1])
     const localTransverse: Vec3 = perpLen > 1e-6 ? [tInLocal[0] / perpLen, tInLocal[1] / perpLen, 0] : [1, 0, 0]
 
@@ -946,6 +1108,9 @@ export function buildPrototypeLayout(
       const worldPt = addVec(inst.worldPos, rotateVec(inst.worldQuat, localPt))
       return projectWorld(worldPt)
     }
+
+    const instSectionKey = inst.memberId ? `${inst.componentId}/${inst.memberId}` : inst.componentId
+    const engElement = engineSectionElements.get(instSectionKey)
 
     const kind = String(inst.model?.model_kind ?? '')
     if (kind === 'APERTURE_STOP') {
@@ -980,6 +1145,10 @@ export function buildPrototypeLayout(
         kind: 'stop',
         zVertexMm: zMm,
         centerTMm: tMm,
+        worldPos: inst.worldPos,
+        worldQuat: inst.worldQuat,
+        invQuat,
+        localZMm: planeZ,
         radiusMm: null,
         conic: 0,
         aspheres: [],
@@ -1001,6 +1170,7 @@ export function buildPrototypeLayout(
       ...rawSurfaces.map(s => parseNum(s?.clear_radius_mm) ?? 0),
     )
     const modelEdgeR = Math.max(maxClear, parseNum(inst.model.edge_radius_mm) ?? maxClear)
+    const engSurfacesList: any[] = Array.isArray(engElement?.surfaces) ? engElement.surfaces : []
 
     interface EvaluatedSurface {
       surfaceId: string
@@ -1013,10 +1183,18 @@ export function buildPrototypeLayout(
       clearR: number
       edgeR: number
       clearPoints: [number, number][]
+      fullProfilePoints: [number, number][]
       upperRimEnd: [number, number]
       lowerRimEnd: [number, number]
       reflective: boolean
       steep: boolean
+    }
+
+    const pushDedupPt = (arr: [number, number][], pt: [number, number]) => {
+      const prev = arr.at(-1)
+      if (!prev || Math.hypot(prev[0] - pt[0], prev[1] - pt[1]) > 1e-7) {
+        arr.push(pt)
+      }
     }
 
     const evalSurfs: EvaluatedSurface[] = []
@@ -1047,20 +1225,83 @@ export function buildPrototypeLayout(
         }
       }
 
-      const steps = Math.max(48, Math.min(160, Math.ceil((2 * safeClearR) / 0.16) * 2))
-      const clearPoints: [number, number][] = []
-      for (let k = 0; k <= steps; k++) {
-        const tau = -safeClearR + (2 * safeClearR * k) / steps
-        const sag = evalSurfaceSagMm(Math.abs(tau), radiusMm, conic, aspheres)
-        clearPoints.push(localToMeridional(tau, vertexZLocal + sag))
-      }
-
       const edgeSag = evalSurfaceSagMm(safeClearR, radiusMm, conic, aspheres)
       const edgeR = Math.max(safeClearR, modelEdgeR)
+
+      // 1) Prefer authoritative Engine opensci.optical_section 1.0 CLEAR_APERTURE & RIM segments when present
+      const matchedEngSurf =
+        engSurfacesList.find(es => String(es?.surface_id ?? '') === surfaceId) ??
+        (engSurfacesList.length === rawSurfaces.length ? engSurfacesList[sIdx] : undefined)
+
+      let clearPoints: [number, number][] = []
+      let fullProfilePoints: [number, number][] = []
+      let lowerRimSeg: [[number, number], [number, number]] | null = null
+      let upperRimSeg: [[number, number], [number, number]] | null = null
+
+      if (matchedEngSurf && Array.isArray(matchedEngSurf.segments)) {
+        const engClear: [number, number][] = []
+        const engLowerRim: [number, number][] = []
+        const engUpperRim: [number, number][] = []
+        const engFull: [number, number][] = []
+        for (const seg of matchedEngSurf.segments) {
+          const zone = String(seg?.zone ?? '').toUpperCase()
+          const rawPts = Array.isArray(seg?.points) ? seg.points : []
+          const validPts: [number, number][] = []
+          for (const rp of rawPts) {
+            if (Array.isArray(rp) && rp.length === 2 && Number.isFinite(rp[0]) && Number.isFinite(rp[1])) {
+              // Engine optical_section points are [t_mm, z_mm] -> convert to [z_mm, t_mm]
+              validPts.push([Number(rp[1]), Number(rp[0])])
+            }
+          }
+          if (validPts.length === 0) continue
+          for (const vp of validPts) pushDedupPt(engFull, vp)
+          if (zone === 'CLEAR_APERTURE' || zone === 'CLEAR') {
+            for (const vp of validPts) pushDedupPt(engClear, vp)
+          } else if (zone === 'RIM') {
+            const avgT = validPts.reduce((acc, vp) => acc + vp[1], 0) / validPts.length
+            const targetRim = avgT <= 0 ? engLowerRim : engUpperRim
+            for (const vp of validPts) pushDedupPt(targetRim, vp)
+          }
+        }
+        if (engClear.length >= 2 && engFull.length >= 2) {
+          if (engClear[0]![1] > engClear[engClear.length - 1]![1]) engClear.reverse()
+          if (engFull[0]![1] > engFull[engFull.length - 1]![1]) engFull.reverse()
+          clearPoints = engClear
+          fullProfilePoints = engFull
+          if (engLowerRim.length >= 2) {
+            lowerRimSeg = [engLowerRim[engLowerRim.length - 1]!, engLowerRim[0]!]
+          }
+          if (engUpperRim.length >= 2) {
+            upperRimSeg = [engUpperRim[0]!, engUpperRim[engUpperRim.length - 1]!]
+          }
+        }
+      }
+
+      // 2) Fallback / pre-run preview: adaptive chord-error subdivision strictly <= 0.002 mm
+      if (clearPoints.length < 2) {
+        clearPoints = sampleAdaptiveSurfaceProfile(
+          -safeClearR,
+          safeClearR,
+          tau => localToMeridional(tau, vertexZLocal + evalSurfaceSagMm(Math.abs(tau), radiusMm, conic, aspheres)),
+          PROTOTYPE_CHORD_TOLERANCE_MM,
+        )
+        const upperClearPt = clearPoints[clearPoints.length - 1]!
+        const lowerClearPt = clearPoints[0]!
+        const upperRimPt = localToMeridional(edgeR, vertexZLocal + edgeSag)
+        const lowerRimPt = localToMeridional(-edgeR, vertexZLocal + edgeSag)
+        if (edgeR > safeClearR + 1e-4) {
+          lowerRimSeg = [lowerClearPt, lowerRimPt]
+          upperRimSeg = [upperClearPt, upperRimPt]
+          fullProfilePoints = [lowerRimPt, ...clearPoints, upperRimPt]
+        } else {
+          fullProfilePoints = [...clearPoints]
+        }
+      }
+
       const upperClearPt = clearPoints[clearPoints.length - 1]!
       const lowerClearPt = clearPoints[0]!
-      const upperRimEnd = localToMeridional(edgeR, vertexZLocal + edgeSag)
-      const lowerRimEnd = localToMeridional(-edgeR, vertexZLocal + edgeSag)
+      const upperRimEnd = fullProfilePoints[fullProfilePoints.length - 1]!
+      const lowerRimEnd = fullProfilePoints[0]!
       const [vZ, vT] = localToMeridional(0, vertexZLocal)
 
       if (!folded) {
@@ -1077,8 +1318,8 @@ export function buildPrototypeLayout(
         componentId: inst.componentId,
         surfaceId,
         clearPoints,
-        upperRim: edgeR > safeClearR + 1e-4 ? [upperClearPt, upperRimEnd] : null,
-        lowerRim: edgeR > safeClearR + 1e-4 ? [lowerClearPt, lowerRimEnd] : null,
+        upperRim: upperRimSeg,
+        lowerRim: lowerRimSeg,
         ticks: [
           [upperClearPt, upperTickIn],
           [lowerClearPt, lowerTickIn],
@@ -1095,15 +1336,17 @@ export function buildPrototypeLayout(
         else nAfter = solvedN
       }
 
-      // Sign of radius in global +zAxis direction
-      const dirSign = cosTilt >= 0 ? 1 : -1
       coaxialTraceItems.push({
         kind: 'surface',
         zVertexMm: vZ,
         centerTMm: vT,
-        radiusMm: radiusMm !== null ? radiusMm * dirSign : null,
+        worldPos: inst.worldPos,
+        worldQuat: inst.worldQuat,
+        invQuat,
+        localZMm: vertexZLocal,
+        radiusMm,
         conic,
-        aspheres: aspheres.map(a => a * dirSign),
+        aspheres,
         clearRadiusMm: safeClearR,
         nAfter,
         reflective,
@@ -1120,6 +1363,7 @@ export function buildPrototypeLayout(
         clearR: safeClearR,
         edgeR,
         clearPoints,
+        fullProfilePoints,
         upperRimEnd,
         lowerRimEnd,
         reflective,
@@ -1141,20 +1385,25 @@ export function buildPrototypeLayout(
 
       const frontEdgeSag = evalSurfaceSagMm(front.clearR, front.radiusMm, front.conic, front.aspheres)
       const backEdgeSag = evalSurfaceSagMm(back.clearR, back.radiusMm, back.conic, back.aspheres)
-      const frontTopRim = localToMeridional(pairEdgeR, front.vertexZLocal + frontEdgeSag)
-      const frontBotRim = localToMeridional(-pairEdgeR, front.vertexZLocal + frontEdgeSag)
-      const backTopRim = localToMeridional(pairEdgeR, back.vertexZLocal + backEdgeSag)
-      const backBotRim = localToMeridional(-pairEdgeR, back.vertexZLocal + backEdgeSag)
 
-      // Closed polygon: front (-clear -> +clear) -> frontTopRim -> backTopRim -> back (+clear -> -clear) -> backBotRim -> frontBotRim
-      const polyPts: [number, number][] = [
-        frontBotRim,
-        ...front.clearPoints,
-        frontTopRim,
-        backTopRim,
-        ...[...back.clearPoints].reverse(),
-        backBotRim,
-      ]
+      // Preserve complete Engine / chord-adaptive profile points (including curved or flat RIM segments)
+      const polyPts: [number, number][] = []
+      if (pairEdgeR > front.edgeR + 1e-4) {
+        pushDedupPt(polyPts, localToMeridional(-pairEdgeR, front.vertexZLocal + frontEdgeSag))
+      }
+      for (const pt of front.fullProfilePoints) pushDedupPt(polyPts, pt)
+      if (pairEdgeR > front.edgeR + 1e-4) {
+        pushDedupPt(polyPts, localToMeridional(pairEdgeR, front.vertexZLocal + frontEdgeSag))
+      }
+      if (pairEdgeR > back.edgeR + 1e-4) {
+        pushDedupPt(polyPts, localToMeridional(pairEdgeR, back.vertexZLocal + backEdgeSag))
+      }
+      for (let k = back.fullProfilePoints.length - 1; k >= 0; k--) {
+        pushDedupPt(polyPts, back.fullProfilePoints[k]!)
+      }
+      if (pairEdgeR > back.edgeR + 1e-4) {
+        pushDedupPt(polyPts, localToMeridional(-pairEdgeR, back.vertexZLocal + backEdgeSag))
+      }
 
       const ct = Math.abs(back.vertexZLocal - front.vertexZLocal)
       const et = Math.abs((back.vertexZLocal + backEdgeSag) - (front.vertexZLocal + frontEdgeSag))
@@ -1295,6 +1544,7 @@ export function buildPrototypeLayout(
   }
 
   // Project observations (sensors / image planes)
+  let primarySensorPlane: { zMm: number; worldPos: Vec3; worldNormal: Vec3 } | null = null
   for (const obs of doc.observations ?? []) {
     if (!obs || typeof obs.observation_id !== 'string') continue
     const oPos = parseVec3(obs.pose?.position_mm ?? obs.nominal_pose?.position_mm)
@@ -1314,6 +1564,13 @@ export function buildPrototypeLayout(
       halfH = ux + uy > 1e-6 ? (hw * ux + hh * uy) / Math.hypot(ux, uy) : Math.max(hw, hh)
     }
     const [zMm, cT] = projectWorld(oPos)
+    if (!primarySensorPlane) {
+      primarySensorPlane = {
+        zMm,
+        worldPos: oPos,
+        worldNormal: normVec(rotateVec(oQuat, [0, 0, 1])),
+      }
+    }
     observations.push({
       id: obs.observation_id,
       label: obs.observation_id,
@@ -1455,11 +1712,12 @@ export function buildPrototypeLayout(
     if (rays.length > 0) fieldLegend = [{ fieldIndex: 0, label: '0.0° (Engine)', angleDeg: 0 }]
   }
 
-  // When no Engine rays exist yet (or only 1 axial laser source on a multi-field imaging lens), trace exact Snell preview fans if requested
+  // When no Engine rays exist yet (or only 1 axial laser source on a multi-field imaging lens), trace exact 3D local-frame Snell preview fans if requested
   if (rays.length === 0 && options?.tracePreviewRays !== false && canTracePreview && coaxialTraceItems.some(i => i.kind === 'surface')) {
     const preview = traceSnellPreviewRays(
       coaxialTraceItems,
-      rawSensorZ,
+      basis,
+      primarySensorPlane,
       primaryObs?.halfHeightMm ?? 6,
       primaryWavelengthNm,
       zShift,
@@ -1805,12 +2063,12 @@ export function renderPrototypeLayoutSvg(
     }
   }
 
-  // Scale bar & footer metadata
-  const barPx = model.scaleBarMm * scale
+  // Scale bar & footer metadata (strictly derived from actual px/mm without independent pixel clamping)
+  const { scaleMm: exportScaleMm, barPx } = pickScaleBarForPixelsPerMm(scale)
   const barX0 = W - padRight - barPx
   const barX1 = W - padRight
   const barY = H - 18
-  const scaleBarXml = `<g stroke="${pal.text}" stroke-width="1.5"><line x1="${barX0.toFixed(2)}" y1="${barY}" x2="${barX1.toFixed(2)}" y2="${barY}"/><line x1="${barX0.toFixed(2)}" y1="${barY - 4}" x2="${barX0.toFixed(2)}" y2="${barY + 4}"/><line x1="${barX1.toFixed(2)}" y1="${barY - 4}" x2="${barX1.toFixed(2)}" y2="${barY + 4}"/><text x="${((barX0 + barX1) / 2).toFixed(2)}" y="${barY - 6}" text-anchor="middle" fill="${pal.text}" stroke="none" font-size="10" font-weight="600">${model.scaleBarMm} mm</text></g>`
+  const scaleBarXml = `<g stroke="${pal.text}" stroke-width="1.5"><line x1="${barX0.toFixed(2)}" y1="${barY}" x2="${barX1.toFixed(2)}" y2="${barY}"/><line x1="${barX0.toFixed(2)}" y1="${barY - 4}" x2="${barX0.toFixed(2)}" y2="${barY + 4}"/><line x1="${barX1.toFixed(2)}" y1="${barY - 4}" x2="${barX1.toFixed(2)}" y2="${barY + 4}"/><text x="${((barX0 + barX1) / 2).toFixed(2)}" y="${barY - 6}" text-anchor="middle" fill="${pal.text}" stroke="none" font-size="10" font-weight="600">${exportScaleMm} mm</text></g>`
 
   const legendXml = showRays && model.fieldLegend.length > 0
     ? model.fieldLegend.map((f, i) => {
@@ -1882,11 +2140,11 @@ export function renderMultiConfigStackSvg(
     return `<g><line x1="${padLeft - 10}" y1="${cy.toFixed(2)}" x2="${W - padRight + 10}" y2="${cy.toFixed(2)}" stroke="${pal.axis}" stroke-width="0.8" stroke-dasharray="5 4" stroke-opacity="0.55"/><text x="18" y="${(cy - 4).toFixed(2)}" fill="${pal.text}" font-size="11" font-weight="650">${escapeXml(entry.configurationId)}</text><text x="18" y="${(cy + 12).toFixed(2)}" fill="${pal.muted}" font-size="9.5">${escapeXml(ttlLabel)}</text>${rays}${polys}${stops}${obs}</g>`
   }).join('')
 
-  const barPx = stack.scaleBarMm * scale
+  const { scaleMm: stackScaleMm, barPx } = pickScaleBarForPixelsPerMm(scale)
   const barX0 = W - padRight - barPx
   const barX1 = W - padRight
   const barY = H - 18
   const movingText = stack.movingComponentIds.length > 0 ? ` · Moving groups highlighted: ${stack.movingComponentIds.join(', ')}` : ''
   const axisCaption = stack.alignedToSensor ? 'Aligned on shared sensor Z = 0 datum (mm)' : 'Aligned in shared design meridional frame (mm)'
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="${pal.bg}"/><g font-family="Inter,'Segoe UI',system-ui,sans-serif"><text x="18" y="24" fill="${pal.text}" font-size="12.5" font-weight="650">${escapeXml(options?.title ?? 'Multi-Configuration Prototype Layout Stack')} · ${escapeXml(axisCaption)}${escapeXml(movingText)}</text>${rowsXml}<g stroke="${pal.text}" stroke-width="1.5"><line x1="${barX0.toFixed(2)}" y1="${barY}" x2="${barX1.toFixed(2)}" y2="${barY}"/><line x1="${barX0.toFixed(2)}" y1="${barY - 4}" x2="${barX0.toFixed(2)}" y2="${barY + 4}"/><line x1="${barX1.toFixed(2)}" y1="${barY - 4}" x2="${barX1.toFixed(2)}" y2="${barY + 4}"/><text x="${((barX0 + barX1) / 2).toFixed(2)}" y="${barY - 6}" text-anchor="middle" fill="${pal.text}" stroke="none" font-size="10" font-weight="600">${stack.scaleBarMm} mm</text></g></g></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="${pal.bg}"/><g font-family="Inter,'Segoe UI',system-ui,sans-serif"><text x="18" y="24" fill="${pal.text}" font-size="12.5" font-weight="650">${escapeXml(options?.title ?? 'Multi-Configuration Prototype Layout Stack')} · ${escapeXml(axisCaption)}${escapeXml(movingText)}</text>${rowsXml}<g stroke="${pal.text}" stroke-width="1.5"><line x1="${barX0.toFixed(2)}" y1="${barY}" x2="${barX1.toFixed(2)}" y2="${barY}"/><line x1="${barX0.toFixed(2)}" y1="${barY - 4}" x2="${barX0.toFixed(2)}" y2="${barY + 4}"/><line x1="${barX1.toFixed(2)}" y1="${barY - 4}" x2="${barX1.toFixed(2)}" y2="${barY + 4}"/><text x="${((barX0 + barX1) / 2).toFixed(2)}" y="${barY - 6}" text-anchor="middle" fill="${pal.text}" stroke="none" font-size="10" font-weight="600">${stackScaleMm} mm</text></g></g></svg>`
 }

@@ -216,9 +216,13 @@ export function buildDefaultToleranceConfig(
   const parameters: ToleranceParameterSpec[] = []
   const usedNames = new Set<string>()
   const uniqueName = (base: string) => {
-    let cand = sanitizeParamId(base)
+    const cleanBase = sanitizeParamId(base)
+    let cand = cleanBase
     let k = 2
-    while (usedNames.has(cand)) cand = `${sanitizeParamId(base)}_${k++}`
+    while (usedNames.has(cand)) {
+      const suffix = `_${k++}`
+      cand = `${cleanBase.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`
+    }
     usedNames.add(cand)
     return cand
   }
@@ -398,7 +402,10 @@ export function compileKitToleranceSpec(
 
     let nominal = 0
     let ops: Record<string, unknown>[]
-    if (p.kind === 'surface_radius' && p.modelId !== undefined && p.surfaceIndex !== undefined && p.nominalValue !== undefined) {
+    if (p.kind === 'surface_radius') {
+      if (!p.modelId || p.surfaceIndex === undefined || p.nominalValue === undefined) {
+        throw new Error(`Surface tolerance parameter '${p.name}' requires modelId, surfaceIndex, and nominalValue.`)
+      }
       nominal = p.nominalValue
       ops = [{
         op: 'set_optical_model_value',
@@ -406,7 +413,10 @@ export function compileKitToleranceSpec(
         path: `/surfaces/${p.surfaceIndex}/radius_mm`,
         value: '$value',
       }]
-    } else if (p.kind === 'surface_vertex_z' && p.modelId !== undefined && p.surfaceIndex !== undefined && p.nominalValue !== undefined) {
+    } else if (p.kind === 'surface_vertex_z') {
+      if (!p.modelId || p.surfaceIndex === undefined || p.nominalValue === undefined) {
+        throw new Error(`Surface tolerance parameter '${p.name}' requires modelId, surfaceIndex, and nominalValue.`)
+      }
       nominal = p.nominalValue
       ops = [{
         op: 'set_optical_model_value',
@@ -414,28 +424,32 @@ export function compileKitToleranceSpec(
         path: `/surfaces/${p.surfaceIndex}/vertex_z_mm`,
         value: '$value',
       }]
-    } else if (p.kind === 'component_axial' && p.instanceId) {
+    } else if (p.kind === 'component_axial') {
+      if (!p.instanceId) throw new Error(`Component tolerance parameter '${p.name}' requires instanceId.`)
       ops = [{
         op: 'transform',
         selector: { ids: [p.instanceId] },
         frame: { component: p.instanceId },
         translation_mm: [0, 0, '$value'],
       }]
-    } else if (p.kind === 'component_decenter_x' && p.instanceId) {
+    } else if (p.kind === 'component_decenter_x') {
+      if (!p.instanceId) throw new Error(`Component tolerance parameter '${p.name}' requires instanceId.`)
       ops = [{
         op: 'transform',
         selector: { ids: [p.instanceId] },
         frame: { component: p.instanceId },
         translation_mm: ['$value', 0, 0],
       }]
-    } else if (p.kind === 'component_decenter_y' && p.instanceId) {
+    } else if (p.kind === 'component_decenter_y') {
+      if (!p.instanceId) throw new Error(`Component tolerance parameter '${p.name}' requires instanceId.`)
       ops = [{
         op: 'transform',
         selector: { ids: [p.instanceId] },
         frame: { component: p.instanceId },
         translation_mm: [0, '$value', 0],
       }]
-    } else if (p.kind === 'component_tilt_x' && p.instanceId) {
+    } else if (p.kind === 'component_tilt_x') {
+      if (!p.instanceId) throw new Error(`Component tolerance parameter '${p.name}' requires instanceId.`)
       ops = [{
         op: 'transform',
         selector: { ids: [p.instanceId] },
@@ -444,11 +458,11 @@ export function compileKitToleranceSpec(
         rotation: { axis: [1, 0, 0], angle_deg: '$value' },
       }]
     } else {
-      const id = p.instanceId ?? ''
+      if (!p.instanceId) throw new Error(`Component tolerance parameter '${p.name}' requires instanceId.`)
       ops = [{
         op: 'transform',
-        selector: { ids: [id] },
-        frame: { component: id },
+        selector: { ids: [p.instanceId] },
+        frame: { component: p.instanceId },
         pivot: 'frame_origin',
         rotation: { axis: [0, 1, 0], angle_deg: '$value' },
       }]
@@ -728,17 +742,32 @@ export function validateToleranceConfig(v: unknown): ToleranceSpecConfig {
       const val = p[numKey]
       if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0 || val > 1e5) throw new Error(`Invalid parameter ${numKey}.`)
     }
-    if (p.modelId !== undefined && (typeof p.modelId !== 'string' || !p.modelId.trim() || p.modelId.length > 128 || /[\x00-\x1f/\\]/.test(p.modelId))) {
-      throw new Error('Invalid parameter modelId.')
-    }
-    if (p.surfaceIndex !== undefined && (typeof p.surfaceIndex !== 'number' || !Number.isInteger(p.surfaceIndex) || p.surfaceIndex < 0 || p.surfaceIndex > 200)) {
-      throw new Error('Invalid parameter surfaceIndex.')
-    }
-    if (p.nominalValue !== undefined && (typeof p.nominalValue !== 'number' || !Number.isFinite(p.nominalValue))) {
-      throw new Error('Invalid parameter nominalValue.')
-    }
-    if (p.instanceId !== undefined && (typeof p.instanceId !== 'string' || !p.instanceId.trim() || p.instanceId.length > 128 || /[\x00-\x1f/\\]/.test(p.instanceId))) {
-      throw new Error('Invalid parameter instanceId.')
+    if (p.kind === 'surface_radius' || p.kind === 'surface_vertex_z') {
+      if (typeof p.modelId !== 'string' || !p.modelId.trim() || p.modelId.length > 128 || /[\x00-\x1f/\\]/.test(p.modelId)) {
+        throw new Error(`Surface tolerance parameter '${p.name}' requires a valid modelId.`)
+      }
+      if (typeof p.surfaceIndex !== 'number' || !Number.isInteger(p.surfaceIndex) || p.surfaceIndex < 0 || p.surfaceIndex > 200) {
+        throw new Error(`Surface tolerance parameter '${p.name}' requires a valid surfaceIndex.`)
+      }
+      if (typeof p.nominalValue !== 'number' || !Number.isFinite(p.nominalValue) || (p.kind === 'surface_radius' && Math.abs(p.nominalValue) <= 1e-9)) {
+        throw new Error(`Surface tolerance parameter '${p.name}' requires a finite nominalValue.`)
+      }
+      if (p.instanceId !== undefined && (typeof p.instanceId !== 'string' || !p.instanceId.trim() || p.instanceId.length > 128 || /[\x00-\x1f/\\]/.test(p.instanceId))) {
+        throw new Error('Invalid parameter instanceId.')
+      }
+    } else {
+      if (typeof p.instanceId !== 'string' || !p.instanceId.trim() || p.instanceId.length > 128 || /[\x00-\x1f/\\]/.test(p.instanceId)) {
+        throw new Error(`Component pose tolerance parameter '${p.name}' requires a valid instanceId.`)
+      }
+      if (p.modelId !== undefined && (typeof p.modelId !== 'string' || !p.modelId.trim() || p.modelId.length > 128 || /[\x00-\x1f/\\]/.test(p.modelId))) {
+        throw new Error('Invalid parameter modelId.')
+      }
+      if (p.surfaceIndex !== undefined && (typeof p.surfaceIndex !== 'number' || !Number.isInteger(p.surfaceIndex) || p.surfaceIndex < 0 || p.surfaceIndex > 200)) {
+        throw new Error('Invalid parameter surfaceIndex.')
+      }
+      if (p.nominalValue !== undefined && (typeof p.nominalValue !== 'number' || !Number.isFinite(p.nominalValue))) {
+        throw new Error('Invalid parameter nominalValue.')
+      }
     }
   }
   if (!v.parameters.some((p: any) => p.enabled === true)) {

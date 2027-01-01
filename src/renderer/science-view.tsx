@@ -1324,6 +1324,8 @@ export function ScienceAnalysis({
 
         {view === 'tolerance' ? (
           <ToleranceWorkbench
+            key={projectKey ?? 'no-project'}
+            projectKey={projectKey}
             projectText={projectText}
             externalReport={externalTolerance}
             bridge={bridge}

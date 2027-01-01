@@ -798,6 +798,8 @@ export const messages = {
   'tolerance.runSensitivity': { 'zh-CN': '1. 运行灵敏度排序 (Tornado)', en: '1. Run sensitivity ranking (Tornado)' },
   'tolerance.runMonteCarlo': { 'zh-CN': '2. 运行蒙特卡洛公差良率', en: '2. Run Monte Carlo yield study' },
   'tolerance.exportSvg': { 'zh-CN': '导出当前公差/灵敏度 SVG…', en: 'Export tolerance/sensitivity SVG…' },
+  'tolerance.exportHistogramSvg': { 'zh-CN': '导出良率直方图 SVG…', en: 'Export yield histogram SVG…' },
+  'tolerance.exportTornadoSvg': { 'zh-CN': '导出灵敏度龙卷风图 SVG…', en: 'Export sensitivity tornado SVG…' },
   'tolerance.paramsDrawer': { 'zh-CN': '⚙ 展开公差自由度清单（已启用 {enabled} / {total} 项参数）', en: '⚙ Tolerance parameter budget ({enabled} / {total} enabled)' },
   'tolerance.colParam': { 'zh-CN': '参数自由度', en: 'Parameter DOF' },
   'tolerance.colDist': { 'zh-CN': '分布', en: 'Distribution' },

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from './i18n'
 import { JsonFold } from './json-fold'
 import type { ProjectBridge } from '../shared/contracts'
@@ -302,16 +302,20 @@ export function SensitivityTornadoPlot({ report }: { report: ToleranceNormalized
 }
 
 export function ToleranceWorkbench({
+  projectKey,
   projectText,
   externalReport,
+  initialSensitivityReport,
   bridge,
   theme = 'dark',
   busy,
   onBusy,
   onLog,
 }: {
+  projectKey?: string
   projectText?: string
   externalReport?: ToleranceNormalizedReport | null
+  initialSensitivityReport?: ToleranceNormalizedReport | null
   bridge?: ProjectBridge
   theme?: 'light' | 'dark'
   busy: boolean
@@ -319,41 +323,76 @@ export function ToleranceWorkbench({
   onLog: (msg: string) => void
 }) {
   const { t } = useI18n()
+  const scopeId = `${projectKey ?? ''}::${projectText ?? ''}`
   const doc = useMemo(() => {
     if (!projectText) return null
     try { return JSON.parse(projectText) } catch { return null }
   }, [projectText])
 
-  const [config, setConfig] = useState<ToleranceSpecConfig>(() =>
-    externalReport?.config ?? buildDefaultToleranceConfig(doc, 'standard'),
-  )
-  const [sensitivityReport, setSensitivityReport] = useState<ToleranceNormalizedReport | null>(() =>
-    externalReport?.kind === 'sensitivity' ? externalReport : null,
-  )
-  const [toleranceReport, setToleranceReport] = useState<ToleranceNormalizedReport | null>(() =>
-    externalReport?.kind === 'tolerance' ? externalReport : null,
-  )
+  const [configState, setConfigState] = useState<{ scopeId: string; value: ToleranceSpecConfig }>(() => ({
+    scopeId,
+    value: externalReport?.config ?? buildDefaultToleranceConfig(doc, 'standard'),
+  }))
+  const [sensitivityState, setSensitivityState] = useState<{ scopeId: string; report: ToleranceNormalizedReport | null }>(() => ({
+    scopeId,
+    report: initialSensitivityReport ?? (externalReport?.kind === 'sensitivity' ? externalReport : null),
+  }))
+  const [toleranceState, setToleranceState] = useState<{ scopeId: string; report: ToleranceNormalizedReport | null }>(() => ({
+    scopeId,
+    report: externalReport?.kind === 'tolerance' ? externalReport : null,
+  }))
   const [showCompensated, setShowCompensated] = useState(true)
   const [running, setRunning] = useState(false)
-  const prevProjectText = useMemo(() => ({ current: projectText }), [])
+  const prevExternal = useRef(externalReport)
 
-  // Rebuild default parameter budget when project changes
-  useEffect(() => {
-    if (prevProjectText.current === projectText) return
-    prevProjectText.current = projectText
-    if (!doc) return
-    setConfig(prev => buildDefaultToleranceConfig(doc, prev.tier))
-    setSensitivityReport(null)
-    setToleranceReport(null)
-  }, [projectText])
+  const config = configState.scopeId === scopeId
+    ? configState.value
+    : (externalReport?.config ?? buildDefaultToleranceConfig(doc, configState.value.tier))
+  const sensitivityReport = sensitivityState.scopeId === scopeId
+    ? sensitivityState.report
+    : (externalReport?.kind === 'sensitivity' ? externalReport : null)
+  const toleranceReport = toleranceState.scopeId === scopeId
+    ? toleranceState.report
+    : (externalReport?.kind === 'tolerance' ? externalReport : null)
 
-  // Sync incoming live RimeAgent sensitivity / tolerance report
+  const setConfig = (next: ToleranceSpecConfig | ((prev: ToleranceSpecConfig) => ToleranceSpecConfig)) => {
+    setConfigState(prev => {
+      const base = prev.scopeId === scopeId ? prev.value : (externalReport?.config ?? buildDefaultToleranceConfig(doc, prev.value.tier))
+      return { scopeId, value: typeof next === 'function' ? next(base) : next }
+    })
+  }
+  const setSensitivityReport = (rep: ToleranceNormalizedReport | null) => setSensitivityState({ scopeId, report: rep })
+  const setToleranceReport = (rep: ToleranceNormalizedReport | null) => setToleranceState({ scopeId, report: rep })
+
+  // Rebuild default parameter budget & purge local results whenever project session (projectKey) OR document text changes
   useEffect(() => {
-    if (!externalReport) return
-    if (externalReport.kind === 'sensitivity') setSensitivityReport(externalReport)
-    else setToleranceReport(externalReport)
-    if (externalReport.config) setConfig(externalReport.config)
-  }, [externalReport])
+    if (configState.scopeId === scopeId && sensitivityState.scopeId === scopeId && toleranceState.scopeId === scopeId) return
+    setSensitivityState({ scopeId, report: externalReport?.kind === 'sensitivity' ? externalReport : null })
+    setToleranceState({ scopeId, report: externalReport?.kind === 'tolerance' ? externalReport : null })
+    if (doc) {
+      setConfigState(prev => ({
+        scopeId,
+        value: externalReport?.config ?? buildDefaultToleranceConfig(doc, prev.value.tier),
+      }))
+    }
+  }, [scopeId, doc, externalReport, configState.scopeId, sensitivityState.scopeId, toleranceState.scopeId])
+
+  // Sync incoming live RimeAgent sensitivity / tolerance report, including clearing when externalReport is reset to null
+  useEffect(() => {
+    if (prevExternal.current === externalReport) return
+    const hadExternal = Boolean(prevExternal.current)
+    prevExternal.current = externalReport
+    if (!externalReport) {
+      if (hadExternal) {
+        setSensitivityState({ scopeId, report: null })
+        setToleranceState({ scopeId, report: null })
+      }
+      return
+    }
+    if (externalReport.kind === 'sensitivity') setSensitivityState({ scopeId, report: externalReport })
+    else setToleranceState({ scopeId, report: externalReport })
+    if (externalReport.config) setConfigState({ scopeId, value: externalReport.config })
+  }, [externalReport, scopeId])
 
   if (!doc) {
     return <p className="source-note">{t('tolerance.noProject')}</p>
@@ -431,16 +470,19 @@ export function ToleranceWorkbench({
     }
   }
 
-  const activeSvgTaskId = toleranceReport?.taskId ?? sensitivityReport?.taskId ?? null
-
   return (
     <section className="tolerance-workbench">
       <div className="section-title">
         <h2>{t('tolerance.title')}</h2>
         <div className="actions">
-          {activeSvgTaskId && (
-            <button type="button" disabled={busy} onClick={() => void exportActiveSvg(activeSvgTaskId)}>
-              {t('tolerance.exportSvg')}
+          {toleranceReport && (
+            <button type="button" disabled={busy} onClick={() => void exportActiveSvg(toleranceReport.taskId)}>
+              {t('tolerance.exportHistogramSvg')}
+            </button>
+          )}
+          {sensitivityReport && (
+            <button type="button" disabled={busy} onClick={() => void exportActiveSvg(sensitivityReport.taskId)}>
+              {t('tolerance.exportTornadoSvg')}
             </button>
           )}
           {toleranceReport && (

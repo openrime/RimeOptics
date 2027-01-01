@@ -2,26 +2,11 @@ import { useState } from 'react'
 import { useI18n } from './i18n'
 import {
   layoutCalloutPositions,
+  pickScaleBarForPixelsPerMm,
   type MultiConfigLayoutStack,
   type PrototypeLayoutModel,
   type PrototypeMaterialCategory,
 } from '../shared/prototype-layout'
-
-function pickZoomAdjustedScaleBar(baseSpanMm: number, zoom: number): number {
-  const visibleSpan = Math.max(0.1, baseSpanMm / Math.max(0.2, zoom))
-  const target = visibleSpan * 0.16
-  const candidates = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 500]
-  let best = candidates[0]!
-  let bestDiff = Infinity
-  for (const c of candidates) {
-    const diff = Math.abs(Math.log(c / target))
-    if (diff < bestDiff) {
-      bestDiff = diff
-      best = c
-    }
-  }
-  return best
-}
 
 import type { PlainMessageKey } from './optical-icons'
 
@@ -85,8 +70,7 @@ export function PrototypeSectionCanvas({
     : []
 
   const presentCategories = [...new Set(model.polygons.map(p => p.category))]
-  const liveScaleMm = pickZoomAdjustedScaleBar(zSpan, zoom)
-  const liveScalePx = Math.min(220, Math.max(28, liveScaleMm * scale * zoom))
+  const { scaleMm: liveScaleMm, barPx: liveScalePx } = pickScaleBarForPixelsPerMm(scale * zoom)
   const yDimBase = H - (compact ? 32 : 42)
 
   return (
@@ -418,7 +402,7 @@ export function MultiConfigStackCanvas({
   const zMid = (stack.sharedBounds.zMin + stack.sharedBounds.zMax) / 2
   const cx = padLeft + (W - padLeft - padRight) / 2
   const sx = (z: number) => cx + (z - zMid) * scale
-  const barPx = Math.min(200, Math.max(28, stack.scaleBarMm * scale))
+  const { scaleMm: stackScaleMm, barPx } = pickScaleBarForPixelsPerMm(scale)
 
   return (
     <div className="prototype-layout-wrap">
@@ -531,7 +515,7 @@ export function MultiConfigStackCanvas({
           <line x1={W - padRight - barPx} y1={H - 16} x2={W - padRight - barPx} y2={H - 8} className="prototype-scalebar" />
           <line x1={W - padRight} y1={H - 16} x2={W - padRight} y2={H - 8} className="prototype-scalebar" />
           <text x={W - padRight - barPx / 2} y={H - 17} textAnchor="middle" className="prototype-hud-text">
-            {`${stack.scaleBarMm} mm`}
+            {`${stackScaleMm} mm`}
           </text>
           <text x={14} y={H - 10} className="prototype-hud-muted">
             {t('layout.equalScaleBadge')}

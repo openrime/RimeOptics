@@ -6,6 +6,7 @@ import type { ProjectBridge, ProjectResult } from '../shared/contracts'
 import type { OptimizeReport, OptimizeRequest } from '../shared/optimization'
 
 export function OptimizationPanel({
+  projectKey,
   projectName,
   projectText,
   bridge,
@@ -15,6 +16,7 @@ export function OptimizationPanel({
   onProject,
   onLog,
 }: {
+  projectKey?: string
   projectName?: string
   projectText?: string
   bridge?: ProjectBridge
@@ -182,6 +184,7 @@ export function OptimizationPanel({
       <p>{t('study.resumeHelp')} </p>
       <hr />
       <ToleranceWorkbench
+        projectKey={projectKey}
         projectText={projectText}
         bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
         theme={theme}
