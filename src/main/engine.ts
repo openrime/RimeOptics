@@ -122,6 +122,18 @@ export class Engine {
     }
     return execute(this.pythonFor(normalized), cliArgs(args), cwd, runtimeEnvironment(normalized), progress, signal)
   }
+  async pythonCommand(args: string[], cwd: string, progress?: (text: string) => void, signal?: AbortSignal): Promise<CommandRecord> {
+    const root = taskEnvironment.getStore()?.root ?? this.root
+    return this.pythonCommandAt(root, args, cwd, progress, signal)
+  }
+  async pythonCommandAt(root: string, args: string[], cwd: string, progress?: (text: string) => void, signal?: AbortSignal): Promise<CommandRecord> {
+    const normalized = resolve(root)
+    if (normalized !== this.baseRoot) {
+      const candidatePath = relative(this.state.candidatesRoot, normalized)
+      if (!candidatePath || candidatePath === '..' || candidatePath.startsWith(`..${sep}`)) throw new Error('Runtime root is outside the app-relative environment directory.')
+    }
+    return execute(this.pythonFor(normalized), ['-I', ...args], cwd, runtimeEnvironment(normalized), progress, signal)
+  }
   async doctor(): Promise<CommandRecord> {
     const active = await this.activeEnvironment()
     await this.writable(active.root)

@@ -7,6 +7,7 @@ import { ResourcePanel } from './resource-panel'
 import { OptimizationPanel } from './optimization-panel'
 import { OpticalLayout, RayPlot, ScienceAnalysis } from './science-view'
 import { SensorEditor, SensorResult, defaultSensor } from './sensor-view'
+import { ChromaticEditor, ChromaticResult, defaultChromatic } from './chromatic-view'
 
 describe('renderer locale boundary', () => {
   const noop = () => {}
@@ -20,6 +21,8 @@ describe('renderer locale boundary', () => {
     createElement(ScienceAnalysis, { report: null, busy: false, onBusy: noop, onLog: noop }),
     createElement(SensorEditor, { value: defaultSensor, onChange: noop }),
     createElement(SensorResult, { data: { positions: {} } }),
+    createElement(ChromaticEditor, { value: defaultChromatic, onChange: noop }),
+    createElement(ChromaticResult, { data: { schema: 'bad' } }),
   ]
   it('renders all requested panels in Chinese by default and in English explicitly', () => {
     const zh = panels.map(children => renderToStaticMarkup(createElement(I18nProvider, { children })))

@@ -1,0 +1,99 @@
+import type { AnalysisKind } from '../main/science'
+import type { MessageArgs, MessageKey } from '../shared/i18n'
+
+export type OpticalIconKind = 'mtf' | 'ca' | 'distortion' | 'illumination' | 'spot' | 'wavefront' | 'power' | 'targets'
+export type SensorChartFocus = 'all' | 'mtf' | 'distortion' | 'illumination'
+export type PlainMessageKey = { [K in MessageKey]: MessageArgs<K> extends [] ? K : never }[MessageKey]
+
+export interface AnalysisQuickShortcut {
+  id: OpticalIconKind
+  kind: AnalysisKind
+  sensorFocus?: SensorChartFocus
+  labelKey: PlainMessageKey
+}
+
+export const ANALYSIS_QUICK_SHORTCUTS: readonly AnalysisQuickShortcut[] = [
+  { id: 'mtf', kind: 'sensor-imaging', sensorFocus: 'mtf', labelKey: 'science.quickMtf' },
+  { id: 'ca', kind: 'chromatic-aberration', labelKey: 'science.quickCa' },
+  { id: 'distortion', kind: 'sensor-imaging', sensorFocus: 'distortion', labelKey: 'science.quickDistortion' },
+  { id: 'illumination', kind: 'sensor-imaging', sensorFocus: 'illumination', labelKey: 'science.quickIllumination' },
+  { id: 'spot', kind: 'rays', labelKey: 'science.quickSpot' },
+  { id: 'wavefront', kind: 'wavefront', labelKey: 'science.quickWavefront' },
+  { id: 'power', kind: 'power-budget', labelKey: 'science.quickPower' },
+  { id: 'targets', kind: 'targets', labelKey: 'science.quickTargets' },
+]
+
+export function OpticalAnalysisIcon({ icon, size = 18 }: { icon: OpticalIconKind; size?: number }) {
+  switch (icon) {
+    case 'mtf':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M3 3v14h14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          <path d="M3.5 5C8 5 11.5 9.2 16.5 15" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          <path d="M3.5 5C7.2 6.2 10 11.2 15.8 16.2" stroke="var(--plot-positive)" strokeWidth="1.35" strokeDasharray="2 1.6" strokeLinecap="round" />
+        </svg>
+      )
+    case 'ca':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M6.2 3.2C8.2 7.2 8.2 12.8 6.2 16.8C4.2 12.8 4.2 7.2 6.2 3.2Z" stroke="currentColor" strokeWidth="1.35" />
+          <path d="M1.8 6.2H5.2L12.5 10L5.2 13.8H1.8" stroke="#3b82f6" strokeWidth="1.25" strokeLinecap="round" />
+          <path d="M7.2 6.5L15 10L7.2 13.5" stroke="#16a34a" strokeWidth="1.25" strokeLinecap="round" />
+          <path d="M7.2 7.6L17.6 10L7.2 12.4" stroke="#e11d48" strokeWidth="1.25" strokeLinecap="round" />
+          <line x1="12.5" y1="7.5" x2="12.5" y2="12.5" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1" />
+        </svg>
+      )
+    case 'distortion':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="3.2" y="3.2" width="13.6" height="13.6" stroke="currentColor" strokeOpacity="0.38" strokeWidth="1" strokeDasharray="2 1.5" />
+          <path d="M3.4 4C8 5.3 12 5.3 16.6 4C15.3 8.5 15.3 11.5 16.6 16C12 14.7 8 14.7 3.4 16C4.7 11.5 4.7 8.5 3.4 4Z" stroke="currentColor" strokeWidth="1.45" />
+          <path d="M10 4.8V15.2M4.8 10H15.2" stroke="var(--plot-positive)" strokeWidth="1.15" />
+        </svg>
+      )
+    case 'illumination':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M2.5 16.2H17.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          <path d="M10 4.2V16.2" stroke="currentColor" strokeOpacity="0.35" strokeWidth="1" strokeDasharray="1.8 1.5" />
+          <path d="M3 14.8C5.4 8.2 7.5 5.4 10 5.4C12.5 5.4 14.6 8.2 17 14.8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      )
+    case 'spot':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="6.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.2" />
+          <path d="M2.5 10H17.5M10 2.5V17.5" stroke="currentColor" strokeOpacity="0.35" strokeWidth="1" />
+          <circle cx="10" cy="10" r="1.4" fill="currentColor" />
+          <circle cx="8.2" cy="8.7" r="1.15" fill="var(--plot-positive)" />
+          <circle cx="11.9" cy="8.6" r="1.15" fill="var(--plot-positive)" />
+          <circle cx="8.7" cy="11.8" r="1.15" fill="currentColor" />
+          <circle cx="11.6" cy="11.5" r="1.1" fill="var(--plot-positive)" />
+        </svg>
+      )
+    case 'wavefront':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M2.5 10.5H17.5" stroke="currentColor" strokeOpacity="0.4" strokeWidth="1.1" strokeDasharray="2 1.5" />
+          <path d="M2.8 11C5.2 4.5 8 4.5 10 10.5C12 16.2 14.8 16.2 17.2 9.8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      )
+    case 'power':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M3 16.5H17" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+          <rect x="4.2" y="9.5" width="2.8" height="7" rx="0.7" fill="currentColor" fillOpacity="0.55" />
+          <rect x="8.6" y="5.5" width="2.8" height="11" rx="0.7" fill="currentColor" />
+          <rect x="13" y="7.5" width="2.8" height="9" rx="0.7" fill="var(--plot-positive)" />
+        </svg>
+      )
+    case 'targets':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="6.8" stroke="currentColor" strokeWidth="1.35" />
+          <circle cx="10" cy="10" r="3.4" stroke="currentColor" strokeOpacity="0.6" strokeWidth="1.2" />
+          <path d="M7.6 10.2L9.3 11.9L12.8 8.2" stroke="var(--plot-positive)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      )
+  }
+}

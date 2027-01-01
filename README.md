@@ -18,7 +18,7 @@
 ## 核心特性
 
 - **原生精确建模与可逆事务**：支持 11 款内置光学模板、全局三维位姿与 `SURFACE_SEQUENCE` / `COMPOUND` 表面（曲率半径、厚度、圆锥与高阶非球面系数、材料）编辑；每次修改均经引擎正逆校验并自动保留 `.backup-<uuid>` 与 `Ctrl+Z` 撤销/重做栈。
-- **真实物理追迹与科学分析**：调用 `os-optics project run` 与 `results` 生成 2D/3D 光路布局、功率预算、点列光线、瞳面波前 OPD 以及多视场多波长传感器 MTF 曲线（支持 JSON / SVG 导出与历史对比）。
+- **真实物理追迹与科学分析**：调用 `os-optics project run`、`results` 与 `paraxial` 生成 2D/3D 光路布局、功率预算、点列光线、瞳面波前 OPD、多视场多波长传感器 MTF 曲线、F-Tanθ 畸变率曲线与 2D 网格畸变图、相对照度曲线以及色差分析（轴向色差 Longitudinal CA + 倍率色差 Lateral CA），配备光学分析 SVG 快捷图标切换栏并支持 JSON / SVG 导出与历史对比。
 - **离线处方库与格式互操作**：内置 **2,803 份** `os-optics-lens` 镜头处方检索（支持中英同义词、焦距/光圈/总长/像圆筛选）与 **21 个** `os-optics-kit` 工程案例，支持审计级 `.zmx` / `.seq` / `.len` 导入导出及 `.notices.json` 归属存证。
 - **内置 RimeAgent AI 协同面板**：右侧 **AI 协同** 集成 `openrime/RimeAgent`，支持 BYOK（OpenAI 兼容接口、Anthropic、本地 Ollama）；可自动检索处方库、落地与等比缩放光学方案、自动触发追迹与分析并实时同步至中央设计/光路/分析视图，所有项目写入均通过可视化差异审批卡由用户确认。
 - **程序内安全自动升级**：正式发布包内嵌只读分发元数据（`rimeopticsReleaseAdvisory`），启动时自动检查 `latest.json`（亦可从 **更新** 页或 **帮助 → 关于 RimeOptics / 检查更新…** 手动检查）；由主进程校验安装包字节大小与 SHA-256，确认升级前自动保存当前项目，并通过带 PID 握手与二次哈希校验的 PowerShell 升级助手完成 NSIS 静默升级或便携版原子替换，升级过程完整保留已初始化的私有 `runtime/` 环境。

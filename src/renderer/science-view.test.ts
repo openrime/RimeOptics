@@ -21,8 +21,9 @@ it('unknown quantity is not zero and scientific tables are bounded',()=> {
 })
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createElement } from 'react'
-import { outlinePoints, elementOutlines, hasUnitEnvelope, projectPoint, resolveSelection, OpticalLayout, RayPlot } from './science-view'
+import { outlinePoints, elementOutlines, hasUnitEnvelope, projectPoint, resolveSelection, OpticalLayout, RayPlot, ScienceAnalysis } from './science-view'
 import { SensorResult } from './sensor-view'
+import { ChromaticResult } from './chromatic-view'
 it('resolves retained monitor/path against new report IDs (beam output → sensor)',()=>{
  const pose={position_mm:[0,0,0],quaternion_wxyz:[1,0,0,0]}
  const beam={observation_planes:[{observation_id:'output',pose}],beam_paths:[{path_id:'SRC#0'}]}
@@ -131,6 +132,77 @@ it('malformed sensor, ray and scene plot documents display diagnostics instead o
   {schema:'opensci.optical_simulation_scene',schema_version:'3.0',elements:[{element_id:'LENS',pose:{position_mm:[0,0,0],quaternion_wxyz:[1,0,0,0]},geometry:{kind:'OPTICAL_UNIT',members:{}}}]},
   {schema:'opensci.optical_simulation_scene',schema_version:'3.0',elements:[{element_id:'LENS',pose:{position_mm:[0,0,0],quaternion_wxyz:[1,0,0,0]},geometry:{kind:'OPTICAL_UNIT',members:[null]}}]}
  ]) expect(renderLocalized(createElement(OpticalLayout,{report:{science:{'optical_scene.json':badScene}},onSelect:()=>{}}))).toContain('No supported native optical scene')
+ expect(renderLocalized(createElement(ChromaticResult,{data:{schema:'wrong'}}))).toContain('Malformed chromatic aberration fields')
+})
+it('renders optical analysis icon switcher, distortion/grid/illumination charts and chromatic aberration curves',()=>{
+ const toolbarHtml=renderLocalized(createElement(ScienceAnalysis,{report:null,busy:false,onBusy:()=>{},onLog:()=>{}}))
+ expect(toolbarHtml).toContain('class="analysis-icon-bar"')
+ expect(toolbarHtml).toContain('CA (Color)')
+ expect(toolbarHtml).toContain('Distortion')
+ expect(toolbarHtml).toContain('value="chromatic-aberration"')
+
+ const sensorDoc={
+  fields:[{field_id:'left',angle_deg:5,azimuth_deg:180},{field_id:'axis',angle_deg:0,azimuth_deg:0},{field_id:'right',angle_deg:5,azimuth_deg:0}],
+  focal_length:{status:'MODELED',value:20,unit:'mm'},
+  f_number:{status:'MODELED',value:2.8,unit:'1'},
+  positions:[{
+   sensor_shift_mm:0,
+   fields:[
+    {field_id:'left',chief_ray:{status:'MODELED',value:[-1.748,0]},distortion:{measured_focal_length:{status:'MODELED',value:-0.0006,ideal_mm:[-1.749,0],displacement_mm:[-1.748,0]}},relative_illumination:{status:'CERTIFIED',value:0.97,numerical:{converged:true}},mtf:[{frequency_cyc_per_mm:20,meridional:{value:0.8,numerical:{converged:true}},sagittal:{value:0.82,numerical:{converged:true}}}]},
+    {field_id:'axis',chief_ray:{status:'MODELED',value:[0,0]},distortion:{measured_focal_length:{status:'UNAVAILABLE',reason:'ON_AXIS',cause:'MODEL'}},relative_illumination:{status:'CERTIFIED',value:1,numerical:{converged:true}},mtf:[{frequency_cyc_per_mm:20,meridional:{value:0.9,numerical:{converged:true}},sagittal:{value:0.9,numerical:{converged:true}}}]},
+    {field_id:'right',chief_ray:{status:'MODELED',value:[1.748,0]},distortion:{measured_focal_length:{status:'MODELED',value:-0.0005,ideal_mm:[1.749,0],displacement_mm:[1.748,0]}},relative_illumination:{status:'CERTIFIED',value:0.98,numerical:{converged:true}},mtf:[{frequency_cyc_per_mm:20,meridional:{value:0.81,numerical:{converged:true}},sagittal:{value:0.83,numerical:{converged:true}}}]},
+   ]
+  }]
+ }
+ const allSensorHtml=renderLocalized(createElement(SensorResult,{data:sensorDoc}))
+ expect(allSensorHtml).toContain('class="mtf-plot"')
+ expect(allSensorHtml).toContain('class="distortion-plot optics-chart-svg"')
+ expect(allSensorHtml).toContain('class="grid-distortion-plot optics-chart-svg"')
+ expect(allSensorHtml).toContain('class="illumination-plot optics-chart-svg"')
+
+ const distOnlyHtml=renderLocalized(createElement(SensorResult,{data:sensorDoc,focus:'distortion'}))
+ expect(distOnlyHtml).not.toContain('class="mtf-plot"')
+ expect(distOnlyHtml).toContain('class="distortion-plot optics-chart-svg"')
+ expect(distOnlyHtml).toContain('class="grid-distortion-plot optics-chart-svg"')
+
+ const caDoc={
+  schema:'rimeoptics.chromatic_aberration',
+  schema_version:'1.0',
+  observation_id:'sensor',
+  reference_wavelength_nm:587.56,
+  wavelengths_nm:[486.13,587.56,656.27],
+  train_components:['DOUBLET','POLYMER'],
+  longitudinal:{
+   status:'MODELED',
+   axial_span_mm:0.0226,
+   samples:[
+    {wavelength_nm:486.13,status:'MODELED',focus_shift_mm:-0.0081,bfl_mm:10.616,efl_mm:19.953,sensor_efl_mm:19.953},
+    {wavelength_nm:587.56,status:'MODELED',focus_shift_mm:0,bfl_mm:10.624,efl_mm:19.992,sensor_efl_mm:19.992},
+    {wavelength_nm:656.27,status:'MODELED',focus_shift_mm:0.0145,bfl_mm:10.638,efl_mm:20.018,sensor_efl_mm:20.018},
+   ]
+  },
+  lateral:{
+   status:'MODELED',
+   max_displacement_mm:0.0047,
+   fields:[
+    {field_id:'axis',angle_deg:0,azimuth_deg:0,reference_hit_mm:[0,0],reference_height_mm:0,samples:[
+     {wavelength_nm:486.13,status:'MODELED',hit_mm:[0,0],delta_uv_mm:[0,0],radial_shift_mm:0,lateral_magnitude_mm:0},
+     {wavelength_nm:587.56,status:'MODELED',hit_mm:[0,0],delta_uv_mm:[0,0],radial_shift_mm:0,lateral_magnitude_mm:0},
+     {wavelength_nm:656.27,status:'MODELED',hit_mm:[0,0],delta_uv_mm:[0,0],radial_shift_mm:0,lateral_magnitude_mm:0},
+    ]},
+    {field_id:'f10',angle_deg:10,azimuth_deg:0,reference_hit_mm:[3.54,0],reference_height_mm:3.54,samples:[
+     {wavelength_nm:486.13,status:'MODELED',hit_mm:[3.5353,0],delta_uv_mm:[-0.0047,0],radial_shift_mm:-0.0047,lateral_magnitude_mm:0.0047},
+     {wavelength_nm:587.56,status:'MODELED',hit_mm:[3.54,0],delta_uv_mm:[0,0],radial_shift_mm:0,lateral_magnitude_mm:0},
+     {wavelength_nm:656.27,status:'MODELED',hit_mm:[3.5433,0],delta_uv_mm:[0.0033,0],radial_shift_mm:0.0033,lateral_magnitude_mm:0.0033},
+    ]}
+   ]
+  }
+ }
+ const caHtml=renderLocalized(createElement(ChromaticResult,{data:caDoc}))
+ expect(caHtml).toContain('class="ca-longitudinal-plot optics-chart-svg"')
+ expect(caHtml).toContain('class="ca-lateral-plot optics-chart-svg"')
+ expect(caHtml).toContain('DOUBLET → POLYMER')
+ expect(caHtml).toContain('22.60 µm')
 })
 
 function renderLocalized(children: ReactNode) { return renderToStaticMarkup(createElement(I18nProvider, { initialLocale: 'en', children })) }
