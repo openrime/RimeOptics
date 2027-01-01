@@ -72,15 +72,31 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     await page.locator('[data-testid="about-dialog"]').waitFor()
     await page.locator('[data-testid="about-dialog"]').getByRole('button', { name: '关闭', exact: true }).click()
     assert.equal(await page.locator('[data-testid="about-dialog"]').count(), 0)
-    await page.locator('.inspector-switcher').getByRole('button', { name: 'AI 协同', exact: true }).click()
-    await page.locator('[data-agent-dock="ready"]').waitFor()
+    // Right panel exclusively hosts AI collaboration dock; left panel multiplexes Project Explorer and Inspector properties
+    assert.equal(await page.locator('.inspector .inspector-switcher').count(), 0)
+    await page.locator('.inspector [data-agent-dock="ready"]').waitFor()
     await page.getByLabel('模型接口类型 (BYOK)').selectOption('ollama')
     await page.getByRole('button', { name: '保存模型配置', exact: true }).click()
     await page.locator('.agent-provider-pill.ready').filter({ hasText: 'Ollama' }).waitFor()
-    await page.locator('.inspector-switcher').getByRole('button', { name: '属性', exact: true }).click()
-    assert.equal(await page.locator('[data-agent-dock="ready"]').count(), 0)
 
-    // Verify background Agent simulation & analysis events still synchronize the central Design views while AgentDockPanel is unmounted on "属性"
+    const leftSwitcher = page.locator('.project-panel .inspector-switcher')
+    assert.equal(await leftSwitcher.getByRole('button', { name: '项目资源管理器', exact: true }).getAttribute('aria-pressed'), 'true')
+    assert.equal(await leftSwitcher.getByRole('button', { name: '属性', exact: true }).getAttribute('aria-pressed'), 'false')
+    assert.equal(await page.locator('.project-panel .tree').isVisible(), true)
+    assert.equal(await page.locator('.project-panel .inspector-content').count(), 0)
+
+    await leftSwitcher.getByRole('button', { name: '属性', exact: true }).click()
+    assert.equal(await leftSwitcher.getByRole('button', { name: '属性', exact: true }).getAttribute('aria-pressed'), 'true')
+    assert.equal(await page.locator('.project-panel .tree').count(), 0)
+    await page.locator('.project-panel .inspector-content').getByText('项目概览', { exact: true }).waitFor()
+    await page.locator('.project-panel .inspector-content').getByText('保留原生数据', { exact: true }).waitFor()
+    assert.equal(await page.locator('.inspector [data-agent-dock="ready"]').isVisible(), true)
+
+    await leftSwitcher.getByRole('button', { name: '项目资源管理器', exact: true }).click()
+    await page.locator('.project-panel .tree').waitFor()
+    assert.equal(await page.locator('.project-panel .inspector-content').count(), 0)
+
+    // Verify background Agent simulation & analysis events synchronize the central Design views
     const bgTaskId = '44444444-4444-4444-8444-444444444444'
     const bgAnalysisId = '55555555-5555-4555-8555-555555555555'
     await app.evaluate(({ BrowserWindow }, ids) => {

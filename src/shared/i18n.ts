@@ -484,6 +484,7 @@ export const messages = {
   'declared.import': { 'zh-CN': '导入匹配文件…', en: 'Import matching file…' },
   'declared.imported': { 'zh-CN': '外部声明资源已校验并导入。', en: 'Declared external resource verified and imported.' },
   'science.runConfiguration': { 'zh-CN': '运行构型', en: 'Run configuration' },
+  'tree.tabExplorer': { 'zh-CN': '项目资源管理器', en: 'Project Explorer' },
   'inspector.tabProps': { 'zh-CN': '属性', en: 'Inspector' },
   'inspector.tabAgent': { 'zh-CN': 'AI 协同', en: 'AI Agent' },
   'agent.title': { 'zh-CN': 'AI 智能体协同上下文', en: 'AI Agent collaboration context' },

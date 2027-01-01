@@ -36,11 +36,20 @@ describe('workspace shell layout', () => {
     expect(en).toContain('>Native components</button>')
     expect(en).toContain('>Optical path</button>')
     expect(en).toContain('>Analysis</button>')
-    // Action menu has exactly one Undo and one Redo button (no duplicates), plus AI Agent dock tab.
+    // Action menu has exactly one Undo and one Redo button (no duplicates).
+    // Left project-panel multiplexes Project Explorer & Inspector; right panel is dedicated exclusively to AI Agent.
     expect((zh.match(/>撤销<\/button>/g) ?? []).length).toBe(1)
     expect((zh.match(/>重做<\/button>/g) ?? []).length).toBe(1)
-    expect(zh).toContain('>AI 协同</button>')
-    expect(en).toContain('>AI Agent</button>')
+    expect(zh).toMatch(/class="project-panel panel"[\s\S]*aria-pressed="true">项目资源管理器<\/button>/)
+    expect(zh).toMatch(/class="project-panel panel"[\s\S]*aria-pressed="false">属性<\/button>/)
+    expect(en).toMatch(/class="project-panel panel"[\s\S]*aria-pressed="true">Project Explorer<\/button>/)
+    expect(en).toMatch(/class="project-panel panel"[\s\S]*aria-pressed="false">Inspector<\/button>/)
+    expect(zh).toMatch(/<aside class="inspector panel"><div class="panel-heading"><span>AI 协同<\/span>/)
+    expect(en).toMatch(/<aside class="inspector panel"><div class="panel-heading"><span>AI Agent<\/span>/)
+    expect(zh).toContain('data-agent-dock="ready"')
+    expect(en).toContain('data-agent-dock="ready"')
+    expect(zh).not.toContain('>AI 协同</button>')
+    expect(en).not.toContain('>AI Agent</button>')
     expect(zh).toContain('class="status-version-btn"')
     expect(en).toContain('class="status-version-btn"')
   })

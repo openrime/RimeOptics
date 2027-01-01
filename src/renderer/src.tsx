@@ -50,7 +50,7 @@ export function WorkspaceApp() {
   const [project, setProject] = useState<ProjectSnapshot | null>(null)
   const [tab, setTab] = useState('workspace')
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('components')
-  const [inspectorTab, setInspectorTab] = useState<'props' | 'agent'>('props')
+  const [projectPanelTab, setProjectPanelTab] = useState<'explorer' | 'props'>('explorer')
   const pendingNotice = useRef<string | null>(null)
 
   const [selected, setSelected] = useState('')
@@ -446,39 +446,104 @@ export function WorkspaceApp() {
 
       <main className="workbench">
         <aside className="project-panel panel">
-          <div className="panel-heading">
-            <span>{t('tree.title')}</span>
-            <button className="tree-add" aria-label={t('action.new')} disabled={busy} onClick={() => openNewWizard('templates')}>＋</button>
-          </div>
-          <div className="tree-root"><strong>{project?.name ?? t('tree.project')}</strong></div>
-          <div className="tree-caption">{t('tree.design')}</div>
-          <ul className="tree">
-            {!doc ? (
-              <li><span className="tree-empty">{t('tree.open')}</span></li>
+          <div className="panel-heading inspector-heading">
+            <div className="inspector-switcher">
+              <button type="button" aria-pressed={projectPanelTab === 'explorer'} onClick={() => setProjectPanelTab('explorer')}>{t('tree.tabExplorer')}</button>
+              <button type="button" aria-pressed={projectPanelTab === 'props'} onClick={() => setProjectPanelTab('props')}>{t('inspector.tabProps')}</button>
+            </div>
+            {projectPanelTab === 'explorer' ? (
+              <button type="button" className="tree-add" aria-label={t('action.new')} disabled={busy} onClick={() => openNewWizard('templates')}>＋</button>
             ) : (
-              <>
-                <li>
-                  <button className="tree-section" onClick={() => setSelected('components')}>{t('tree.components')} <small>{doc.components?.length ?? 0}</small></button>
-                  {(doc.components ?? []).slice(0, 100).map((component: any) => (
-                    <button className="tree-node" key={component.instance_id} aria-pressed={selected === component.instance_id} onClick={() => setSelected(component.instance_id)}>
-                      <span>◉</span>{component.instance_id}<small>{component.optical_model_id ?? (component.source_model ? t('tree.source') : t('tree.component'))}</small>
-                    </button>
-                  ))}
-                </li>
-                <li><button className="tree-section" onClick={() => setSelected('optical_models')}>{t('tree.models')} <small>{doc.optical_models?.length ?? 0}</small></button></li>
-                <li>
-                  <button className="tree-section" onClick={() => setSelected('observations')}>{t('tree.observations')} <small>{doc.observations?.length ?? 0}</small></button>
-                  {(doc.observations ?? []).slice(0, 60).map((observation: any) => (
-                    <button className="tree-node" key={observation.observation_id} aria-pressed={selected === observation.observation_id} onClick={() => setSelected(observation.observation_id)}>
-                      <span>◎</span>{observation.observation_id}
-                    </button>
-                  ))}
-                </li>
-                <li><button className="tree-section" onClick={() => setSelected('configurations')}>{t('tree.configurations')} <small>{doc.configurations?.length ?? 0}</small></button></li>
-                <li><button className="tree-section" onClick={() => setTab('tasks')}>{t('tree.latest')} <small>{result ? t('tree.available') : '—'}</small></button></li>
-              </>
+              <span className="inspector-hint">{selected ? t('inspector.selected') : t('inspector.project')}</span>
             )}
-          </ul>
+          </div>
+          {projectPanelTab === 'explorer' ? (
+            <>
+              <div className="tree-root"><strong>{project?.name ?? t('tree.project')}</strong></div>
+              <div className="tree-caption">{t('tree.design')}</div>
+              <ul className="tree">
+                {!doc ? (
+                  <li><span className="tree-empty">{t('tree.open')}</span></li>
+                ) : (
+                  <>
+                    <li>
+                      <button className="tree-section" onClick={() => setSelected('components')}>{t('tree.components')} <small>{doc.components?.length ?? 0}</small></button>
+                      {(doc.components ?? []).slice(0, 100).map((component: any) => (
+                        <button className="tree-node" key={component.instance_id} aria-pressed={selected === component.instance_id} onClick={() => setSelected(component.instance_id)}>
+                          <span>◉</span>{component.instance_id}<small>{component.optical_model_id ?? (component.source_model ? t('tree.source') : t('tree.component'))}</small>
+                        </button>
+                      ))}
+                    </li>
+                    <li><button className="tree-section" onClick={() => setSelected('optical_models')}>{t('tree.models')} <small>{doc.optical_models?.length ?? 0}</small></button></li>
+                    <li>
+                      <button className="tree-section" onClick={() => setSelected('observations')}>{t('tree.observations')} <small>{doc.observations?.length ?? 0}</small></button>
+                      {(doc.observations ?? []).slice(0, 60).map((observation: any) => (
+                        <button className="tree-node" key={observation.observation_id} aria-pressed={selected === observation.observation_id} onClick={() => setSelected(observation.observation_id)}>
+                          <span>◎</span>{observation.observation_id}
+                        </button>
+                      ))}
+                    </li>
+                    <li><button className="tree-section" onClick={() => setSelected('configurations')}>{t('tree.configurations')} <small>{doc.configurations?.length ?? 0}</small></button></li>
+                    <li><button className="tree-section" onClick={() => setTab('tasks')}>{t('tree.latest')} <small>{result ? t('tree.available') : '—'}</small></button></li>
+                  </>
+                )}
+              </ul>
+            </>
+          ) : (
+            <div className="inspector-content">
+              {currentEntity ? (
+                <>
+                  <div className="inspector-object">
+                    <span className="object-symbol">{currentObservation ? '▣' : '◉'}</span>
+                    <div>
+                      <h2>{currentEntity.instance_id ?? currentEntity.observation_id}</h2>
+                      <small>{currentObservation ? t('inspector.observationName') : t('inspector.componentName')}</small>
+                    </div>
+                  </div>
+                  <div className="inspector-section-title">{t('inspector.placement')}</div>
+                  {(currentEntity.nominal_pose?.position_mm ?? currentEntity.pose?.position_mm ?? []).map((value: number, index: number) => (
+                    <div className="inspector-row" key={index}>
+                      <span>{t('inspector.position', { axis: ['X', 'Y', 'Z'][index] ?? String(index) })}</span>
+                      <strong>{Number.isFinite(value) ? `${value} mm` : t('common.unknown')}</strong>
+                    </div>
+                  ))}
+                  {currentModel && (
+                    <>
+                      <div className="inspector-section-title">{t('inspector.modelLink')}</div>
+                      <div className="inspector-row"><span>{t('inspector.model')}</span><strong>{currentModel.model_id}</strong></div>
+                      <div className="inspector-row"><span>{t('inspector.kind')}</span><strong>{currentModel.model?.model_kind ?? t('inspector.nativeModel')}</strong></div>
+                      <p className="inspector-callout">{t('inspector.modelHelp')}</p>
+                    </>
+                  )}
+                  {currentObservation?.aperture && (
+                    <>
+                      <div className="inspector-section-title">{t('inspector.observation')}</div>
+                      <div className="inspector-row"><span>{t('inspector.shape')}</span><strong>{currentObservation.aperture.shape ?? t('inspector.native')}</strong></div>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="inspector-object">
+                    <span className="object-symbol">◇</span>
+                    <div>
+                      <h2>{currentEntity ? selected : t(({ components: 'inspector.components', optical_models: 'inspector.models', observations: 'inspector.observations', configurations: 'model.configuration' } as const)[selected as 'components' | 'optical_models' | 'observations' | 'configurations'] ?? 'inspector.overview')}</h2>
+                      <small>{project ? t('inspector.summary') : t('app.noProject')}</small>
+                    </div>
+                  </div>
+                  <div className="inspector-section-title">{t('inspector.document')}</div>
+                  <div className="inspector-row"><span>{t('inspector.schema')}</span><strong>{doc?.project_schema_version ?? doc?.schema_version ?? '—'}</strong></div>
+                  <div className="inspector-row"><span>{t('inspector.components')}</span><strong>{doc?.components?.length ?? 0}</strong></div>
+                  <div className="inspector-row"><span>{t('inspector.models')}</span><strong>{doc?.optical_models?.length ?? 0}</strong></div>
+                  <div className="inspector-row"><span>{t('inspector.observations')}</span><strong>{doc?.observations?.length ?? 0}</strong></div>
+                </>
+              )}
+              <div className="inspector-preservation">
+                <strong>{t('inspector.preserved')}</strong>
+                <p>{t('inspector.preservationHelp')}</p>
+              </div>
+            </div>
+          )}
           <div className="project-panel-footer"><span className="runtime-dot" /> {t('tree.nativeVersion', { version: doc?.project_schema_version ?? doc?.schema_version ?? t('tree.noFile') })}</div>
         </aside>
 
@@ -528,7 +593,7 @@ export function WorkspaceApp() {
                 text={project?.text}
                 persistedState={resourceState}
                 onStateChange={setResourceState}
-                onPinResource={ref => { setPinnedResource(ref); setInspectorTab('agent') }}
+                onPinResource={ref => setPinnedResource(ref)}
                 pendingPreset={pendingPreset}
                 onPresetConsumed={() => setPendingPreset(null)}
               />
@@ -613,97 +678,35 @@ export function WorkspaceApp() {
         </section>
 
         <aside className="inspector panel">
-          <div className="panel-heading inspector-heading">
-            <div className="inspector-switcher">
-              <button type="button" aria-pressed={inspectorTab === 'props'} onClick={() => setInspectorTab('props')}>{t('inspector.tabProps')}</button>
-              <button type="button" aria-pressed={inspectorTab === 'agent'} onClick={() => setInspectorTab('agent')}>
-                {t('inspector.tabAgent')}{pinnedResource ? ' ●' : ''}
-              </button>
-            </div>
-            <span className="inspector-hint">{inspectorTab === 'agent' ? t('agent.readyBadge') : (selected ? t('inspector.selected') : t('inspector.project'))}</span>
+          <div className="panel-heading">
+            <span>{t('inspector.tabAgent')}{pinnedResource ? ' ●' : ''}</span>
+            <span className="inspector-hint">{t('agent.readyBadge')}</span>
           </div>
-
-          {inspectorTab === 'props' ? (
-            <div className="inspector-content">
-              {currentEntity ? (
-                <>
-                  <div className="inspector-object">
-                    <span className="object-symbol">{currentObservation ? '▣' : '◉'}</span>
-                    <div>
-                      <h2>{currentEntity.instance_id ?? currentEntity.observation_id}</h2>
-                      <small>{currentObservation ? t('inspector.observationName') : t('inspector.componentName')}</small>
-                    </div>
-                  </div>
-                  <div className="inspector-section-title">{t('inspector.placement')}</div>
-                  {(currentEntity.nominal_pose?.position_mm ?? currentEntity.pose?.position_mm ?? []).map((value: number, index: number) => (
-                    <div className="inspector-row" key={index}>
-                      <span>{t('inspector.position', { axis: ['X', 'Y', 'Z'][index] ?? String(index) })}</span>
-                      <strong>{Number.isFinite(value) ? `${value} mm` : t('common.unknown')}</strong>
-                    </div>
-                  ))}
-                  {currentModel && (
-                    <>
-                      <div className="inspector-section-title">{t('inspector.modelLink')}</div>
-                      <div className="inspector-row"><span>{t('inspector.model')}</span><strong>{currentModel.model_id}</strong></div>
-                      <div className="inspector-row"><span>{t('inspector.kind')}</span><strong>{currentModel.model?.model_kind ?? t('inspector.nativeModel')}</strong></div>
-                      <p className="inspector-callout">{t('inspector.modelHelp')}</p>
-                    </>
-                  )}
-                  {currentObservation?.aperture && (
-                    <>
-                      <div className="inspector-section-title">{t('inspector.observation')}</div>
-                      <div className="inspector-row"><span>{t('inspector.shape')}</span><strong>{currentObservation.aperture.shape ?? t('inspector.native')}</strong></div>
-                    </>
-                  )}
-                </>
-              ) : (
-                <>
-                  <div className="inspector-object">
-                    <span className="object-symbol">◇</span>
-                    <div>
-                      <h2>{currentEntity ? selected : t(({ components: 'inspector.components', optical_models: 'inspector.models', observations: 'inspector.observations', configurations: 'model.configuration' } as const)[selected as 'components' | 'optical_models' | 'observations' | 'configurations'] ?? 'inspector.overview')}</h2>
-                      <small>{project ? t('inspector.summary') : t('app.noProject')}</small>
-                    </div>
-                  </div>
-                  <div className="inspector-section-title">{t('inspector.document')}</div>
-                  <div className="inspector-row"><span>{t('inspector.schema')}</span><strong>{doc?.project_schema_version ?? doc?.schema_version ?? '—'}</strong></div>
-                  <div className="inspector-row"><span>{t('inspector.components')}</span><strong>{doc?.components?.length ?? 0}</strong></div>
-                  <div className="inspector-row"><span>{t('inspector.models')}</span><strong>{doc?.optical_models?.length ?? 0}</strong></div>
-                  <div className="inspector-row"><span>{t('inspector.observations')}</span><strong>{doc?.observations?.length ?? 0}</strong></div>
-                </>
-              )}
-              <div className="inspector-preservation">
-                <strong>{t('inspector.preserved')}</strong>
-                <p>{t('inspector.preservationHelp')}</p>
-              </div>
-            </div>
-          ) : (
-            <AgentDockPanel
-              bridge={bridge}
-              busy={busy}
-              projectName={project?.name ?? null}
-              agentContext={agentContext}
-              agentPromptText={agentPromptText}
-              persistedState={agentLiveState}
-              onStateChange={setAgentLiveState}
-              contextSyncedByHost={true}
-              streamManagedByHost={true}
-              onUnpinResource={() => setPinnedResource(null)}
-              onOpenBriefWizard={() => openNewWizard('brief')}
-              onMatchBrief={() => {
-                setPendingPreset({ kind: 'lenses', patch: briefToVisualCriteria(brief) })
-                setTab('resources')
-              }}
-              onCopyPrompt={() => {
-                if (navigator.clipboard?.writeText) {
-                  void navigator.clipboard.writeText(agentPromptText).then(() => log(t('agent.copied')), () => log(t('agent.copyFailed')))
-                } else {
-                  log(t('agent.copyFailed'))
-                }
-              }}
-              onLog={log}
-            />
-          )}
+          <AgentDockPanel
+            bridge={bridge}
+            busy={busy}
+            projectName={project?.name ?? null}
+            agentContext={agentContext}
+            agentPromptText={agentPromptText}
+            persistedState={agentLiveState}
+            onStateChange={setAgentLiveState}
+            contextSyncedByHost={true}
+            streamManagedByHost={true}
+            onUnpinResource={() => setPinnedResource(null)}
+            onOpenBriefWizard={() => openNewWizard('brief')}
+            onMatchBrief={() => {
+              setPendingPreset({ kind: 'lenses', patch: briefToVisualCriteria(brief) })
+              setTab('resources')
+            }}
+            onCopyPrompt={() => {
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(agentPromptText).then(() => log(t('agent.copied')), () => log(t('agent.copyFailed')))
+              } else {
+                log(t('agent.copyFailed'))
+              }
+            }}
+            onLog={log}
+          />
         </aside>
 
         <details className="log panel">
@@ -737,7 +740,6 @@ export function WorkspaceApp() {
         onSaveBriefToAgent={nextBrief => {
           setBrief(nextBrief)
           setWizardOpen(false)
-          setInspectorTab('agent')
         }}
         onJumpToResources={target => {
           setWizardOpen(false)
