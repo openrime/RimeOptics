@@ -24,6 +24,13 @@ covers:
   - src/main/engineering-suite.ts
   - src/shared/engineering-ledger.ts
   - src/shared/wave-aberration.ts
+  - src/main/design-tree.ts
+  - src/main/task-path.ts
+  - src/main/workspace.ts
+  - src/shared/design-tree.ts
+  - src/shared/p2-wave-field.ts
+  - src/shared/glb-solid-scene.ts
+  - scripts/bundle-offline-runtime.mjs
 ---
 # 系统架构设计
 
@@ -35,7 +42,7 @@ covers:
 
 已实现安全 Electron main/preload/renderer、原生 JSON 创建/打开/原字节保存、绝对 XYZ 位姿正逆校验编辑及真实 run。JSON 为权威，旁置 `.rimeoptics/tasks/<uuid>/` 保存输入、元数据、实际命令、日志和报告/产物散列；不是下文目录项目或完整 revision/environment 身份模型。成功项目操作清空当前计算；已实现受支持模型/设置编辑、Undo/Redo、真实科学图和目录级最近两个固定分析的持久比较（非通用历史浏览器）。固定结果保留身份，非当前任务明确历史状态。完整 revision/environment 模型仍未实现。
 
-开发运行时在 cwd/.runtime，发布布局在可执行文件旁 runtime，uv 在资源 tools 下。基础 Python 3.12、Engine 0.19.0/Kit 0.10.0 使用传递依赖散列锁、官方 PyPI wheel-only sync；`-I` 和继承配置清理隔离系统环境。缺 uv/锁或目录不可写报错，不回退系统 Python/userData；显式开发测试 fixture 为例外。catalog store 固定 runtime/catalog，自动检查/更新禁用，仅显式创建按需 sync；内容/release 和 CPython 补丁未锁定。候选环境、四包更新/回退仍未实现。
+开发运行时在 cwd/.runtime，发布布局在可执行文件旁 runtime，uv 在资源 tools 下。基础 Python 3.12、核心三包（Engine 0.19.0 / Kit 0.10.0 / Lens 0.4.0）与可选扩展包 `os-optics-lc 0.3.0` 使用传递依赖散列锁同步（`Engine.doctor()` 与 `RuntimeState` 仅强制要求核心三包，`os-optics-lc` 作为可选液晶盒物理推导扩展探测披露）；当安装包内置 `resources/offline-runtime/`（经 `scripts/bundle-offline-runtime.mjs` 打包的 `manifest.json`、wheelhouse、受管 Python 3.12 与种子 `catalog`）时，`Engine.setup()` 自动通过 `--no-index --find-links` 执行零联网离线初始化。`-I` 和继承配置清理隔离系统环境；缺 uv/锁或目录不可写报错，不回退系统 Python/userData。旁置 `.rimeoptics/tasks/<uuid>/` 与 `.rimeoptics/design-tree/<slug-hash>/`（`os-optics-kit node` 多方案分支设计树）统一经 `src/main/task-path.ts` 校验祖先无符号链接与 `realpath` 归属。
 
 用户要求继续全部设计功能，首个闭环不是停止点或产品完成；优化、Lens 等仍待实现，CODE V 约束已取消。已有 Windows 新运行时验证和原生桌面冒烟的证据、对话框测试桩及未覆盖边界见 [文档索引](README.md)。
 
@@ -158,7 +165,7 @@ Lens 代码、corpus、SQLite index 一起更新；标准 wheel 自带索引，�
 
 ## 7. 优化、分析与格式互操作
 
-固定布局优化接入 Kit 的 optimize spec v1，变量绑定 edit ops（模型字段可用 JSON pointer），支持 trf/slsqp、预算、验证与全历史。retained_dofs 不自动变成优化变量。MTF 只作为受支持约束；best-project 是搜索采样下的可行候选，会在验证前写出；RimeOptics 必须检查 reproduction 是否 REPRODUCED、验证是否完整和 dense 验证有效性/可行性，才能标“已验证”。文件存在或 CONVERGED 均不替代验证；失败/未验证候选可查看但醒目标记。研究批次接 Kit study，恢复需核对引擎、目录及 evaluator 身份。
+固定布局与通用多变量有界优化均接入 Kit 的 optimize spec v1，变量绑定 edit ops（模型字段可用 JSON pointer），支持 trf/slsqp、预算、验证与全历史。retained_dofs 不自动变成优化变量。MTF 只作为受支持约束；best-project 是搜索采样下的可行候选，会在验证前写出；RimeOptics 必须检查 reproduction 是否 REPRODUCED、验证是否完整和 dense 验证有效性/可行性，并在采纳（`adoptGenericOptimize`）前核对录制时 `bestCandidateSha256`、通过受核验 `input.json` + `request.json` 与 `result.json` 中已验证 `best.candidate` 参数向量在引擎内重放重建候选项目并断言 `assertEquivalent` 语义等价，再通过 `--pattern-dir` 下真实 `os-optics project check` 复核后方可写入当前项目。文件存在或 CONVERGED 均不替代验证；失败/未验证候选可查看但醒目标记。研究批次接 Kit study，多方案分支演进接入 `.rimeoptics/design-tree/<slug-hash>/` 下的 `os-optics-kit node`。
 
 分析复用 engine 已有 imaging、sensor-imaging、geometric-psf、wavefront 等入口。每个量携带有效性和收敛状态；普通射线/Gaussian 包络不表述为通用波动传播。查询已有 run 的某些分析会重新追迹，UI 必须作为新任务而非无成本读表。Spot/Ray Fan 展示需用可解释的数据适配，不虚构同名命令。
 

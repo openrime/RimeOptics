@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useI18n } from './i18n'
 import {
   layoutCalloutPositions,
@@ -72,6 +72,49 @@ export function PrototypeSectionCanvas({
   const presentCategories = [...new Set(model.polygons.map(p => p.category))]
   const { scaleMm: liveScaleMm, barPx: liveScalePx } = pickScaleBarForPixelsPerMm(scale * zoom)
   const yDimBase = H - (compact ? 32 : 42)
+  const PROTOTYPE_DRAG_THRESHOLD_PX = 3
+  const dragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    lastX: number
+    lastY: number
+    captured: boolean
+  } | null>(null)
+  const suppressClickRef = useRef(false)
+  const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearSuppressTimer = () => {
+    if (suppressTimerRef.current !== null) {
+      clearTimeout(suppressTimerRef.current)
+      suppressTimerRef.current = null
+    }
+  }
+
+  const finishDrag = (svg?: SVGSVGElement | null) => {
+    const active = dragRef.current
+    if (active) {
+      if (svg && active.captured) {
+        try {
+          if (svg.hasPointerCapture(active.pointerId)) svg.releasePointerCapture(active.pointerId)
+        } catch {}
+      }
+      dragRef.current = null
+      if (suppressClickRef.current) {
+        clearSuppressTimer()
+        suppressTimerRef.current = setTimeout(() => {
+          suppressClickRef.current = false
+          suppressTimerRef.current = null
+        }, 0)
+      }
+    }
+    if (svg) delete svg.dataset.dragging
+  }
+
+  useEffect(() => () => {
+    clearSuppressTimer()
+    dragRef.current = null
+  }, [])
 
   return (
     <div className={`prototype-layout-wrap${compact ? ' prototype-compact' : ''}`}>
@@ -79,42 +122,57 @@ export function PrototypeSectionCanvas({
         className="optics-svg prototype-layout-svg"
         viewBox={`0 0 ${W} ${H}`}
         aria-label={t('layout.modePrototype')}
+        onClickCapture={e => {
+          if (suppressClickRef.current) {
+            clearSuppressTimer()
+            suppressClickRef.current = false
+            e.stopPropagation()
+            e.preventDefault()
+          }
+        }}
         onPointerDown={e => {
           if (!onPanChange || e.button !== 0) return
-          const svg = e.currentTarget
-          try {
-            svg.setPointerCapture(e.pointerId)
-            svg.dataset.last = `${e.clientX},${e.clientY}`
-          } catch {
-            delete svg.dataset.last
+          finishDrag(e.currentTarget)
+          clearSuppressTimer()
+          suppressClickRef.current = false
+          dragRef.current = {
+            pointerId: e.pointerId,
+            startX: e.clientX,
+            startY: e.clientY,
+            lastX: e.clientX,
+            lastY: e.clientY,
+            captured: false,
           }
         }}
         onPointerMove={e => {
           if (!onPanChange) return
+          const drag = dragRef.current
           const svg = e.currentTarget
-          if (!svg.hasPointerCapture(e.pointerId)) return
-          const last = (svg.dataset.last ?? `${e.clientX},${e.clientY}`).split(',').map(Number)
-          const dx = e.clientX - last[0]!
-          const dy = e.clientY - last[1]!
+          if (!drag || drag.pointerId !== e.pointerId) return
+          if (e.pointerType === 'mouse' && e.buttons === 0) {
+            finishDrag(svg)
+            return
+          }
+          if (!drag.captured) {
+            if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < PROTOTYPE_DRAG_THRESHOLD_PX) return
+            try {
+              svg.setPointerCapture(e.pointerId)
+            } catch {}
+            drag.captured = true
+            suppressClickRef.current = true
+            svg.dataset.dragging = 'true'
+          }
+          const dx = e.clientX - drag.lastX
+          const dy = e.clientY - drag.lastY
+          drag.lastX = e.clientX
+          drag.lastY = e.clientY
           const cw = svg.clientWidth > 0 ? svg.clientWidth : W
           const ch = svg.clientHeight > 0 ? svg.clientHeight : H
           onPanChange(prev => [prev[0] + (dx * W) / cw, prev[1] + (dy * H) / ch])
-          svg.dataset.last = `${e.clientX},${e.clientY}`
         }}
-        onPointerUp={e => {
-          const svg = e.currentTarget
-          delete svg.dataset.last
-          try {
-            if (svg.hasPointerCapture(e.pointerId)) svg.releasePointerCapture(e.pointerId)
-          } catch {}
-        }}
-        onPointerCancel={e => {
-          const svg = e.currentTarget
-          delete svg.dataset.last
-          try {
-            if (svg.hasPointerCapture(e.pointerId)) svg.releasePointerCapture(e.pointerId)
-          } catch {}
-        }}
+        onPointerUp={e => finishDrag(e.currentTarget)}
+        onPointerCancel={e => finishDrag(e.currentTarget)}
+        onLostPointerCapture={e => finishDrag(e.currentTarget)}
       >
         <g transform={`translate(${W / 2 + pan[0]} ${H / 2 + pan[1]}) scale(${zoom}) translate(${-W / 2} ${-H / 2})`}>
           {/* Optical axis centerline */}
@@ -177,14 +235,23 @@ export function PrototypeSectionCanvas({
             </g>
           ))}
 
-          {/* Standard Aperture Stop T-jaw baffles */}
+          {/* Standard Aperture Stop T-jaw baffles (applying full stop pose tilt) */}
           {model.stops.map(s => {
-            const x = sx(s.zMm)
-            const yTopIn = sy(s.centerTMm + s.openingRadiusMm)
-            const yTopOut = sy(s.centerTMm + s.outerRadiusMm) - 4 / zoom
-            const yBotIn = sy(s.centerTMm - s.openingRadiusMm)
-            const yBotOut = sy(s.centerTMm - s.outerRadiusMm) + 4 / zoom
+            const uIn: [number, number] = [sx(s.upperInner[0]), sy(s.upperInner[1])]
+            const uOutBase: [number, number] = [sx(s.upperOuter[0]), sy(s.upperOuter[1])]
+            const lIn: [number, number] = [sx(s.lowerInner[0]), sy(s.lowerInner[1])]
+            const lOutBase: [number, number] = [sx(s.lowerOuter[0]), sy(s.lowerOuter[1])]
+            const uVec = [uOutBase[0] - uIn[0], uOutBase[1] - uIn[1]]
+            const uLen = Math.hypot(uVec[0], uVec[1]) || 1
+            const ux = uVec[0] / uLen, uy = uVec[1] / uLen
+            const ext = 4 / zoom
+            const uOut: [number, number] = [uOutBase[0] + ux * ext, uOutBase[1] + uy * ext]
+            const lVec = [lOutBase[0] - lIn[0], lOutBase[1] - lIn[1]]
+            const lLen = Math.hypot(lVec[0], lVec[1]) || 1
+            const lx = lVec[0] / lLen, ly = lVec[1] / lLen
+            const lOut: [number, number] = [lOutBase[0] + lx * ext, lOutBase[1] + ly * ext]
             const cap = 4.5 / zoom
+            const nx = -uy * cap, ny = ux * cap
             return (
               <g
                 key={s.id}
@@ -192,10 +259,10 @@ export function PrototypeSectionCanvas({
                 onClick={() => onSelect?.(s.componentId)}
               >
                 <title>{`${s.label} · Stop Ø ${(s.openingRadiusMm * 2).toFixed(2)} mm`}</title>
-                <line x1={x} y1={yTopOut} x2={x} y2={yTopIn} vectorEffect="non-scaling-stroke" />
-                <line x1={x - cap} y1={yTopIn} x2={x + cap} y2={yTopIn} vectorEffect="non-scaling-stroke" />
-                <line x1={x} y1={yBotIn} x2={x} y2={yBotOut} vectorEffect="non-scaling-stroke" />
-                <line x1={x - cap} y1={yBotIn} x2={x + cap} y2={yBotIn} vectorEffect="non-scaling-stroke" />
+                <line x1={uOut[0]} y1={uOut[1]} x2={uIn[0]} y2={uIn[1]} vectorEffect="non-scaling-stroke" />
+                <line x1={uIn[0] - nx} y1={uIn[1] - ny} x2={uIn[0] + nx} y2={uIn[1] + ny} vectorEffect="non-scaling-stroke" />
+                <line x1={lIn[0]} y1={lIn[1]} x2={lOut[0]} y2={lOut[1]} vectorEffect="non-scaling-stroke" />
+                <line x1={lIn[0] - nx} y1={lIn[1] - ny} x2={lIn[0] + nx} y2={lIn[1] + ny} vectorEffect="non-scaling-stroke" />
               </g>
             )
           })}
@@ -483,15 +550,12 @@ export function MultiConfigStackCanvas({
                 )
               })}
 
-              {m.stops.map(s => {
-                const x = sx(s.zMm)
-                return (
-                  <g key={s.id} className="prototype-stop">
-                    <line x1={x} y1={sy(s.centerTMm + s.outerRadiusMm)} x2={x} y2={sy(s.centerTMm + s.openingRadiusMm)} />
-                    <line x1={x} y1={sy(s.centerTMm - s.openingRadiusMm)} x2={x} y2={sy(s.centerTMm - s.outerRadiusMm)} />
-                  </g>
-                )
-              })}
+              {m.stops.map(s => (
+                <g key={s.id} className="prototype-stop">
+                  <line x1={sx(s.upperOuter[0])} y1={sy(s.upperOuter[1])} x2={sx(s.upperInner[0])} y2={sy(s.upperInner[1])} />
+                  <line x1={sx(s.lowerInner[0])} y1={sy(s.lowerInner[1])} x2={sx(s.lowerOuter[0])} y2={sy(s.lowerOuter[1])} />
+                </g>
+              ))}
 
               {m.observations.map(o => {
                 const x = sx(o.zMm)

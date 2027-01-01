@@ -158,7 +158,9 @@ export function SolidsAndDfxWorkbench({
             </tbody>
           </table>
 
-          {activeLedger.airGaps.length > 0 && (
+          {activeLedger.airGapsApplicable === false && activeLedger.airGapsReason ? (
+            <p className="source-note">{t('dfx.airGapsNotApplicable', { reason: activeLedger.airGapsReason })}</p>
+          ) : activeLedger.airGaps.length > 0 ? (
             <p className="source-note">
               {t('dfx.airGapsSummary', {
                 gaps: activeLedger.airGaps
@@ -166,7 +168,7 @@ export function SolidsAndDfxWorkbench({
                   .join(' · '),
               })}
             </p>
-          )}
+          ) : null}
         </>
       )}
 

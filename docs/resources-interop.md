@@ -11,11 +11,12 @@ covers:
   - src/renderer/resource-panel.tsx
   - src/renderer/resource-preview.tsx
   - src/shared/interop.ts
+  - src/renderer/interop-modulator-view.tsx
 ---
 
 ## Responsibility
 
-管理 RimeOptics 对应用私有运行时内离线镜头处方库（`os-optics-lens`）与可复现工程案例库（`os-optics-kit cases`）的只读发现、多维检索、含即时真比例 2D 光学剖面（`2D optical layout`）的安全暂存预览及带归属存证（`.notices.json`）的新项目落地，并提供带审计与损失日志的顺序处方导入（`.zmx` / `.seq` / `.len`）与受限子集导出（`zmx` / `manufacturing` / `tolerance-report`）。
+管理 RimeOptics 对应用私有运行时内离线镜头处方库（`os-optics-lens`，含最多 10 份处方并排对比 `compareLenses`）与可复现工程案例库（`os-optics-kit cases`）的只读发现、多维检索、含即时真比例 2D 光学剖面（`2D optical layout`）的安全暂存预览及带归属存证（`.notices.json`）的新项目落地，并提供带审计与损失日志的顺序处方及 CSV 表面表导入（`.zmx` / `.seq` / `.len` / `csv-surface-table/1` `.csv`）、受限子集导出（`zmx` / `manufacturing` / `tolerance-report`）、外部科学计算包联用目录（`os-optics interop list/show --json`）与空间光调制器档案目录（`os-optics-kit modulator profiles/profile`）。
 
 ## Boundary
 

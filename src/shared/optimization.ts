@@ -5,6 +5,21 @@ import {
   type GenericOptimizeConfig,
   type SweepSpecConfig,
 } from './engineering-ledger'
+import { validateDesignTreeRequest, type DesignTreeRequest } from './design-tree'
+
+export interface AssemblyPlanOptions {
+  beamHeightMm?: number
+  maxBoardSizeMm?: [number, number]
+  includePurchaseBom?: boolean
+  mechanicalCatalog?: Record<string, unknown>
+}
+
+export interface LinearNetworkOptions {
+  wavelengthNm?: number
+  observationId?: string
+  sourceId?: string
+  configuration?: string | null
+}
 
 export type StudyCandidate = { kind:'current' } | { kind:'adopted'; taskId:string }
 export type StudyRequest =
@@ -16,12 +31,16 @@ export type StudyRequest =
  | {kind:'sensitivityRun'; config:ToleranceSpecConfig}
  | {kind:'toleranceRun'; config:ToleranceSpecConfig}
  | {kind:'toleranceRead'; taskId:string}
+ | {kind:'toleranceIntervene'; toleranceTaskId?:string}
  | {kind:'dfxRun'; configuration?:string|null}
  | {kind:'sweepRun'; config:SweepSpecConfig}
  | {kind:'sweepRead'; taskId:string}
  | {kind:'genericOptimizeRun'; config:GenericOptimizeConfig}
  | {kind:'genericOptimizeRead'; taskId:string}
  | {kind:'genericOptimizeAdopt'; taskId:string}
+ | {kind:'nodeTree'; request:DesignTreeRequest}
+ | {kind:'assemblyPlanRun'; options?:AssemblyPlanOptions}
+ | {kind:'linearNetworkRun'; options?:LinearNetworkOptions}
 export type OptimizeRequest = StudyRequest
 export interface OptimizeReport { taskId:string; inputSha256:string; execution:'completed'|'failed'; exitCode:number|null; verified:boolean; candidateAvailable:boolean; result:any; error:string|null; cancelled?:boolean }
 export interface StudyReport { studyId:string; execution:'planned'|'completed'|'failed'; exitCode:number|null; summary:any; error:string|null }
@@ -52,6 +71,38 @@ export function validateOptimizeRequest(v:any):OptimizeRequest {
  if(v.kind==='genericOptimizeRun'){
   if(Object.keys(v).sort().join(',')!=='config,kind')throw new Error('Invalid optimization request.')
   return {kind:'genericOptimizeRun',config:validateGenericOptimizeConfig(v.config)}
+ }
+ if(v.kind==='toleranceIntervene'){
+  if(Object.keys(v).some(k=>k!=='kind'&&k!=='toleranceTaskId'))throw new Error('Invalid optimization request.')
+  if(v.toleranceTaskId!==undefined&&(typeof v.toleranceTaskId!=='string'||!/^[a-f0-9-]{36}$/.test(v.toleranceTaskId)))throw new Error('Invalid toleranceTaskId.')
+  return {kind:'toleranceIntervene',...(v.toleranceTaskId!==undefined?{toleranceTaskId:v.toleranceTaskId}:{})}
+ }
+ if(v.kind==='nodeTree'){
+  if(Object.keys(v).sort().join(',')!=='kind,request')throw new Error('Invalid optimization request.')
+  return {kind:'nodeTree',request:validateDesignTreeRequest(v.request)}
+ }
+ if(v.kind==='assemblyPlanRun'){
+  if(Object.keys(v).some(k=>k!=='kind'&&k!=='options'))throw new Error('Invalid optimization request.')
+  if(v.options!==undefined){
+   if(!v.options||typeof v.options!=='object'||Array.isArray(v.options)||Object.keys(v.options).some(k=>!['beamHeightMm','maxBoardSizeMm','includePurchaseBom','mechanicalCatalog'].includes(k)))throw new Error('Invalid assemblyPlanRun options.')
+   if(v.options.beamHeightMm!==undefined&&(typeof v.options.beamHeightMm!=='number'||!Number.isFinite(v.options.beamHeightMm)||v.options.beamHeightMm<=5||v.options.beamHeightMm>1000))throw new Error('Invalid beamHeightMm.')
+   if(v.options.maxBoardSizeMm!==undefined&&(!Array.isArray(v.options.maxBoardSizeMm)||v.options.maxBoardSizeMm.length!==2||v.options.maxBoardSizeMm.some((x:any)=>typeof x!=='number'||!Number.isFinite(x)||x<=10||x>10000)))throw new Error('Invalid maxBoardSizeMm.')
+   if(v.options.includePurchaseBom!==undefined&&typeof v.options.includePurchaseBom!=='boolean')throw new Error('Invalid includePurchaseBom.')
+   if(v.options.mechanicalCatalog!==undefined&&(!v.options.mechanicalCatalog||typeof v.options.mechanicalCatalog!=='object'||Array.isArray(v.options.mechanicalCatalog)||JSON.stringify(v.options.mechanicalCatalog).length>2*1024*1024))throw new Error('Invalid mechanicalCatalog JSON.')
+  }
+  return {kind:'assemblyPlanRun',...(v.options?{options:v.options}:{})}
+ }
+ if(v.kind==='linearNetworkRun'){
+  if(Object.keys(v).some(k=>k!=='kind'&&k!=='options'))throw new Error('Invalid optimization request.')
+  if(v.options!==undefined){
+   if(!v.options||typeof v.options!=='object'||Array.isArray(v.options)||Object.keys(v.options).some(k=>!['wavelengthNm','observationId','sourceId','configuration'].includes(k)))throw new Error('Invalid linearNetworkRun options.')
+   if(v.options.wavelengthNm!==undefined&&(typeof v.options.wavelengthNm!=='number'||!Number.isFinite(v.options.wavelengthNm)||v.options.wavelengthNm<100||v.options.wavelengthNm>20000))throw new Error('Invalid wavelengthNm.')
+   for(const sk of ['observationId','sourceId','configuration'] as const){
+    const sv=v.options[sk]
+    if(sv!==undefined&&sv!==null&&(typeof sv!=='string'||!sv.trim()||sv.length>128||/[\x00-\x1f/\\]/.test(sv)||sv.startsWith('-')))throw new Error(`Invalid ${sk}.`)
+   }
+  }
+  return {kind:'linearNetworkRun',...(v.options?{options:v.options}:{})}
  }
  const allowed=['load','run','read','adopt','studyCandidates','studyRun','studyStatus','studyAggregate']
  if(!allowed.includes(v.kind))throw new Error('Invalid optimization request.')

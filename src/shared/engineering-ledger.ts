@@ -46,6 +46,8 @@ export interface FirstPrinciplesLedger {
   elementCount: number
   elements: ElementPhysicalRow[]
   airGaps: AxialAirGapRow[]
+  airGapsApplicable?: boolean
+  airGapsReason?: string | null
   totals: {
     bareVolumeCm3: number
     blankVolumeCm3: number
@@ -339,6 +341,61 @@ export function integrateElementRevolutionVolumeMm3(
   }
 }
 
+type Vec3 = [number, number, number]
+type QuatWxyz = [number, number, number, number]
+
+function parsePoseVec3(v: unknown): Vec3 {
+  if (Array.isArray(v) && v.length === 3 && v.every(x => Number.isFinite(Number(x)))) {
+    return [Number(v[0]), Number(v[1]), Number(v[2])]
+  }
+  return [0, 0, 0]
+}
+
+function parsePoseQuat(v: unknown): QuatWxyz {
+  if (Array.isArray(v) && v.length === 4 && v.every(x => Number.isFinite(Number(x)))) {
+    const [w, x, y, z] = v.map(Number) as QuatWxyz
+    const n = Math.hypot(w, x, y, z)
+    if (n > 1e-12) return [w / n, x / n, y / n, z / n]
+  }
+  return [1, 0, 0, 0]
+}
+
+function multiplyPoseQuat(a: QuatWxyz, b: QuatWxyz): QuatWxyz {
+  const [aw, ax, ay, az] = a
+  const [bw, bx, by, bz] = b
+  return [
+    aw * bw - ax * bx - ay * by - az * bz,
+    aw * bx + ax * bw + ay * bz - az * by,
+    aw * by - ax * bz + ay * bw + az * bx,
+    aw * bz + ax * by - ay * bx + az * bw,
+  ]
+}
+
+function rotatePoseVec(q: QuatWxyz, v: Vec3): Vec3 {
+  const [w, x, y, z] = q
+  const [vx, vy, vz] = v
+  const tx = 2 * (y * vz - z * vy)
+  const ty = 2 * (z * vx - x * vz)
+  const tz = 2 * (x * vy - y * vx)
+  return [
+    vx + w * tx + (y * tz - z * ty),
+    vy + w * ty + (z * tx - x * tz),
+    vz + w * tz + (x * ty - y * tx),
+  ]
+}
+
+function addPoseVec(a: Vec3, b: Vec3): Vec3 {
+  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+function subPoseVec(a: Vec3, b: Vec3): Vec3 {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+function dotPoseVec(a: Vec3, b: Vec3): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 export function buildFirstPrinciplesLedger(
   docOrText: unknown,
   options?: { configurationId?: string | null; solidsReport?: any },
@@ -351,6 +408,8 @@ export function buildFirstPrinciplesLedger(
       elementCount: 0,
       elements: [],
       airGaps: [],
+      airGapsApplicable: true,
+      airGapsReason: null,
       totals: {
         bareVolumeCm3: 0,
         blankVolumeCm3: 0,
@@ -409,29 +468,39 @@ export function buildFirstPrinciplesLedger(
   }
 
   const elements: ElementPhysicalRow[] = []
-  const axialSpans: { id: string; zFrontWorld: number; zBackWorld: number }[] = []
+  const worldElementSpans: {
+    id: string
+    frontCenterWorld: Vec3
+    backCenterWorld: Vec3
+    axisWorld: Vec3
+    outerRadiusMm: number
+    reflective: boolean
+  }[] = []
 
   for (const comp of doc.components ?? []) {
     if (!comp || typeof comp.instance_id !== 'string' || !comp.optical_model_id) continue
     const topEntry = modelMap.get(comp.optical_model_id)
     if (!topEntry?.model) continue
-    const cPosZ = Number(comp.nominal_pose?.position_mm?.[2] ?? 0)
+    const cPos = parsePoseVec3(comp.nominal_pose?.position_mm)
+    const cQuat = parsePoseQuat(comp.nominal_pose?.quaternion_wxyz)
 
-    const seqUnits: { memberId: string | null; model: any; worldZOffset: number }[] = []
+    const seqUnits: { memberId: string | null; model: any; worldPos: Vec3; worldQuat: QuatWxyz }[] = []
     if (topEntry.model.model_kind === 'COMPOUND' && Array.isArray(topEntry.model.members)) {
       for (const mem of topEntry.model.members) {
         const child = typeof mem?.model_id === 'string' ? modelMap.get(mem.model_id) : null
         if (child?.model?.model_kind === 'SURFACE_SEQUENCE') {
-          const mPosZ = Number(mem.pose?.position_mm?.[2] ?? 0)
+          const mPos = parsePoseVec3(mem.pose?.position_mm)
+          const mQuat = parsePoseQuat(mem.pose?.quaternion_wxyz)
           seqUnits.push({
             memberId: typeof mem.member_id === 'string' ? mem.member_id : null,
             model: child.model,
-            worldZOffset: cPosZ + mPosZ,
+            worldPos: addPoseVec(cPos, rotatePoseVec(cQuat, mPos)),
+            worldQuat: multiplyPoseQuat(cQuat, mQuat),
           })
         }
       }
     } else if (topEntry.model.model_kind === 'SURFACE_SEQUENCE') {
-      seqUnits.push({ memberId: null, model: topEntry.model, worldZOffset: cPosZ })
+      seqUnits.push({ memberId: null, model: topEntry.model, worldPos: cPos, worldQuat: cQuat })
     }
 
     for (const unit of seqUnits) {
@@ -538,29 +607,90 @@ export function buildFirstPrinciplesLedger(
           cemented,
         })
 
-        axialSpans.push({
+        const frontWorld = addPoseVec(unit.worldPos, rotatePoseVec(unit.worldQuat, [0, 0, f.vertexZMm]))
+        const backWorld = addPoseVec(unit.worldPos, rotatePoseVec(unit.worldQuat, [0, 0, b.vertexZMm]))
+        const axisWorld = rotatePoseVec(unit.worldQuat, [0, 0, 1])
+        worldElementSpans.push({
           id: elemId,
-          zFrontWorld: unit.worldZOffset + Math.min(f.vertexZMm, b.vertexZMm),
-          zBackWorld: unit.worldZOffset + Math.max(f.vertexZMm, b.vertexZMm),
+          frontCenterWorld: frontWorld,
+          backCenterWorld: backWorld,
+          axisWorld,
+          outerRadiusMm: edgeR,
+          reflective: f.reflective || b.reflective,
         })
       }
     }
   }
 
-  axialSpans.sort((a, b) => a.zFrontWorld - b.zFrontWorld)
+  let airGapsApplicable = true
+  let airGapsReason: string | null = null
   const airGaps: AxialAirGapRow[] = []
-  for (let i = 0; i < axialSpans.length - 1; i++) {
-    const cur = axialSpans[i]!
-    const nxt = axialSpans[i + 1]!
-    const gap = nxt.zFrontWorld - cur.zBackWorld
-    // Skip zero-gap cemented interfaces
-    if (Math.abs(gap) < 1e-5) continue
-    airGaps.push({
-      fromElementId: cur.id,
-      toElementId: nxt.id,
-      axialCenterGapMm: Number(gap.toFixed(4)),
-      negativeGapWarning: gap < -1e-4,
-    })
+
+  if (worldElementSpans.length >= 2) {
+    // Determine common reference optical axis from the first element (preferring +Z orientation when collinear with Z)
+    let refAxis = worldElementSpans[0]!.axisWorld
+    if (Math.abs(refAxis[2]) > 0.999) {
+      refAxis = [0, 0, 1]
+    } else {
+      const len = Math.hypot(refAxis[0], refAxis[1], refAxis[2]) || 1
+      refAxis = [refAxis[0] / len, refAxis[1] / len, refAxis[2] / len]
+      if (refAxis[2] < -1e-6 || (Math.abs(refAxis[2]) <= 1e-6 && refAxis[0] < 0)) {
+        refAxis = [-refAxis[0], -refAxis[1], -refAxis[2]]
+      }
+    }
+    const refOrigin = worldElementSpans[0]!.frontCenterWorld
+    const COS_5_DEG = Math.cos((5 * Math.PI) / 180)
+
+    for (const sp of worldElementSpans) {
+      // Collinear (including 180-deg flipped lenses where dot = -1!) vs folded/tilted elements
+      if (Math.abs(dotPoseVec(sp.axisWorld, refAxis)) < COS_5_DEG || sp.reflective) {
+        airGapsApplicable = false
+        airGapsReason = 'Folded, reflective, or non-coaxial 3D element orientations; 1D shared-axis center air gaps are not applicable.'
+        break
+      }
+      const midWorld: Vec3 = [
+        0.5 * (sp.frontCenterWorld[0] + sp.backCenterWorld[0]),
+        0.5 * (sp.frontCenterWorld[1] + sp.backCenterWorld[1]),
+        0.5 * (sp.frontCenterWorld[2] + sp.backCenterWorld[2]),
+      ]
+      const rel = subPoseVec(midWorld, refOrigin)
+      const axial = dotPoseVec(rel, refAxis)
+      const perpX = rel[0] - axial * refAxis[0]
+      const perpY = rel[1] - axial * refAxis[1]
+      const perpZ = rel[2] - axial * refAxis[2]
+      const lateralOffset = Math.hypot(perpX, perpY, perpZ)
+      if (lateralOffset > Math.max(0.5, sp.outerRadiusMm * 0.5)) {
+        airGapsApplicable = false
+        airGapsReason = 'Elements do not share a common optical axis (significant lateral offset); 1D axial air gaps are not applicable.'
+        break
+      }
+    }
+
+    if (airGapsApplicable) {
+      const projected = worldElementSpans.map(sp => {
+        const sA = dotPoseVec(subPoseVec(sp.frontCenterWorld, refOrigin), refAxis)
+        const sB = dotPoseVec(subPoseVec(sp.backCenterWorld, refOrigin), refAxis)
+        return {
+          id: sp.id,
+          zFrontWorld: Math.min(sA, sB),
+          zBackWorld: Math.max(sA, sB),
+        }
+      })
+      projected.sort((a, b) => a.zFrontWorld - b.zFrontWorld || a.zBackWorld - b.zBackWorld)
+      for (let i = 0; i < projected.length - 1; i++) {
+        const cur = projected[i]!
+        const nxt = projected[i + 1]!
+        const gap = nxt.zFrontWorld - cur.zBackWorld
+        // Skip zero-gap cemented interfaces
+        if (Math.abs(gap) < 1e-5) continue
+        airGaps.push({
+          fromElementId: cur.id,
+          toElementId: nxt.id,
+          axialCenterGapMm: Number(gap.toFixed(4)),
+          negativeGapWarning: gap < -1e-4,
+        })
+      }
+    }
   }
 
   const bareVolumeCm3 = Number(elements.reduce((s, e) => s + e.bareVolumeCm3, 0).toFixed(5))
@@ -574,6 +704,8 @@ export function buildFirstPrinciplesLedger(
     elementCount: elements.length,
     elements,
     airGaps,
+    airGapsApplicable,
+    airGapsReason,
     totals: {
       bareVolumeCm3,
       blankVolumeCm3,

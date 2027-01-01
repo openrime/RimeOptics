@@ -22,7 +22,9 @@ import {
   discoverProjectTunableParameters,
 } from '../shared/engineering-ledger'
 import type { ProjectResult } from '../shared/contracts'
+import { validateDesignTreeRequest } from '../shared/design-tree'
 import { execute, runtimeEnvironment } from './engine'
+import type { DesignTreeService } from './design-tree'
 import type { EngineeringSuiteService } from './engineering-suite'
 import type { Interop } from './interop'
 import { planModelEdit } from './model-editor'
@@ -43,6 +45,7 @@ export interface OpticalToolHost {
   readonly optimization: Optimization
   readonly tolerance?: ToleranceService
   readonly engineering?: EngineeringSuiteService
+  readonly designTree?: DesignTreeService
   getBinding(): ExternalStateBinding | undefined
   getSignal?(): AbortSignal | undefined
   onRuntimePrepared?(): Promise<void> | void
@@ -83,6 +86,10 @@ function failResult(message: string, data?: unknown): DurableToolExecution {
 
 function sameBinding(a: ExternalStateBinding | undefined, b: ExternalStateBinding | undefined): boolean {
   return a?.scopeId === b?.scopeId && a?.version === b?.version
+}
+
+function sha256(data: Buffer | string): string {
+  return createHash('sha256').update(data).digest('hex')
 }
 
 function parseCallArgs(raw: string): Record<string, unknown> | null {
@@ -561,6 +568,7 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
       : 'Apply Engine-validated optical system design to workspace'
     const suggested = sanitizeSuggestedFilename(args?.suggestedFilename, 'optical-design.json')
     const hasZmx = typeof args?.zmxPrescription === 'string' && args.zmxPrescription.trim().length > 0
+    const hasCsv = typeof args?.csvPrescription === 'string' && args.csvPrescription.trim().length > 0
     const hasEdits = Array.isArray(args?.kitEdits) && args!.kitEdits.length > 0
     const hasJson = args?.projectJson !== undefined && args?.projectJson !== null
     let warning: string | undefined
@@ -568,9 +576,12 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
     if (hasZmx) {
       const surfMatches = String(args!.zmxPrescription).match(/^\s*SURF\s+\d+/gm)
       afterDesc = `Sequential prescription (${surfMatches?.length ?? '?'} SURF blocks → opensci.project 2.0)`
+    } else if (hasCsv) {
+      const csvRows = String(args!.csvPrescription).split(/\r?\n/).filter(l => l.trim() && !l.trim().startsWith('#'))
+      afterDesc = `CSV surface-table/1 prescription (${Math.max(0, csvRows.length - 1)} surface rows → opensci.project 2.0)`
     } else if (hasEdits) {
       afterDesc = `${(args!.kitEdits as unknown[]).length} atomic os-optics-kit edit operation(s)`
-      if (!store.loaded) warning = 'kitEdits requires an already-open project; use zmxPrescription or load_library_resource_to_workspace when starting without an open project.'
+      if (!store.loaded) warning = 'kitEdits requires an already-open project; use zmxPrescription, csvPrescription, or load_library_resource_to_workspace when starting without an open project.'
     } else if (hasJson) {
       try {
         const parsed = typeof args!.projectJson === 'string' ? JSON.parse(args!.projectJson) : args!.projectJson
@@ -579,7 +590,7 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
         warning = 'projectJson is not valid JSON.'
       }
     } else {
-      warning = 'Provide zmxPrescription, kitEdits, or projectJson.'
+      warning = 'Provide zmxPrescription, csvPrescription, kitEdits, or projectJson.'
     }
     const fields: AgentProposalFieldDiff[] = [
       {
@@ -609,6 +620,23 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
         ? 'Verified by real os-optics project check before commit; preserves .backup-<uuid> and Ctrl+Z Undo history, and immediately updates the left Project Explorer and Native Components.'
         : 'Verified by real os-optics project check before prompting for a new .json destination, then opens directly into the left Project Explorer and Native Components.',
       ...(warning ? { warning } : {}),
+    }
+  }
+
+  if (toolName === 'checkout_design_tree_node') {
+    const ref = typeof args?.ref === 'string' && args.ref.trim() ? args.ref.trim() : '?'
+    return {
+      kind: 'checkout_design_node',
+      toolName,
+      summary: `Check out design-tree node ${ref} into active workspace project`,
+      fields: [
+        {
+          label: 'Target workspace project',
+          before: store.loaded ? `${store.snapshot().name} (${summarizeProjectCounts(currentDoc)})` : '(no open project)',
+          after: `Node ${ref} (verified via os-optics project check, reversible with Ctrl+Z)`,
+        },
+      ],
+      ...(!store.loaded ? { warning: 'Open a project first before checking out a design-tree node.' } : {}),
     }
   }
 
@@ -836,6 +864,63 @@ export function createOpticalApprovalGate(host: OpticalToolHost): ApprovalGate {
           proposal = {
             ...proposal,
             warning: proposal.warning ? `${proposal.warning}\n${refusalMsg}` : refusalMsg,
+          }
+        }
+      }
+      if (name === 'apply_native_project_design' && typeof args?.csvPrescription === 'string' && args.csvPrescription.trim()) {
+        const stageDir = await createInteropStageDir(host)
+        try {
+          const csvBytes = Buffer.from(args.csvPrescription, 'utf8')
+          const compiled = await host.interop.compileCsvPrescriptionToDirectory(csvBytes, 'agent-prescription.csv', stageDir, host.getSignal?.())
+          const compiledDoc = JSON.parse(await readFile(compiled.projectPath, 'utf8'))
+          proposal = {
+            ...proposal,
+            fields: [
+              ...proposal.fields,
+              {
+                label: 'CSV surface-table/1 audit',
+                before: 'csvPrescription source',
+                after: `IMPORTED (${summarizeProjectCounts(compiledDoc)} · project_hash ${String(compiled.audit.project_hash ?? '').slice(0, 12)}…)`,
+              },
+            ],
+            auditDetails: JSON.stringify(compiled.audit, null, 2),
+          }
+        } catch (e) {
+          const refusalMsg = e instanceof Error ? e.message : 'CSV prescription audit refused.'
+          proposal = {
+            ...proposal,
+            warning: proposal.warning ? `${proposal.warning}\n${refusalMsg}` : refusalMsg,
+          }
+        } finally {
+          await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      if (name === 'checkout_design_tree_node' && typeof args?.ref === 'string' && args.ref.trim() && host.designTree && host.workspace.store.loaded) {
+        try {
+          const prevDoc = JSON.parse(host.workspace.store.snapshot().text)
+          const preview = await host.designTree.previewCheckout(args.ref.trim(), host.getSignal?.())
+          proposal = {
+            kind: 'checkout_design_node',
+            toolName: name,
+            summary: `Check out verified design-tree node ${preview.ref}`,
+            fields: [
+              {
+                label: 'Active project topology',
+                before: summarizeProjectCounts(prevDoc),
+                after: summarizeProjectCounts(preview.candidateDoc),
+              },
+              {
+                label: 'Engine project_hash',
+                before: sha256(host.workspace.store.bytes()).slice(0, 16),
+                after: preview.projectHash.slice(0, 16),
+              },
+            ],
+            scopeNote: 'Verified by real os-optics project check; creates .backup-<uuid> and preserves Ctrl+Z Undo.',
+          }
+        } catch (e) {
+          proposal = {
+            ...proposal,
+            warning: e instanceof Error ? e.message : 'Design-tree node preview failed.',
           }
         }
       }
@@ -1351,14 +1436,15 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const analyzeSimulationTool: DurableAgentTool = {
     name: 'analyze_simulation',
-    description: 'Run an explicit os-optics / os-optics-kit scientific analysis on a completed run taskId in this session: describe, power-budget, targets, readings, rays, wavefront, sensor-imaging (MTF, Distortion & 2D Grid Distortion, Relative Illumination), chromatic-aberration (Longitudinal CA & Lateral CA), imaging (Diffraction 2D PSF, Strehl ratio, Diffraction vs Diffraction-Limited MTF, Encircled Energy), ray-fans (Tangential & Sagittal Transverse Ray & Wavefront OPD Aberration Fans), or ghosts (Double-Reflection Ghost Focus & Irradiance Hazard Ledger).',
+    description: 'Run an explicit os-optics / os-optics-kit scientific analysis on a completed run taskId in this session: describe, power-budget, targets, readings, rays, wavefront, sensor-imaging (MTF, Distortion & 2D Grid Distortion, Relative Illumination), chromatic-aberration (Longitudinal CA & Lateral CA), imaging (Diffraction 2D PSF, Strehl ratio, Diffraction vs Diffraction-Limited MTF, Encircled Energy), through-focus-imaging (Through-Focus Diffraction MTF & Strehl curves), field-aberrations (Tangential/Sagittal Field Curvature, Astigmatism & F-Tanθ Distortion), focal-field (High-NA Vector Diffraction Focal Field |E|² XY/XZ, FWHM & longitudinal Ez fraction), image-simulate (2D PSF Synthetic Test-Chart Image Convolution), ray-fans (Tangential & Sagittal Transverse Ray & Wavefront OPD Aberration Fans), ghosts (Double-Reflection Ghost Focus & Irradiance Hazard Ledger), or handoff (External Beam Handoff).',
     parameters: {
       type: 'object',
       properties: {
         taskId: { type: 'string', description: 'UUID of a run_simulation task executed in this session.' },
-        kind: { type: 'string', enum: ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'] },
+        kind: { type: 'string', enum: ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'through-focus-imaging', 'field-aberrations', 'focal-field', 'image-simulate', 'ray-fans', 'ghosts', 'handoff'] },
         configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration runs.' },
-        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging, chromatic-aberration, imaging, ray-fans, ghosts; optional for rays).' },
+        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging, chromatic-aberration, imaging, through-focus-imaging, field-aberrations, image-simulate, ray-fans, ghosts; optional for rays, focal-field HANDOFF_BEAMS, and handoff).' },
+        element: { type: 'string', description: 'Optional component instance_id when kind="handoff" (mutually exclusive with monitor).' },
         path: { type: 'string', description: 'Optical path ID from optical_scene (required for wavefront; optional for rays and ray-fans).' },
         crossing: { type: 'integer', description: 'Optional crossing index 0..100 for rays/wavefront.' },
         wavelength: { type: 'number', description: 'Reference wavelength in nm for quick sensor-imaging or chromatic-aberration (100..20000).' },
@@ -1373,6 +1459,18 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         chromatic: {
           type: 'object',
           description: 'Full chromatic-aberration request: { wavelengths_nm, reference_wavelength_nm, fields }.',
+        },
+        throughFocus: {
+          type: 'object',
+          description: 'Optional through-focus-imaging request: { focusOffsetsMm?: number[] }.',
+        },
+        focalField: {
+          type: 'object',
+          description: 'Optional high-NA vector focal-field request: { wavelengthNm?, numericalAperture?, focalLengthMm?, illumination?: "UNIFORM"|"HANDOFF_BEAMS", polarization?: "UNPOLARIZED"|"LINEAR"|"CIRCULAR" }.',
+        },
+        imageSim: {
+          type: 'object',
+          description: 'Optional image-simulate request: { chartKind?: "siemens_star"|"usaf_bars"|"point_grid", sizePx?: number }.',
         },
       },
       required: ['taskId', 'kind'],
@@ -1743,6 +1841,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         summary: { type: 'string', description: 'Concise engineering summary shown on the user approval card.' },
         zmxPrescription: { type: 'string', description: 'Sequential .zmx (or .seq) prescription text to compile into opensci.project 2.0 under --unknown-glass refuse. Use verified public catalog glass names (e.g. N-BK7) or explicit model glass "GLAS ___BLANK 1 0 <nd> <vd>". Note: DIAM is semi-diameter (clear_radius_mm) and every curved surface must satisfy |1/CURV| >= element max semi-diameter unless MEMA is set.' },
         prescriptionFormat: { type: 'string', enum: ['zmx', 'seq'], description: 'Format of zmxPrescription (default "zmx").' },
+        csvPrescription: { type: 'string', description: 'Engine csv-surface-table/1 CSV text (columns: surface,radius,thickness,material,semi_diameter,stop,conic,a4..a18) imported via os-optics project import-prescription --format csv-surface-table/1 --glass-source catalog.' },
         kitEdits: {
           type: 'array',
           items: { type: 'object' },
@@ -1772,7 +1871,24 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
           candidateDoc = compiled.candidateDoc
           originEvidence = compiled.originEvidence
           auditWarningCount = compiled.warnings.length
+        } else if (typeof args.csvPrescription === 'string' && args.csvPrescription.trim()) {
+          const stageDir = await createInteropStageDir(host)
+          try {
+            const csvBytes = Buffer.from(args.csvPrescription, 'utf8')
+            const compiled = await host.interop.compileCsvPrescriptionToDirectory(csvBytes, 'agent-prescription.csv', stageDir, host.getSignal?.())
+            candidateDoc = JSON.parse(await readFile(compiled.projectPath, 'utf8'))
+            originEvidence = {
+              sourceName: 'agent-prescription.csv',
+              sourceSha256: sha256(csvBytes),
+              format: 'csv-surface-table/1',
+              audit: compiled.audit,
+              notice: 'Imported via Engine csv-surface-table/1 with catalog glass lookup.',
+            }
+          } finally {
+            await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+          }
         } else if (Array.isArray(args.kitEdits) && args.kitEdits.length > 0) {
+          const store = host.workspace.store
           if (!store.loaded) {
             return failResult('kitEdits requires an active open project. Use zmxPrescription or load_library_resource_to_workspace when no project is open.')
           }
@@ -1921,6 +2037,8 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         minimumMtf: { type: 'number', description: 'Acceptance lower bound 0..1 for worst-field MTF (default 0.45).' },
         enableCompensation: { type: 'boolean', description: 'Enable focus-shim refocus compensation stage (default true).' },
         focusShimMm: { type: 'number', description: 'Symmetric focus-shim travel +/- mm (default 0.2).' },
+        usePhysicalGroups: { type: 'boolean', description: 'Partition DOFs into physical error groups (2D isotropic radial decenter/tilt disks + shared channels).' },
+        runIntervention: { type: 'boolean', description: 'Also run error-group intervention attribution (--intervene / counterfactual reset) on the resulting tolerance study.' },
       },
     },
     annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
@@ -1951,11 +2069,21 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         if (typeof args.focusShimMm === 'number' && Number.isFinite(args.focusShimMm) && args.focusShimMm > 0 && args.focusShimMm <= 20) {
           cfg.compensation.focusShimBoundsMm = [-args.focusShimMm, args.focusShimMm]
         }
+        if (args.usePhysicalGroups === true) {
+          cfg.usePhysicalGroups = true
+        }
         const report = await host.operations.run('tolerance', () => host.tolerance!.runTolerance(cfg, text => host.onProgress(text), host.getSignal?.()))
         if (report.execution === 'failed' || report.error) {
           return failResult(report.error ?? 'Monte Carlo tolerance study failed.', { taskId: report.taskId })
         }
         host.onToleranceCompleted?.(report)
+        let interventionRows: unknown = undefined
+        if (args.runIntervention === true) {
+          const irep = await host.operations.run('tolerance:intervene', () =>
+            host.tolerance!.runIntervention(report.taskId, text => host.onProgress(text), host.getSignal?.()),
+          )
+          if (irep.execution === 'completed') interventionRows = irep.rows
+        }
         const asY = report.asBuilt ? `${report.asBuilt.passCount}/${report.requestedSamples} (${(report.asBuilt.passFraction * 100).toFixed(1)}%)` : 'n/a'
         const compY = report.compensated ? `${report.compensated.passCount}/${report.requestedSamples} (${(report.compensated.passFraction * 100).toFixed(1)}%)` : null
         return {
@@ -1976,6 +2104,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
               asBuilt: report.asBuilt ? { passCount: report.asBuilt.passCount, passFraction: report.asBuilt.passFraction, quantiles: report.asBuilt.quantiles } : null,
               compensated: report.compensated ? { passCount: report.compensated.passCount, passFraction: report.compensated.passFraction, quantiles: report.compensated.quantiles } : null,
               worstSamples: report.worstSamples ?? [],
+              ...(interventionRows !== undefined ? { interventionAttribution: interventionRows } : {}),
             }),
           },
           receipt: { operationId: report.taskId },
@@ -2168,12 +2297,190 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     },
   }
 
+  const compareLibraryLensesTool: DurableAgentTool = {
+    name: 'compare_library_lenses',
+    description: 'Compare 2..10 os-optics-lens prescriptions side-by-side via os-optics-lens compare, preserving comparability flags (comparable / differs_by) and UNCONFIRMED evidence boundaries.',
+    parameters: {
+      type: 'object',
+      properties: {
+        refs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '2..10 lens record_id or record_id@configuration_id references.',
+        },
+        fields: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of fact keys to compare.',
+        },
+      },
+      required: ['refs'],
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'parallel' },
+    async execute(args) {
+      try {
+        const refs = Array.isArray(args.refs) ? args.refs.map(String) : []
+        const fields = Array.isArray(args.fields) ? args.fields.map(String) : undefined
+        const ans = await host.interop.compareLenses(refs, fields, host.getSignal?.())
+        return okResult(`Compared ${refs.length} lens candidates; inspect row.comparable and row.differs_by before ranking.`, ans?.result ?? ans)
+      } catch (e) {
+        return failResult(formatToolError(e, 'Lens comparison failed.'))
+      }
+    },
+  }
+
+  const manageDesignTreeTool: DurableAgentTool = {
+    name: 'manage_design_tree',
+    description: 'Manage the per-project os-optics-kit node multi-branch design tree without mutating the active project JSON: status, commit (snapshots active project + latest run metrics), startSolution (creates a new solution branch), solutionStatus (active/chosen/abandoned), mark (milestone/delivery), diff (compare two nodes), or reproduce (re-verify a node). To check out a node into the active workspace project, call checkout_design_tree_node.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'commit', 'startSolution', 'solutionStatus', 'mark', 'diff', 'reproduce'] },
+        message: { type: 'string', description: 'Commit or mark message.' },
+        branch: { type: 'string', description: 'Optional solution branch for commit.' },
+        mark: { type: 'string', enum: ['milestone', 'delivery', 'none'], description: 'Optional mark when action="commit".' },
+        name: { type: 'string', description: 'Solution branch name for startSolution or solutionStatus.' },
+        fromRef: { type: 'string', description: 'Optional starting ref for startSolution (default HEAD).' },
+        title: { type: 'string', description: 'Optional title for startSolution.' },
+        status: { type: 'string', enum: ['active', 'abandoned', 'chosen'], description: 'Status for solutionStatus.' },
+        reason: { type: 'string', description: 'Required reason when status="abandoned".' },
+        ref: { type: 'string', description: 'Node ref for mark or reproduce.' },
+        markKind: { type: 'string', enum: ['milestone', 'delivery'], description: 'Mark kind when action="mark".' },
+        withdraw: { type: 'boolean', description: 'Withdraw mark when action="mark".' },
+        refA: { type: 'string', description: 'Left node ref for action="diff".' },
+        refB: { type: 'string', description: 'Right node ref for action="diff".' },
+      },
+      required: ['action'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      if (!store.loaded) return failResult('Open a native project first before using the design tree.')
+      if (!host.designTree) return failResult('Design tree service is unavailable.')
+      if (args.action === 'checkout') {
+        return failResult('Use checkout_design_tree_node (requires user approval) to check out a node into the active workspace.')
+      }
+      try {
+        const clean: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(args)) {
+          if (v !== undefined && v !== null && v !== '') clean[k] = v
+        }
+        const validated = validateDesignTreeRequest(clean)
+        const ans = await host.operations.run(`designTree:${validated.action}`, () =>
+          host.designTree!.handle(validated, text => host.onProgress(text), host.getSignal?.()),
+        )
+        return okResult(`Completed design-tree action '${validated.action}'.`, ans)
+      } catch (e) {
+        return failResult(formatToolError(e, 'Design tree command failed.'))
+      }
+    },
+  }
+
+  const checkoutDesignTreeNodeTool: DurableAgentTool = {
+    name: 'checkout_design_tree_node',
+    description: 'Check out a verified node or solution branch from the project os-optics-kit node design tree into the active RimeOptics workspace project (requires user approval; passes os-optics project check and preserves Ctrl+Z Undo).',
+    parameters: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Node ID, label, or solution branch ref to check out.' },
+      },
+      required: ['ref'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded) return failResult('Open a native project first.')
+      if (!host.designTree) return failResult('Design tree service is unavailable.')
+      const ref = typeof args.ref === 'string' ? args.ref.trim() : ''
+      if (!ref) return failResult('Provide a valid design-tree ref.')
+      try {
+        const project = await host.operations.run(
+          'designTree:checkout',
+          () => host.designTree!.checkoutToActiveProject(ref, text => host.onProgress(text), host.getSignal?.()),
+          false,
+        )
+        host.onProjectMutated({ status: 'ok', project, action: 'saved' })
+        let receipt: DurableToolExecution['receipt']
+        if (before) {
+          const after = host.getBinding()
+          if (!after) throw new Error('Project binding disappeared after design-tree checkout.')
+          receipt = { stateChange: { before, after } }
+        }
+        return {
+          result: {
+            success: true,
+            message: `Checked out design-tree ref '${ref}' into ${project.name}. Call run_simulation to synchronize Optical Path and Analysis views.`,
+            data: toJsonRecord({ ref, projectName: project.name }),
+          },
+          ...(receipt ? { receipt } : {}),
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(formatToolError(e, 'Design-tree checkout failed.'))
+      }
+    },
+  }
+
+  const inspectScientificInteropTool: DurableAgentTool = {
+    name: 'inspect_scientific_interop',
+    description: 'Query scientific computing interop & hardware capabilities: (1) mode="interop_catalog": os-optics interop list/show for external scientific tools (SciPy/SALib, prysm/POPPY, Finesse 3, TorchOptics, QuTiP/Perceval, GDSFactory, Meep, CadQuery); (2) mode="modulator_profiles": os-optics-kit modulator LCOS & DMD spatial light modulator profiles; (3) mode="linear_network": export active project as opensci-linear-optical-network/v1 complex transfer matrix T; (4) mode="assembly_plan": run os-optics assembly plan derive + BOM on active project.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['interop_catalog', 'modulator_profiles', 'linear_network', 'assembly_plan'] },
+        entryId: { type: 'string', description: 'Optional entry_id when mode="interop_catalog".' },
+        profileName: { type: 'string', description: 'Optional modulator profile name when mode="modulator_profiles".' },
+        wavelengthNm: { type: 'number', description: 'Optional wavelength filter/override in nm.' },
+        beamHeightMm: { type: 'number', description: 'Optional optical axis height in mm when mode="assembly_plan".' },
+      },
+      required: ['mode'],
+    },
+    annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      try {
+        if (args.mode === 'interop_catalog') {
+          const entryId = typeof args.entryId === 'string' && args.entryId.trim() ? args.entryId.trim() : undefined
+          const data = await host.interop.interopCatalog(entryId, host.getSignal?.())
+          return okResult(entryId ? `Loaded interop catalog entry '${entryId}'.` : 'Listed scientific interop catalog entries.', data)
+        }
+        if (args.mode === 'modulator_profiles') {
+          const prof = typeof args.profileName === 'string' && args.profileName.trim() ? args.profileName.trim() : undefined
+          const wl = typeof args.wavelengthNm === 'number' && Number.isFinite(args.wavelengthNm) ? args.wavelengthNm : undefined
+          const data = await host.interop.modulatorCatalog(prof, wl, host.getSignal?.())
+          return okResult(prof ? `Loaded spatial light modulator profile '${prof}'.` : 'Listed LCOS & DMD modulator profiles.', data)
+        }
+        if (!store.loaded) return failResult('Open a native project first for linear_network or assembly_plan.')
+        if (!host.engineering) return failResult('Engineering service is unavailable.')
+        if (args.mode === 'linear_network') {
+          const wl = typeof args.wavelengthNm === 'number' && Number.isFinite(args.wavelengthNm) ? args.wavelengthNm : undefined
+          const rep = await host.operations.run('optimization:linearNetworkRun', () =>
+            host.engineering!.exportLinearNetwork(wl !== undefined ? { wavelengthNm: wl } : {}, text => host.onProgress(text), host.getSignal?.()),
+          )
+          if (rep.execution === 'failed' || rep.error) return failResult(rep.error ?? 'Linear optical network export failed.')
+          return okResult('Exported opensci-linear-optical-network/v1 transfer matrix & modes.', rep)
+        }
+        if (args.mode === 'assembly_plan') {
+          const bh = typeof args.beamHeightMm === 'number' && Number.isFinite(args.beamHeightMm) ? args.beamHeightMm : undefined
+          const rep = await host.operations.run('optimization:assemblyPlanRun', () =>
+            host.engineering!.runAssemblyPlan(bh !== undefined ? { beamHeightMm: bh } : {}, text => host.onProgress(text), host.getSignal?.()),
+          )
+          if (rep.execution === 'failed' || rep.error) return failResult(rep.error ?? 'Optomechanical assembly plan derivation refused.')
+          return okResult('Derived optomechanical assembly plan and Design/Purchase BOM.', rep)
+        }
+        return failResult('Unsupported inspect_scientific_interop mode.')
+      } catch (e) {
+        return failResult(formatToolError(e, 'Scientific interop query failed.'))
+      }
+    },
+  }
+
   return [
     inspectProjectTool,
     inspectModelTool,
     consultOpticalSkillTool,
+    inspectScientificInteropTool,
     prepareRuntimeTool,
     searchLensTool,
+    compareLibraryLensesTool,
     inspectResourceTool,
     loadLibraryResourceTool,
     applyNativeDesignTool,
@@ -2185,6 +2492,8 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     runSensitivityTool,
     runToleranceTool,
     runOptimizationTool,
+    manageDesignTreeTool,
+    checkoutDesignTreeNodeTool,
     editPoseTool,
     editModelTool,
     adoptOptimizationTool,

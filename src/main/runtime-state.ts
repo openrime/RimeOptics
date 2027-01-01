@@ -18,13 +18,23 @@ export interface RuntimeManifest {
 interface ActivePointer { formatVersion: 1; envId: string; root: string; previous: EnvironmentPointer | null; switchedAt: string }
 
 const validEnvId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value)
-const packageNames = ['os-optics', 'os-optics-kit', 'os-optics-lens', 'os-optics-lc'] as const
+const requiredPackageNames = ['os-optics', 'os-optics-kit', 'os-optics-lens'] as const
+const optionalPackageNames = ['os-optics-lc'] as const
+
+function validVersionMap(versions: unknown): versions is Record<string, string> {
+  if (!versions || typeof versions !== 'object' || Array.isArray(versions)) return false
+  const rec = versions as Record<string, unknown>
+  return (
+    requiredPackageNames.every(name => typeof rec[name] === 'string' && rec[name].length > 0) &&
+    optionalPackageNames.every(name => rec[name] === undefined || (typeof rec[name] === 'string' && rec[name].length > 0))
+  )
+}
 
 function parseManifest(value: unknown, expectedId: string, expectedRoot: string): RuntimeManifest {
   const root = resolve(expectedRoot)
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid environment manifest.')
   const manifest = value as Partial<RuntimeManifest>
-  if (manifest.formatVersion !== 1 || manifest.envId !== expectedId || !validEnvId(manifest.envId) || typeof manifest.root !== 'string' || resolve(manifest.root) !== root || !['installed-not-activated', 'validated', 'failed', 'active'].includes(manifest.state as string) || typeof manifest.switchable !== 'boolean' || !manifest.versions || typeof manifest.versions !== 'object' || Array.isArray(manifest.versions) || !packageNames.every(name => typeof manifest.versions?.[name] === 'string')) throw new Error('Invalid environment manifest.')
+  if (manifest.formatVersion !== 1 || manifest.envId !== expectedId || !validEnvId(manifest.envId) || typeof manifest.root !== 'string' || resolve(manifest.root) !== root || !['installed-not-activated', 'validated', 'failed', 'active'].includes(manifest.state as string) || typeof manifest.switchable !== 'boolean' || !validVersionMap(manifest.versions)) throw new Error('Invalid environment manifest.')
   return manifest as RuntimeManifest
 }
 
@@ -92,7 +102,10 @@ export class RuntimeState {
       const bytes = await readFile(path)
       const report = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>
       const packages = report.packages as Record<string, string> | undefined
-      const versionsMatch = !!packages && ['os-optics', 'os-optics-kit', 'os-optics-lens', 'os-optics-lc'].every(name => packages[name] === manifest.versions[name])
+      const versionsMatch =
+        !!packages &&
+        requiredPackageNames.every(name => packages[name] === manifest.versions[name]) &&
+        optionalPackageNames.every(name => manifest.versions[name] === undefined || packages[name] === manifest.versions[name])
       return createHash('sha256').update(bytes).digest('hex') === manifest.validation.sha256 && report.passed === true && report.envId === manifest.envId && versionsMatch
     } catch { return false }
   }
@@ -118,7 +131,10 @@ export class RuntimeState {
         if (!reportStat.isFile() || reportStat.isSymbolicLink() || reportStat.size > 8 * 1024 * 1024) return false
         const bytes = readFileSync(reportPath), report = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>
         const packages = report.packages as Record<string, string> | undefined
-        const versionsMatch = !!packages && ['os-optics', 'os-optics-kit', 'os-optics-lens', 'os-optics-lc'].every(name => packages[name] === manifest.versions[name])
+        const versionsMatch =
+          !!packages &&
+          requiredPackageNames.every(name => packages[name] === manifest.versions[name]) &&
+          optionalPackageNames.every(name => manifest.versions[name] === undefined || packages[name] === manifest.versions[name])
         return createHash('sha256').update(bytes).digest('hex') === manifest.validation.sha256 && report.passed === true && report.envId === manifest.envId && versionsMatch
       })()
       if (manifest.envId !== value.envId || resolve(manifest.root) !== resolve(value.root) || !manifest.switchable || !reportMatches || !['validated', 'active'].includes(manifest.state)) throw new Error()
@@ -128,7 +144,7 @@ export class RuntimeState {
   async ensureDefaultManifest(versions: Record<string, string>): Promise<RuntimeManifest> {
     const path = join(this.baseRoot, 'manifest.json')
     try { return await this.manifest(this.baseRoot) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-    if (!['os-optics', 'os-optics-kit', 'os-optics-lens', 'os-optics-lc'].every(name => typeof versions[name] === 'string')) throw new Error('Current environment package identity is incomplete.')
+    if (!validVersionMap(versions)) throw new Error('Current environment package identity is incomplete.')
     const manifest: RuntimeManifest = { formatVersion: 1, envId: 'runtime-default', root: this.baseRoot, state: 'validated', switchable: true, versions, createdAt: new Date().toISOString(), validation: { passed: true, source: 'existing managed runtime; doctor and installed package identity checked' } }
     await writeAtomicJson(path, manifest)
     return manifest

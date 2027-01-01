@@ -51,6 +51,16 @@ export interface ToleranceCompensationSettings {
   observationId?: string
 }
 
+export type PhysicalGroupKind = 'shared' | 'radial' | 'surface_pv'
+
+export interface PhysicalToleranceGroup {
+  id: string
+  kind: PhysicalGroupKind
+  limit: number
+  distribution: { kind: 'uniform' } | { kind: 'normal'; truncateSigma: number }
+  channels: Record<string, string[]>
+}
+
 export interface ToleranceSpecConfig {
   mode: ToleranceMode
   tier: ToleranceTier
@@ -62,6 +72,36 @@ export interface ToleranceSpecConfig {
   mtf: SensorMtfToleranceSettings
   compensation: ToleranceCompensationSettings
   parameters: ToleranceParameterSpec[]
+  usePhysicalGroups?: boolean
+  physicalGroups?: PhysicalToleranceGroup[]
+}
+
+export interface ToleranceInterventionGroupRow {
+  groupId: string
+  label: string
+  members: string[]
+  baselinePassFraction: number | null
+  intervenedPassFraction: number | null
+  yieldGain: number | null
+  baselineMedian: number | null
+  intervenedMedian: number | null
+  meanImprovement: number | null
+  status: string
+}
+
+export interface ToleranceInterventionReport {
+  taskId: string
+  sourceToleranceTaskId: string
+  mode: ToleranceMode
+  inputSha256: string
+  execution: 'completed' | 'failed'
+  exitCode: number | null
+  error: string | null
+  metricId: string
+  metricLabel: string
+  unit: string
+  rows: ToleranceInterventionGroupRow[]
+  rawSummary: unknown
 }
 
 export interface ToleranceQuantiles {
@@ -338,6 +378,20 @@ export function buildDefaultToleranceConfig(
         scale: decBound,
         instanceId: compId,
       })
+      if (parameters.length < 24) {
+        parameters.push({
+          name: uniqueName(`dy_${compId}`),
+          label: `${compId} Decenter Δy`,
+          unit: 'mm',
+          kind: 'component_decenter_y',
+          enabled: true,
+          distribution: 'normal',
+          sigmaOrHalfWidth: Number((decBound / 2).toPrecision(3)),
+          bound: decBound,
+          scale: decBound,
+          instanceId: compId,
+        })
+      }
       const tiltBound = preset.tiltDeg
       parameters.push({
         name: uniqueName(`tilt_${compId}`),
@@ -386,6 +440,137 @@ export function buildDefaultToleranceConfig(
   }
 }
 
+export function buildDefaultPhysicalGroups(
+  parameters: readonly ToleranceParameterSpec[],
+): PhysicalToleranceGroup[] {
+  const active = parameters.filter(p => p.enabled)
+  const claimed = new Set<string>()
+  const groups: PhysicalToleranceGroup[] = []
+  const usedIds = new Set<string>()
+  const nextGroupId = (raw: string) => {
+    const base = sanitizeParamId(raw)
+    let cand = base
+    let n = 2
+    while (usedIds.has(cand)) {
+      const suf = `_${n++}`
+      cand = `${base.slice(0, Math.max(1, 64 - suf.length))}${suf}`
+    }
+    usedIds.add(cand)
+    return cand
+  }
+  const lawOf = (p: ToleranceParameterSpec): PhysicalToleranceGroup['distribution'] =>
+    p.distribution === 'uniform'
+      ? { kind: 'uniform' }
+      : {
+          kind: 'normal',
+          truncateSigma: Math.max(0.5, Number((p.bound / Math.max(1e-9, p.sigmaOrHalfWidth)).toFixed(4))),
+        }
+
+  // Pair 2D decenter (dx, dy) and 2D tilt (tx, ty) on the same component into isotropic radial disk groups
+  const byInstance = new Map<string, ToleranceParameterSpec[]>()
+  for (const p of active) {
+    if (p.instanceId) {
+      const list = byInstance.get(p.instanceId) ?? []
+      list.push(p)
+      byInstance.set(p.instanceId, list)
+    }
+  }
+  for (const [instId, list] of byInstance.entries()) {
+    const dx = list.find(p => p.kind === 'component_decenter_x' && !claimed.has(p.name))
+    const dy = list.find(p => p.kind === 'component_decenter_y' && !claimed.has(p.name))
+    if (dx && dy && dx.unit === dy.unit) {
+      claimed.add(dx.name)
+      claimed.add(dy.name)
+      groups.push({
+        id: nextGroupId(`rad_decenter_${instId}`),
+        kind: 'radial',
+        limit: Math.max(dx.bound, dy.bound),
+        distribution: lawOf(dx),
+        channels: { x: [dx.name], y: [dy.name] },
+      })
+    }
+    const tx = list.find(p => p.kind === 'component_tilt_x' && !claimed.has(p.name))
+    const ty = list.find(p => p.kind === 'component_tilt_y' && !claimed.has(p.name))
+    if (tx && ty && tx.unit === ty.unit) {
+      claimed.add(tx.name)
+      claimed.add(ty.name)
+      groups.push({
+        id: nextGroupId(`rad_tilt_${instId}`),
+        kind: 'radial',
+        limit: Math.max(tx.bound, ty.bound),
+        distribution: lawOf(tx),
+        channels: { x: [tx.name], y: [ty.name] },
+      })
+    }
+  }
+
+  // Remaining active parameters become explicit singleton shared groups to satisfy complete partition
+  for (const p of active) {
+    if (claimed.has(p.name)) continue
+    claimed.add(p.name)
+    groups.push({
+      id: nextGroupId(`grp_${p.name}`),
+      kind: 'shared',
+      limit: p.bound,
+      distribution: lawOf(p),
+      channels: { value: [p.name] },
+    })
+  }
+  return groups
+}
+
+export function resolvePhysicalGroupsPartition(
+  activeParams: readonly ToleranceParameterSpec[],
+  explicitGroups?: readonly PhysicalToleranceGroup[],
+): PhysicalToleranceGroup[] {
+  if (!explicitGroups || explicitGroups.length === 0) {
+    return buildDefaultPhysicalGroups(activeParams)
+  }
+  const activeMap = new Map(activeParams.map(p => [p.name, p]))
+  const claimed = new Set<string>()
+  const usedIds = new Set<string>()
+  const resolved: PhysicalToleranceGroup[] = []
+
+  for (const g of explicitGroups) {
+    const filteredChannels: Record<string, string[]> = {}
+    let valid = true
+    for (const [ch, names] of Object.entries(g.channels)) {
+      const kept = names.filter(n => activeMap.has(n) && !claimed.has(n))
+      if (kept.length === 0) {
+        valid = false
+        break
+      }
+      filteredChannels[ch] = kept
+    }
+    if (!valid) continue
+    for (const names of Object.values(filteredChannels)) {
+      for (const n of names) claimed.add(n)
+    }
+    usedIds.add(g.id)
+    resolved.push({ ...g, channels: filteredChannels })
+  }
+
+  for (const p of activeParams) {
+    if (claimed.has(p.name)) continue
+    claimed.add(p.name)
+    let gid = sanitizeParamId(`grp_${p.name}`)
+    let k = 2
+    while (usedIds.has(gid)) gid = `${sanitizeParamId(`grp_${p.name}`).slice(0, 58)}_${k++}`
+    usedIds.add(gid)
+    resolved.push({
+      id: gid,
+      kind: 'shared',
+      limit: p.bound,
+      distribution:
+        p.distribution === 'uniform'
+          ? { kind: 'uniform' }
+          : { kind: 'normal', truncateSigma: Math.max(0.5, Number((p.bound / Math.max(1e-9, p.sigmaOrHalfWidth)).toFixed(4))) },
+      channels: { value: [p.name] },
+    })
+  }
+  return resolved
+}
+
 export function compileKitToleranceSpec(
   config: ToleranceSpecConfig,
   kind: 'tolerance' | 'sensitivity',
@@ -395,6 +580,10 @@ export function compileKitToleranceSpec(
   if (activeParams.length === 0) {
     throw new Error('Enable at least one tolerance parameter.')
   }
+  const emitPhysicalGroups =
+    kind === 'tolerance' &&
+    (config.usePhysicalGroups === true || (Array.isArray(config.physicalGroups) && config.physicalGroups.length > 0))
+
   const parameters = activeParams.map(p => {
     const distribution = p.distribution === 'uniform'
       ? { kind: 'uniform', low: -p.bound, high: p.bound }
@@ -480,6 +669,14 @@ export function compileKitToleranceSpec(
         ops,
       }
     }
+    if (emitPhysicalGroups) {
+      return {
+        name: p.name,
+        unit: p.unit,
+        nominal,
+        ops,
+      }
+    }
     return {
       name: p.name,
       unit: p.unit,
@@ -504,6 +701,19 @@ export function compileKitToleranceSpec(
     samples: config.samples,
     ...(targetsList ? { targets: targetsList } : {}),
     parameters,
+  }
+  if (emitPhysicalGroups) {
+    const groups = resolvePhysicalGroupsPartition(activeParams, config.physicalGroups)
+    spec.physical_groups = groups.map(g => ({
+      id: g.id,
+      kind: g.kind,
+      limit: g.limit,
+      distribution:
+        g.distribution.kind === 'uniform'
+          ? { kind: 'uniform' }
+          : { kind: 'normal', truncate_sigma: g.distribution.truncateSigma },
+      channels: g.channels,
+    }))
   }
 
   const rawTargets: any[] = Array.isArray(doc?.targets) ? doc.targets : []
@@ -654,8 +864,11 @@ function isPlain(v: unknown): v is Record<string, unknown> {
 
 export function validateToleranceConfig(v: unknown): ToleranceSpecConfig {
   if (!isPlain(v)) throw new Error('Invalid tolerance study configuration.')
-  const allowedTop = new Set(['mode', 'tier', 'seed', 'samples', 'workers', 'verifySeed', 'targetId', 'mtf', 'compensation', 'parameters'])
+  const allowedTop = new Set(['mode', 'tier', 'seed', 'samples', 'workers', 'verifySeed', 'targetId', 'mtf', 'compensation', 'parameters', 'usePhysicalGroups', 'physicalGroups'])
   if (Object.keys(v).some(k => !allowedTop.has(k))) throw new Error('Unknown tolerance configuration key.')
+  if (v.usePhysicalGroups !== undefined && typeof v.usePhysicalGroups !== 'boolean') {
+    throw new Error('Invalid usePhysicalGroups flag.')
+  }
   if (!TOLERANCE_MODES.includes(v.mode as ToleranceMode)) throw new Error('Invalid tolerance evaluation mode.')
   if (!TOLERANCE_TIERS.includes(v.tier as ToleranceTier)) throw new Error('Invalid tolerance tier.')
   if (typeof v.seed !== 'number' || !Number.isInteger(v.seed) || v.seed < 1 || v.seed > 2147483647) throw new Error('Seed must be an integer 1..2147483647.')
@@ -774,6 +987,60 @@ export function validateToleranceConfig(v: unknown): ToleranceSpecConfig {
     throw new Error('Enable at least one tolerance parameter.')
   }
 
+  if (v.physicalGroups !== undefined) {
+    if (!Array.isArray(v.physicalGroups) || v.physicalGroups.length > 64) {
+      throw new Error('physicalGroups must be an array of at most 64 groups.')
+    }
+    const groupIds = new Set<string>()
+    const expectedChannels: Record<PhysicalGroupKind, readonly string[]> = {
+      shared: ['value'],
+      radial: ['x', 'y'],
+      surface_pv: ['quartic', 'astig_0', 'astig_45'],
+    }
+    for (const g of v.physicalGroups) {
+      if (!isPlain(g) || Object.keys(g).some(k => !['id', 'kind', 'limit', 'distribution', 'channels'].includes(k))) {
+        throw new Error('Invalid physical group schema.')
+      }
+      if (typeof g.id !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(g.id) || groupIds.has(g.id)) {
+        throw new Error(`Invalid or duplicate physical group id: ${String(g.id)}`)
+      }
+      groupIds.add(g.id)
+      if (g.kind !== 'shared' && g.kind !== 'radial' && g.kind !== 'surface_pv') {
+        throw new Error(`Invalid physical group kind: ${String(g.kind)}`)
+      }
+      if (typeof g.limit !== 'number' || !Number.isFinite(g.limit) || g.limit < 0 || g.limit > 1e5) {
+        throw new Error(`Invalid limit for physical group ${g.id}.`)
+      }
+      if (!isPlain(g.distribution)) throw new Error(`Invalid distribution for physical group ${g.id}.`)
+      if (g.distribution.kind === 'uniform') {
+        if (Object.keys(g.distribution).length !== 1) throw new Error('Uniform physical group distribution takes no extra keys.')
+      } else if (g.distribution.kind === 'normal') {
+        if (
+          Object.keys(g.distribution).some(k => k !== 'kind' && k !== 'truncateSigma') ||
+          typeof g.distribution.truncateSigma !== 'number' ||
+          !Number.isFinite(g.distribution.truncateSigma) ||
+          g.distribution.truncateSigma <= 0 ||
+          g.distribution.truncateSigma > 12
+        ) {
+          throw new Error(`Invalid truncateSigma for physical group ${g.id}.`)
+        }
+      } else {
+        throw new Error(`Invalid distribution kind for physical group ${g.id}.`)
+      }
+      if (!isPlain(g.channels)) throw new Error(`Invalid channels for physical group ${g.id}.`)
+      const expCh = expectedChannels[g.kind]
+      if (Object.keys(g.channels).sort().join(',') !== [...expCh].sort().join(',')) {
+        throw new Error(`Physical group ${g.id} (${g.kind}) requires channels: ${expCh.join(', ')}.`)
+      }
+      for (const ch of expCh) {
+        const arr = (g.channels as Record<string, unknown>)[ch]
+        if (!Array.isArray(arr) || arr.length === 0 || arr.some(n => typeof n !== 'string' || !names.has(n))) {
+          throw new Error(`Physical group ${g.id}.${ch} references unknown or empty parameter names.`)
+        }
+      }
+    }
+  }
+
   return v as unknown as ToleranceSpecConfig
 }
 
@@ -803,7 +1070,7 @@ export function renderToleranceHistogramSvg(
   const failBar = dark ? '#e11d48' : '#c53030'
   const compBar = dark ? 'rgba(16, 185, 129, 0.62)' : 'rgba(21, 128, 61, 0.56)'
 
-  const useComp = options?.showCompensated !== false && !!report.compensated && report.compensated.values.length > 0
+  const useComp = options?.showCompensated !== false && !!report.compensated
   const primaryStage = useComp ? report.compensated! : report.asBuilt
   const allValues = [
     ...report.asBuilt.values,

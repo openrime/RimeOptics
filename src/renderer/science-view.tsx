@@ -14,6 +14,14 @@ import type { ToleranceNormalizedReport } from '../shared/tolerance'
 import { DiffractionImagingResult, GhostPathsResult, RayFansResult } from './wave-aberration-view'
 import { SolidsAndDfxWorkbench } from './dfx-sweep-view'
 import type { DfxNormalizedReport } from '../shared/engineering-ledger'
+import {
+  BeamHandoffResult,
+  FieldAberrationsResult,
+  FocalFieldResult,
+  ImageSimulateResult,
+  ThroughFocusResult,
+} from './p2-wave-field-view'
+import { GlbSolidViewer } from './glb-solid-viewer'
 // Upstream fields are retained verbatim; absent quantities are never coerced to zero.
 type Data = Record<string, any>
 export interface ElementShapePart { id: string; title: string; kind: 'outline' | 'envelope'; points: number[][] }
@@ -522,6 +530,12 @@ export function OpticalLayout({
   const hasMultiConfig = Boolean(multiConfigStack?.available && multiConfigStack.configurations.length > 1)
 
   const [plane, setPlane] = useState<string>(() => (hasPrototype ? 'prototype' : 'XY'))
+  const [glbCache, setGlbCache] = useState<{ key: string; base64: string | null; loading: boolean; error: string | null }>({
+    key: '',
+    base64: null,
+    loading: false,
+    error: null,
+  })
   const [protoZoom, setProtoZoom] = useState(1)
   const [protoPan, setProtoPan] = useState<[number, number]>([0, 0])
   const [showDimensions, setShowDimensions] = useState(true)
@@ -608,9 +622,46 @@ export function OpticalLayout({
       ? (hasPrototype ? 'prototype' : 'XY')
       : plane === 'prototype' && !hasPrototype
         ? 'XY'
-        : plane
-  const isSceneMode = effectivePlane !== 'prototype' && effectivePlane !== 'multiconfig'
+        : plane === 'glb' && !report?.taskId
+          ? (hasPrototype ? 'prototype' : 'XY')
+          : plane
+  const isSceneMode = effectivePlane !== 'prototype' && effectivePlane !== 'multiconfig' && effectivePlane !== 'glb'
   const scenePlane = effectivePlane === 'XZ' || effectivePlane === '3D' ? effectivePlane : 'XY'
+
+  const glbRequestKey = report?.taskId ? `${report.taskId}::${selectedRunConfig || 'default'}` : ''
+  useEffect(() => {
+    if (effectivePlane !== 'glb' || !bridge || !report?.taskId) return
+    if (glbCache.key === glbRequestKey && (glbCache.base64 || glbCache.loading || glbCache.error)) return
+    let active = true
+    setGlbCache({ key: glbRequestKey, base64: null, loading: true, error: null })
+    const loadGlb = async () => {
+      const req: any = {
+        taskId: report.taskId,
+        kind: 'glb-scene',
+        ...(runConfigs.length && selectedRunConfig ? { configuration: selectedRunConfig } : {}),
+      }
+      let res = await bridge.analyze(req)
+      for (let attempt = 0; res.status === 'error' && res.code === 'BUSY' && attempt < 12; attempt++) {
+        await new Promise(r => setTimeout(r, 90))
+        res = await bridge.analyze(req)
+      }
+      if (!active) return
+      if (res.status === 'ok') {
+        const val = res.value as any
+        const b64 = typeof val?.data?.glbBase64 === 'string' ? val.data.glbBase64 : null
+        setGlbCache({
+          key: glbRequestKey,
+          base64: b64,
+          loading: false,
+          error: b64 ? null : String(val?.error ?? 'optical_scene.glb unavailable.'),
+        })
+      } else {
+        setGlbCache({ key: glbRequestKey, base64: null, loading: false, error: res.message })
+      }
+    }
+    void loadGlb()
+    return () => { active = false }
+  }, [effectivePlane, bridge, report?.taskId, glbRequestKey, glbCache.key, glbCache.base64, glbCache.loading, glbCache.error, runConfigs.length, selectedRunConfig])
 
   const nativeLines = hasValidScene ? sceneLines(scene) : []
   const elements = hasValidScene ? [...(scene.elements ?? []), ...(scene.observation_planes ?? [])].slice(0, 512) : []
@@ -745,6 +796,7 @@ export function OpticalLayout({
             <option value="XY">XY</option>
             <option value="XZ">XZ</option>
             <option value="3D">3D</option>
+            {report?.taskId && <option value="glb">{t('p3.modeGlb')}</option>}
           </select>
           <button type="button" onClick={() => setProtoZoom(Math.min(32, protoZoom * 1.5))}>{t('layout.zoomIn')} </button>
           <button type="button" onClick={() => setProtoZoom(Math.max(0.2, protoZoom / 1.5))}>{t('layout.zoomOut')} </button>
@@ -791,6 +843,7 @@ export function OpticalLayout({
             <option value="XY">XY</option>
             <option value="XZ">XZ</option>
             <option value="3D">3D</option>
+            {report?.taskId && <option value="glb">{t('p3.modeGlb')}</option>}
           </select>
           {bridge && (
             <button type="button" onClick={() => void exportLayoutSvg(true)}>{t('layout.exportSvg')}</button>
@@ -802,6 +855,41 @@ export function OpticalLayout({
           onSelectElement={onSelect}
         />
         <p className="source-note">{t('layout.prototypeNote')}</p>
+      </>
+    )
+  }
+
+  if (effectivePlane === 'glb' && report?.taskId) {
+    return (
+      <>
+        <div className="plot-controls">
+          {runConfigs.length > 0 && (
+            <label>
+              {t('science.runConfiguration')}{' '}
+              <select aria-label={t('science.runConfiguration')} value={selectedRunConfig} onChange={e => setRunConfig(e.target.value)}>
+                {runConfigs.map(id => <option key={id} value={id}>{id}</option>)}
+              </select>
+            </label>
+          )}
+          <select aria-label={t('layout.projection')} value={effectivePlane} onChange={e => handlePlaneChange(e.target.value)}>
+            {hasPrototype && <option value="prototype">{t('layout.modePrototype')}</option>}
+            {hasMultiConfig && <option value="multiconfig">{t('layout.modeMultiConfig')}</option>}
+            <option value="XY">XY</option>
+            <option value="XZ">XZ</option>
+            <option value="3D">3D</option>
+            <option value="glb">{t('p3.modeGlb')}</option>
+          </select>
+        </div>
+        <GlbSolidViewer
+          glbBase64={glbCache.key === glbRequestKey ? glbCache.base64 : null}
+          loading={glbCache.key !== glbRequestKey || glbCache.loading}
+          error={glbCache.key === glbRequestKey ? glbCache.error : null}
+          beamLines={nativeLines}
+          selectedId={selectedId}
+          theme={theme}
+          onSelect={onSelect}
+        />
+        <p className="source-note">{t('p3.glbNote')}</p>
       </>
     )
   }
@@ -871,6 +959,7 @@ export function OpticalLayout({
           <option value="XY">XY</option>
           <option value="XZ">XZ</option>
           <option value="3D">3D</option>
+          {report?.taskId && <option value="glb">{t('p3.modeGlb')}</option>}
         </select>
         {scenePlane === '3D' && (
           <div className="plot-mode-group" role="group" aria-label={t('layout.dragMode')}>
@@ -1076,6 +1165,13 @@ export function ScienceAnalysis({
   const [runConfig, setRunConfig] = useState('')
   const [paramsOpen, setParamsOpen] = useState(false)
   const [runningChart, setRunningChart] = useState(false)
+  const [focalNa, setFocalNa] = useState(0.75)
+  const [focalEflMm, setFocalEflMm] = useState(3.0)
+  const [focalWlNm, setFocalWlNm] = useState(532)
+  const [focalMode, setFocalMode] = useState<'UNIFORM' | 'HANDOFF_BEAMS'>('UNIFORM')
+  const [focalPol, setFocalPol] = useState<'UNPOLARIZED' | 'LINEAR' | 'CIRCULAR'>('LINEAR')
+  const [chartKind, setChartKind] = useState<'siemens_star' | 'usaf_bars' | 'point_grid'>('siemens_star')
+  const [handoffElement, setHandoffElement] = useState('')
 
   useEffect(() => {
     if (!externalAnalysis || !externalAnalysis.analysisId) return
@@ -1126,10 +1222,24 @@ export function ScienceAnalysis({
     return () => { active = false; clearTimeout(retry) }
   }, [bridge, projectKey, readHistory])
 
-  const needsMonitor = ['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(kind)
+  const needsMonitor = [
+    'rays',
+    'wavefront',
+    'readings',
+    'sensor-imaging',
+    'chromatic-aberration',
+    'imaging',
+    'ray-fans',
+    'ghosts',
+    'field-aberrations',
+    'through-focus-imaging',
+    'image-simulate',
+    'handoff',
+  ].includes(kind)
+  const optionalFocalMonitor = kind === 'focal-field' && focalMode === 'HANDOFF_BEAMS'
   const scene = activeScience?.['optical_scene.json']
   const { monitors, paths, selectedMonitor, selectedPath, validCrossing } = resolveSelection(scene, monitor, path, crossing)
-  const selectionValid = (!needsMonitor || !!selectedMonitor) && (!['rays', 'wavefront'].includes(kind) || (!!selectedPath && validCrossing))
+  const selectionValid = ((!needsMonitor && !optionalFocalMonitor) || !!selectedMonitor) && (!['rays', 'wavefront'].includes(kind) || (!!selectedPath && validCrossing))
   const current = analysis?.taskId === report?.taskId ? analysis : null
 
   async function executeQuery(targetKind = kind, stopOverride?: string, allowAutoCalculate = false) {
@@ -1149,7 +1259,20 @@ export function ScienceAnalysis({
       const tScience = (tConfig && targetReport?.configurationScience?.[tConfig]) || targetReport?.science
       const tScene = tScience?.['optical_scene.json']
       const resolved = resolveSelection(tScene, monitor, path, crossing)
-      const tNeedsMonitor = ['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(targetKind)
+      const tNeedsMonitor = [
+        'rays',
+        'wavefront',
+        'readings',
+        'sensor-imaging',
+        'chromatic-aberration',
+        'imaging',
+        'ray-fans',
+        'ghosts',
+        'field-aberrations',
+        'through-focus-imaging',
+        'image-simulate',
+        'handoff',
+      ].includes(targetKind) || (targetKind === 'focal-field' && focalMode === 'HANDOFF_BEAMS')
       const tValid = (!tNeedsMonitor || !!resolved.selectedMonitor) && (!['rays', 'wavefront'].includes(targetKind) || (!!resolved.selectedPath && resolved.validCrossing))
       if (!tValid) return
 
@@ -1166,6 +1289,22 @@ export function ScienceAnalysis({
       }
       if (targetKind === 'sensor-imaging') Object.assign(request, { sensor, ...(effectiveStop ? { stop: effectiveStop } : {}) })
       if (targetKind === 'chromatic-aberration') Object.assign(request, { chromatic, ...(effectiveStop ? { stop: effectiveStop } : {}) })
+      if (targetKind === 'focal-field') {
+        request.focalField = {
+          wavelengthNm: focalWlNm,
+          numericalAperture: focalNa,
+          focalLengthMm: focalEflMm,
+          illumination: focalMode,
+          polarization: focalPol,
+        }
+      }
+      if (targetKind === 'image-simulate') {
+        request.imageSim = { chartKind, sizePx: 192 }
+      }
+      if (targetKind === 'handoff' && handoffElement.trim()) {
+        request.monitor = undefined
+        request.element = handoffElement.trim()
+      }
 
       let r = await bridge.analyze(request)
       for (let attempt = 0; r.status === 'error' && r.code === 'BUSY' && attempt < 15; attempt++) {
@@ -1230,7 +1369,24 @@ export function ScienceAnalysis({
     }
   }
 
-  const analysisOptions = ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'] as const
+  const analysisOptions = [
+    'describe',
+    'power-budget',
+    'targets',
+    'readings',
+    'rays',
+    'wavefront',
+    'sensor-imaging',
+    'chromatic-aberration',
+    'imaging',
+    'through-focus-imaging',
+    'field-aberrations',
+    'focal-field',
+    'image-simulate',
+    'ray-fans',
+    'ghosts',
+    'handoff',
+  ] as const
   const kindLabelKeys = {
     describe: 'science.describe',
     'power-budget': 'science.powerBudget',
@@ -1241,11 +1397,38 @@ export function ScienceAnalysis({
     'sensor-imaging': 'science.sensorImaging',
     'chromatic-aberration': 'science.chromaticAberration',
     imaging: 'science.imaging',
+    'through-focus-imaging': 'science.throughFocus',
+    'field-aberrations': 'science.fieldAberrations',
+    'focal-field': 'science.focalField',
+    'image-simulate': 'science.imageSimulate',
     'ray-fans': 'science.rayFans',
     ghosts: 'science.ghosts',
+    handoff: 'science.handoff',
   } as const
-  const hasVisualPlot = current && ['sensor-imaging', 'chromatic-aberration', 'rays', 'wavefront', 'imaging', 'ray-fans', 'ghosts'].includes(current.request.kind)
-  const svgExportSupported = current && ['sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(current.request.kind)
+  const hasVisualPlot = current && [
+    'sensor-imaging',
+    'chromatic-aberration',
+    'rays',
+    'wavefront',
+    'imaging',
+    'through-focus-imaging',
+    'field-aberrations',
+    'focal-field',
+    'image-simulate',
+    'ray-fans',
+    'ghosts',
+    'handoff',
+  ].includes(current.request.kind)
+  const svgExportSupported = current && [
+    'sensor-imaging',
+    'chromatic-aberration',
+    'imaging',
+    'through-focus-imaging',
+    'field-aberrations',
+    'focal-field',
+    'ray-fans',
+    'ghosts',
+  ].includes(current.request.kind)
   const stopCandidates = stopCandidatesFromScene(scene)
   const showStopSuggestions = !!current?.error && ['sensor-imaging', 'chromatic-aberration'].includes(current.request.kind) && !stop && stopCandidates.length > 0 && /stop/i.test(String(current.error))
 
@@ -1297,11 +1480,60 @@ export function ScienceAnalysis({
               {analysisOptions.map(k => <option key={k} value={k}>{t(kindLabelKeys[k])}</option>)}
             </select>
           </label>
-          {needsMonitor && (
+          {(needsMonitor || optionalFocalMonitor) && (
             <label>{t('science.monitor')}
               <select aria-label={t('science.monitor')} value={selectedMonitor ?? ''} onChange={e => setMonitor(e.target.value)}>
                 {monitors.map((m: Data) => <option key={m.observation_id}>{m.observation_id}</option>)}
               </select>
+            </label>
+          )}
+          {kind === 'focal-field' && (
+            <>
+              <label>
+                NA
+                <input type="number" step="0.05" min="0.05" max="0.98" value={focalNa} onChange={e => setFocalNa(Math.max(0.05, Math.min(0.98, Number(e.target.value) || 0.75)))} />
+              </label>
+              <label>
+                EFL (mm)
+                <input type="number" step="0.5" min="0.2" max="500" value={focalEflMm} onChange={e => setFocalEflMm(Math.max(0.2, Number(e.target.value) || 3))} />
+              </label>
+              <label>
+                λ (nm)
+                <input type="number" step="10" min="200" max="15000" value={focalWlNm} onChange={e => setFocalWlNm(Math.max(200, Number(e.target.value) || 532))} />
+              </label>
+              <label>
+                {t('p2.focalIllumination')}
+                <select value={focalMode} onChange={e => setFocalMode(e.target.value as 'UNIFORM' | 'HANDOFF_BEAMS')}>
+                  <option value="UNIFORM">UNIFORM</option>
+                  <option value="HANDOFF_BEAMS">HANDOFF_BEAMS</option>
+                </select>
+              </label>
+              {focalMode === 'UNIFORM' && (
+                <label>
+                  {t('p2.focalPolarization')}
+                  <select value={focalPol} onChange={e => setFocalPol(e.target.value as 'UNPOLARIZED' | 'LINEAR' | 'CIRCULAR')}>
+                    <option value="LINEAR">LINEAR</option>
+                    <option value="CIRCULAR">CIRCULAR</option>
+                    <option value="UNPOLARIZED">UNPOLARIZED</option>
+                  </select>
+                </label>
+              )}
+            </>
+          )}
+          {kind === 'image-simulate' && (
+            <label>
+              {t('p2.chartKind')}
+              <select value={chartKind} onChange={e => setChartKind(e.target.value as 'siemens_star' | 'usaf_bars' | 'point_grid')}>
+                <option value="siemens_star">Siemens Star</option>
+                <option value="usaf_bars">USAF Bars</option>
+                <option value="point_grid">Point Grid</option>
+              </select>
+            </label>
+          )}
+          {kind === 'handoff' && (
+            <label>
+              {t('p2.handoffElement')}
+              <input value={handoffElement} placeholder="optional element_id" onChange={e => setHandoffElement(e.target.value)} />
             </label>
           )}
           {['rays', 'wavefront'].includes(kind) && (
@@ -1417,8 +1649,13 @@ export function ScienceAnalysis({
               {current.data && current.request.kind === 'sensor-imaging' && <SensorResult data={current.data} focus={sensorFocus} onFocusChange={setSensorFocus} />}
               {current.data && current.request.kind === 'chromatic-aberration' && <ChromaticResult data={current.data} />}
               {current.data && current.request.kind === 'imaging' && <DiffractionImagingResult data={current.data} />}
+              {current.data && current.request.kind === 'through-focus-imaging' && <ThroughFocusResult data={current.data} />}
+              {current.data && current.request.kind === 'field-aberrations' && <FieldAberrationsResult data={current.data} />}
+              {current.data && current.request.kind === 'focal-field' && <FocalFieldResult data={current.data} />}
+              {current.data && current.request.kind === 'image-simulate' && <ImageSimulateResult data={current.data} />}
               {current.data && current.request.kind === 'ray-fans' && <RayFansResult data={current.data} />}
               {current.data && current.request.kind === 'ghosts' && <GhostPathsResult data={current.data} />}
+              {current.data && current.request.kind === 'handoff' && <BeamHandoffResult data={current.data} />}
               {current.data && ['rays', 'wavefront'].includes(current.request.kind) && <RayPlot data={current.data} wave={current.request.kind === 'wavefront'} />}
               {hasVisualPlot ? (
                 <details className="analysis-raw-drawer">

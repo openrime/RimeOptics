@@ -4,6 +4,7 @@ import {
   parseDiffractionImaging,
   parseGhostPaths,
   parseRayFans,
+  splitContiguousFanSegments,
   validDiffractionImagingResult,
   validGhostPathsResult,
   validRayFansResult,
@@ -201,14 +202,21 @@ export function RayFansResult({ data }: { data: unknown }) {
     const sx = (rho: number) => pad + ((rho + rhoMax) / (2 * rhoMax)) * (W - 2 * pad)
     const sy = (val: number) => yMid - (val / maxAbs) * halfH
     const valid = pts.filter(pt => pickVal(pt) !== null)
-    const polyPts = valid.map(pt => `${sx(pt.rho).toFixed(2)},${sy(pickVal(pt)!).toFixed(2)}`).join(' ')
+    const segments = splitContiguousFanSegments(pts, pickVal).filter(seg => seg.length >= 2)
     return (
       <div className="wave-chart-card">
         <h4>{title}</h4>
         <svg className="optics-chart-svg ray-fan-svg" viewBox={`0 0 ${W} ${H}`} aria-label={title}>
           <line x1={pad} y1={yMid} x2={W - pad} y2={yMid} stroke="currentColor" strokeOpacity={0.45} />
           <line x1={W / 2} y1={pad} x2={W / 2} y2={H - pad} stroke="currentColor" strokeOpacity={0.35} strokeDasharray="3 3" />
-          {valid.length >= 2 && <polyline points={polyPts} fill="none" className={colorClass} />}
+          {segments.map((seg, sIdx) => (
+            <polyline
+              key={`seg-${sIdx}`}
+              points={seg.map(pt => `${sx(pt.rho).toFixed(2)},${sy(pickVal(pt)!).toFixed(2)}`).join(' ')}
+              fill="none"
+              className={colorClass}
+            />
+          ))}
           {valid.map((pt, idx) => (
             <circle
               key={idx}

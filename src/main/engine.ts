@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { join as joinPath } from 'node:path'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, writeFile, open, unlink, readdir, lstat, copyFile, rename, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, open, unlink, readdir, readFile, lstat, copyFile, rename, rm } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { dirname, join, resolve, relative, sep } from 'node:path'
@@ -293,10 +293,56 @@ export function cliArgs(args: string[]): string[] { return ['-I', '-m', 'os_opti
 export function runArgs(input: string, output: string, resources: string): string[] {
   return ['project', 'run', input, '--out-dir', output, '--pattern-dir', resources, '--progress', 'json', '--status-contract', 'requirements']
 }
+export interface OfflineBundleManifest {
+  schema: 'rimeoptics.offline_runtime_bundle'
+  schemaVersion: 1
+  pythonVersion: string
+  packages: Record<string, string>
+  hasWheelhouse: boolean
+  hasManagedPython: boolean
+  hasCatalog: boolean
+  createdAt: string
+}
+
+export function validateOfflineBundleManifest(raw: unknown): OfflineBundleManifest {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid offline runtime bundle manifest.')
+  }
+  const m = raw as Record<string, unknown>
+  if (m.schema !== 'rimeoptics.offline_runtime_bundle' || m.schemaVersion !== 1) {
+    throw new Error('Unsupported offline runtime bundle manifest schema.')
+  }
+  if (typeof m.pythonVersion !== 'string' || !m.pythonVersion.startsWith('3.12')) {
+    throw new Error('Offline runtime bundle requires CPython 3.12.')
+  }
+  if (!m.packages || typeof m.packages !== 'object' || Array.isArray(m.packages)) {
+    throw new Error('Offline runtime bundle packages map is missing.')
+  }
+  const pkgs = m.packages as Record<string, unknown>
+  for (const req of ['os-optics', 'os-optics-kit', 'os-optics-lens'] as const) {
+    if (typeof pkgs[req] !== 'string' || !pkgs[req]) {
+      throw new Error(`Offline runtime bundle is missing required package '${req}'.`)
+    }
+  }
+  if (pkgs['os-optics-lc'] !== undefined && typeof pkgs['os-optics-lc'] !== 'string') {
+    throw new Error('Invalid optional os-optics-lc version in offline bundle.')
+  }
+  if (
+    typeof m.hasWheelhouse !== 'boolean' ||
+    typeof m.hasManagedPython !== 'boolean' ||
+    typeof m.hasCatalog !== 'boolean' ||
+    typeof m.createdAt !== 'string'
+  ) {
+    throw new Error('Offline runtime bundle flags are incomplete.')
+  }
+  return m as unknown as OfflineBundleManifest
+}
+
 export class Engine {
   readonly examples: string
   readonly uv: string
   readonly baseRoot: string
+  readonly offlineBundleRoot: string
   readonly state: RuntimeState
   private readonly development: boolean
   private readonly appCwd: string
@@ -314,6 +360,7 @@ export class Engine {
     this.appCwd = cwd
     this.fetchImpl = fetchImpl
     this.examples = join(development ? join(cwd, 'resources') : resources, 'examples')
+    this.offlineBundleRoot = join(development ? join(cwd, 'resources') : resources, 'offline-runtime')
     this.fixture = !!fixtureRoot
     this.baseRoot = resolve(fixtureRoot ?? (development ? join(cwd, '.runtime') : join(dirname(executable), 'runtime')))
     this.state = new RuntimeState(this.baseRoot)
@@ -365,7 +412,11 @@ export class Engine {
     const versions = await execute(this.pythonFor(active.root), metadataArgs(this.fixture), active.root, runtimeEnvironment(active.root))
     if (versions.exitCode !== 0 || versions.truncated) throw new Error('Runtime package metadata check failed.')
     const v = JSON.parse(versions.stdout)
-    if (result.exitCode !== 0 || result.truncated || !doctor.ready?.local_design || !doctor.engine?.version || !doctor.python?.version?.startsWith('3.12.') || !v['os-optics'] || !v['os-optics-kit'] || (!this.fixture && (!v['os-optics-lens'] || !v['os-optics-lc']))) throw new Error('Runtime validation failed: Python 3.12 and required Engine, Kit, Lens and LC packages are unavailable.')
+    // Core packages os-optics, os-optics-kit, and os-optics-lens are required; os-optics-lc is optional
+    // (LCOS LUTs and DMD modulator profiles run directly on os-optics + os-optics-kit).
+    if (result.exitCode !== 0 || result.truncated || !doctor.ready?.local_design || !doctor.engine?.version || !doctor.python?.version?.startsWith('3.12.') || !v['os-optics'] || !v['os-optics-kit'] || (!this.fixture && !v['os-optics-lens'])) {
+      throw new Error('Runtime validation failed: Python 3.12 and required Engine, Kit, and Lens packages are unavailable.')
+    }
     if (!this.fixture) await this.state.ensureDefaultManifest(v)
     return result
   }
@@ -517,11 +568,14 @@ export class Engine {
     }
     const report: Record<string, unknown> = { envId, startedAt: new Date().toISOString(), checks: {}, commands: records, passed: false }
     try {
-      if (!['os-optics', 'os-optics-kit', 'os-optics-lens', 'os-optics-lc'].every(name => typeof manifest.versions[name] === 'string')) throw new Error('Candidate package identity is incomplete.')
+      const requiredNames = ['os-optics', 'os-optics-kit', 'os-optics-lens'] as const
+      const hasOptionalLc = typeof manifest.versions['os-optics-lc'] === 'string'
+      const expectedNames = hasOptionalLc ? [...requiredNames, 'os-optics-lc'] : [...requiredNames]
+      if (!requiredNames.every(name => typeof manifest.versions[name] === 'string')) throw new Error('Candidate package identity is incomplete.')
       const doctor = JSON.parse((await run(['doctor'])).stdout)
       if (!doctor.ready?.local_design || !doctor.python?.version?.startsWith('3.12.')) throw new Error('Candidate doctor did not report a supported local design runtime.')
-      const packages = JSON.parse((await pythonCode(`import importlib.metadata as m,json; print(json.dumps({p:m.version(p) for p in ${JSON.stringify(['os-optics','os-optics-kit','os-optics-lens','os-optics-lc'])}}))`)).stdout) as Record<string, string>
-      for (const name of ['os-optics', 'os-optics-kit', 'os-optics-lens', 'os-optics-lc']) if (!packages[name] || packages[name] !== manifest.versions[name]) throw new Error(`Candidate package identity mismatch for ${name}.`)
+      const packages = JSON.parse((await pythonCode(`import importlib.metadata as m,json; print(json.dumps({p:m.version(p) for p in ${JSON.stringify(expectedNames)}}))`)).stdout) as Record<string, string>
+      for (const name of expectedNames) if (!packages[name] || packages[name] !== manifest.versions[name]) throw new Error(`Candidate package identity mismatch for ${name}.`)
       const capabilities = JSON.parse((await run(['capabilities'])).stdout)
       if (!capabilities.project_schema || !Array.isArray(capabilities.schema_kinds) || !capabilities.schema_kinds.includes('project') || !capabilities.json_api_methods || !capabilities.project_schema.project_schema_version || !capabilities.project_schema.schema) throw new Error('Candidate Engine capabilities or project schema registry is incomplete.')
       const schema = JSON.parse((await run(['schema', 'project'])).stdout)
@@ -532,8 +586,11 @@ export class Engine {
       const lensSearch = await execute(lensExe, ['search', '--mode', 'specification', '--where', 'first_order.effective_focal_length_mm gte 1', '--limit', '1', '--max-output-bytes', '4096'], root, env, progress); records.push(lensSearch)
       const lensAnswer = JSON.parse(lensSearch.stdout)
       if (lensSearch.exitCode !== 0 || lensSearch.truncated || lensAnswer.ok !== true || !lensAnswer.snapshot?.id || !Array.isArray(lensAnswer.result?.candidates)) throw new Error('Lens CLI search did not return a valid indexed result.')
-      const lc = await pythonCode("import json; from os_optics_lc import Cauchy, Material, Cell, DriveMap, lookup_table; from os_optics_lc.engine import to_modulator_model; m=Material(Cauchy(1.5),Cauchy(1.7),10.0,15.0,10.0,5.0); c=Cell(m,5.0); d=DriveMap((0.0,5.0)); t=lookup_table(c,d,550.0,levels=(0,1),n_z=16); a=to_modulator_model(c,d,(550.0,),pixel_count=(2,2),pitch_mm=(0.01,0.01),fill_factor=0.9,n_z=16); assert len(t.phase_rad)==2 and a['model_kind']; print(json.dumps({'adapter':'os_optics_lc.engine.to_modulator_model','lookupLevels':len(t.phase_rad),'modelKind':a['model_kind']}))")
-      const lcReport = JSON.parse(lc.stdout)
+      let lcReport: Record<string, unknown> = { status: 'OPTIONAL_OMITTED' }
+      if (hasOptionalLc) {
+        const lc = await pythonCode("import json; from os_optics_lc import Cauchy, Material, Cell, DriveMap, lookup_table; from os_optics_lc.engine import to_modulator_model; m=Material(Cauchy(1.5),Cauchy(1.7),10.0,15.0,10.0,5.0); c=Cell(m,5.0); d=DriveMap((0.0,5.0)); t=lookup_table(c,d,550.0,levels=(0,1),n_z=16); a=to_modulator_model(c,d,(550.0,),pixel_count=(2,2),pitch_mm=(0.01,0.01),fill_factor=0.9,n_z=16); assert len(t.phase_rad)==2 and a['model_kind']; print(json.dumps({'adapter':'os_optics_lc.engine.to_modulator_model','lookupLevels':len(t.phase_rad),'modelKind':a['model_kind']}))")
+        lcReport = JSON.parse(lc.stdout)
+      }
       const activeRoot = root
       const catalogEntry = await readdir(join(activeRoot, 'catalog', 'releases'))
       if (!catalogEntry.some(name => name.endsWith('.json'))) throw new Error('Candidate validation needs the catalog release already used by the current runtime; no network sync was attempted.')
@@ -577,9 +634,48 @@ export class Engine {
     // Only explicit Create calls this; checks and calculations never sync implicitly.
     const status = await this.command(['catalog', 'status'], this.root, progress)
     if (!status.truncated && JSON.parse(status.stdout).available && status.exitCode === 0) return [status]
+    // Prefer pre-bundled offline catalog snapshot if shipped in resources/offline-runtime/catalog
+    const offlineCatalogDir = join(this.offlineBundleRoot, 'catalog')
+    if (existsSync(offlineCatalogDir)) {
+      progress?.('Seeding private optical catalog from bundled offline snapshot...\n')
+      await copyDirectorySnapshot(offlineCatalogDir, join(this.root, 'catalog'))
+      const recheck = await this.command(['catalog', 'status'], this.root, progress)
+      if (!recheck.truncated && recheck.exitCode === 0 && JSON.parse(recheck.stdout).available) {
+        return [status, recheck]
+      }
+    }
     const sync = await this.command(['catalog', 'sync'], this.root, progress)
     if (sync.exitCode !== 0 || sync.truncated) throw new Error('Private catalog preparation failed. Create can download the official catalog; check network and retry.')
     return [status, sync]
+  }
+  private async hydrateFromOfflineBundle(bundleManifestPath: string, progress?: (text: string) => void): Promise<CommandRecord[]> {
+    const manifest = validateOfflineBundleManifest(JSON.parse(await readFile(bundleManifestPath, 'utf8')))
+    if (!manifest.hasManagedPython || !manifest.hasWheelhouse) {
+      throw new Error('Bundled offline-runtime is missing managed CPython 3.12 or wheelhouse directory.')
+    }
+    await this.ensureUv(progress)
+    await this.writable(this.baseRoot)
+    progress?.('Hydrating isolated Python 3.12 runtime from bundled offline wheelhouse (zero network)...\n')
+    await copyDirectorySnapshot(join(this.offlineBundleRoot, 'python'), join(this.baseRoot, 'python'))
+    if (manifest.hasCatalog && existsSync(join(this.offlineBundleRoot, 'catalog'))) {
+      await copyDirectorySnapshot(join(this.offlineBundleRoot, 'catalog'), join(this.baseRoot, 'catalog'))
+    }
+    const offlineLock = existsSync(join(this.offlineBundleRoot, 'requirements.lock'))
+      ? join(this.offlineBundleRoot, 'requirements.lock')
+      : this.lock
+    const wheelhouse = join(this.offlineBundleRoot, 'wheelhouse')
+    const basePython = this.pythonFor(this.baseRoot)
+    const records: CommandRecord[] = []
+    for (const args of offlineSetupArgs(this.baseRoot, basePython, offlineLock, wheelhouse)) {
+      const record = await execute(this.uv, ['--no-config', ...args], this.baseRoot, runtimeEnvironment(this.baseRoot), progress)
+      records.push(record)
+      await writeFile(join(this.baseRoot, 'setup-log.json'), JSON.stringify(records, null, 2))
+      if (record.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
+      if (record.exitCode !== 0) throw new Error(`Offline runtime hydration failed: ${record.stderr || record.stdout}`)
+    }
+    records.push(await this.doctor())
+    await writeFile(join(this.baseRoot, 'offline-hydration.json'), JSON.stringify({ hydratedAt: new Date().toISOString(), bundle: manifest }, null, 2))
+    return records
   }
   async setup(progress?: (text: string) => void): Promise<CommandRecord[]> {
     // Existing verified development runtime is never modified.
@@ -587,6 +683,10 @@ export class Engine {
     const active = await this.activeEnvironment()
     if (active.root !== this.baseRoot) throw new Error('Setup cannot modify an activated candidate; prepare a new candidate instead.')
     if (existsSync(join(this.baseRoot, 'manifest.json'))) return [await this.doctor()]
+    const offlineManifestPath = join(this.offlineBundleRoot, 'offline-bundle-manifest.json')
+    if (existsSync(offlineManifestPath)) {
+      return this.hydrateFromOfflineBundle(offlineManifestPath, progress)
+    }
     await this.ensureUv(progress)
     await this.writable(this.baseRoot)
     if (!existsSync(this.lock)) throw new Error('Bundled runtime/requirements.lock is missing. Reinstall the runtime resources.')
@@ -615,6 +715,12 @@ export function setupArgs(root: string, python: string, lock: string): string[][
     ['venv', '--allow-existing', '--python', '3.12', '--managed-python', join(root, 'venv')],
     ['pip', 'sync', '--python', python, '--require-hashes', '--only-binary=:all:', '--index-url', 'https://pypi.org/simple', lock] ]
 }
+export function offlineSetupArgs(root: string, python: string, lock: string, wheelhouse: string): string[][] {
+  return [
+    ['venv', '--offline', '--allow-existing', '--python', '3.12', '--managed-python', join(root, 'venv')],
+    ['pip', 'sync', '--offline', '--no-index', '--find-links', wheelhouse, '--python', python, '--require-hashes', '--only-binary=:all:', lock],
+  ]
+}
 
 async function copyDirectorySnapshot(source: string, destination: string): Promise<void> {
   let entries
@@ -630,5 +736,13 @@ async function copyDirectorySnapshot(source: string, destination: string): Promi
 }
 
 export function metadataArgs(fixture = false): string[] {
-  return ['-I', '-c', `import importlib.metadata as m,json; print(json.dumps({p:m.version(p) for p in ${fixture ? '["os-optics","os-optics-kit"]' : '["os-optics","os-optics-kit","os-optics-lens","os-optics-lc"]'}}))`]
+  if (fixture) {
+    return ['-I', '-c', 'import importlib.metadata as m,json; print(json.dumps({p:m.version(p) for p in ["os-optics","os-optics-kit"]}))']
+  }
+  return [
+    '-I',
+    '-c',
+    'import importlib.metadata as m,json; out={p:m.version(p) for p in ["os-optics","os-optics-kit","os-optics-lens"]}; ' +
+      'exec("try:\\n out[\\"os-optics-lc\\"]=m.version(\\"os-optics-lc\\")\\nexcept Exception:\\n pass"); print(json.dumps(out))',
+  ]
 }

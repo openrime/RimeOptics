@@ -12,9 +12,12 @@ import {
   computeQuantiles,
   isValueWithinBounds,
   renderToleranceHistogramSvg,
+  resolvePhysicalGroupsPartition,
   validateToleranceConfig,
   type SensitivityParameterRow,
   type ToleranceDistributionStage,
+  type ToleranceInterventionGroupRow,
+  type ToleranceInterventionReport,
   type ToleranceNormalizedReport,
   type ToleranceSampleRecord,
   type ToleranceSpecConfig,
@@ -62,11 +65,15 @@ eval_shifts = [0.0]
 if study_kind == 'tolerance' and comp_cfg.get('enabled'):
     lo, hi = float(comp_cfg['focusShimBoundsMm'][0]), float(comp_cfg['focusShimBoundsMm'][1])
     steps = max(3, int(comp_cfg.get('focusShimSteps', 9)))
-    grid = [round(lo + (hi - lo) * k / (steps - 1), 6) for k in range(steps)]
-    if lo - 1e-12 <= 0.0 <= hi + 1e-12 and 0.0 not in grid:
+    raw_grid = [
+        lo if k == 0 else (hi if k == steps - 1 else lo + (hi - lo) * k / (steps - 1))
+        for k in range(steps)
+    ]
+    grid = [min(hi, max(lo, x)) for x in raw_grid]
+    if lo <= 0.0 <= hi and all(x != 0.0 for x in grid):
         grid.append(0.0)
-    comp_shifts = sorted(list(set(grid)))
-    eval_shifts = sorted(list(set([0.0] + comp_shifts)))
+    comp_shifts = sorted(set(grid))
+    eval_shifts = sorted(set([0.0] + comp_shifts))
 
 def apply_perturbations(doc, deltas):
     ops = []
@@ -200,8 +207,12 @@ def evaluate_worst_mtf(doc, eval_shifts):
         msg = err.get('message') if isinstance(err, dict) else str(err)
         return {'ok': False, 'code': str(code or 'EVAL_FAILED'), 'message': str(msg or 'sensor_imaging refused')}
     by_shift = {}
-    for pos_entry in (ans.get('positions') or []):
-        sh = round(float(pos_entry.get('sensor_shift_mm', 0.0)), 6)
+    pos_list = ans.get('positions') or []
+    for idx_pos, sh_expected in enumerate(eval_shifts):
+        pos_entry = pos_list[idx_pos] if idx_pos < len(pos_list) else None
+        if not isinstance(pos_entry, dict):
+            by_shift[sh_expected] = None
+            continue
         vals = []
         missing = False
         for fld in (pos_entry.get('fields') or []):
@@ -217,7 +228,7 @@ def evaluate_worst_mtf(doc, eval_shifts):
             else:
                 missing = True
                 break
-        by_shift[sh] = min(vals) if (vals and not missing) else None
+        by_shift[sh_expected] = min(vals) if (vals and not missing) else None
     return {'ok': True, 'by_shift': by_shift}
 
 nom_eval = evaluate_worst_mtf(base_doc, [0.0])
@@ -284,18 +295,59 @@ n_samples = int(cfg['samples'])
 
 def draw_samples(rng_seed):
     rng = np.random.Generator(np.random.PCG64(rng_seed))
+    use_pg = bool(cfg.get('usePhysicalGroups')) or bool(cfg.get('physicalGroups'))
+    pg_list = cfg.get('ResolvedPhysicalGroups') or cfg.get('physicalGroups') or []
     drawn = []
     for _ in range(n_samples):
         vec = {}
-        for p in active_params:
-            b = float(p['bound'])
-            if p['distribution'] == 'uniform':
-                val = float(rng.uniform(-b, b))
-            else:
-                sig = float(p['sigmaOrHalfWidth'])
-                val = float(rng.normal(0.0, sig))
-                val = max(-b, min(b, val))
-            vec[p['name']] = val
+        if use_pg and pg_list:
+            for g in pg_list:
+                kind = g.get('kind', 'shared')
+                lim = float(g.get('limit', 0.0))
+                dist = g.get('distribution') or {'kind': 'uniform'}
+                dk = dist.get('kind', 'uniform')
+                tsig = float(dist.get('truncateSigma', 2.0))
+                ch = g.get('channels') or {}
+                if kind == 'radial':
+                    if dk == 'uniform':
+                        rad = math.sqrt(float(rng.uniform(0.0, 1.0)))
+                        ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                        zx, zy = rad * math.cos(ang), rad * math.sin(ang)
+                    else:
+                        zx, zy = 0.0, 0.0
+                        for _try in range(64):
+                            cx = float(rng.normal(0.0, 1.0 / max(0.5, tsig)))
+                            cy = float(rng.normal(0.0, 1.0 / max(0.5, tsig)))
+                            if cx * cx + cy * cy <= 1.0:
+                                zx, zy = cx, cy
+                                break
+                        else:
+                            nrm = math.hypot(cx, cy) or 1.0
+                            zx, zy = cx / nrm, cy / nrm
+                    for nm in (ch.get('x') or []):
+                        vec[nm] = zx * lim
+                    for nm in (ch.get('y') or []):
+                        vec[nm] = zy * lim
+                else:
+                    if dk == 'uniform':
+                        z = float(rng.uniform(-1.0, 1.0))
+                    else:
+                        z = max(-1.0, min(1.0, float(rng.normal(0.0, 1.0 / max(0.5, tsig)))))
+                    for names in ch.values():
+                        for nm in (names or []):
+                            vec[nm] = z * lim
+            for p in active_params:
+                vec.setdefault(p['name'], 0.0)
+        else:
+            for p in active_params:
+                b = float(p['bound'])
+                if p['distribution'] == 'uniform':
+                    val = float(rng.uniform(-b, b))
+                else:
+                    sig = float(p['sigmaOrHalfWidth'])
+                    val = float(rng.normal(0.0, sig))
+                    val = max(-b, min(b, val))
+                vec[p['name']] = val
         drawn.append(vec)
     return drawn
 
@@ -334,7 +386,10 @@ for idx, vec in enumerate(sample_vectors):
         best_sh = None
         best_val = None
         if comp_cfg.get('enabled'):
+            lo_b, hi_b = float(comp_cfg['focusShimBoundsMm'][0]), float(comp_cfg['focusShimBoundsMm'][1])
             for sh in comp_shifts:
+                if sh < lo_b or sh > hi_b:
+                    continue
                 v = by_sh.get(sh)
                 if v is not None and (best_val is None or v > best_val):
                     best_val = v
@@ -379,6 +434,214 @@ summary = {
 }
 (out_dir / 'summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
 sys.stdout.write(json.dumps(summary, ensure_ascii=True))
+`
+
+const SENSOR_MTF_INTERVENE_PYTHON = `
+import json, math, sys
+from pathlib import Path
+from os_optics.local.json_api import call_method
+import os_optics_kit.edit_project as kit_edit
+
+input_path = Path(sys.argv[1])
+cfg_path = Path(sys.argv[2])
+tol_summary_path = Path(sys.argv[3])
+groups_path = Path(sys.argv[4])
+out_dir = Path(sys.argv[5])
+out_dir.mkdir(parents=True, exist_ok=True)
+
+base_doc = json.loads(input_path.read_text(encoding='utf-8'))
+cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+tol_summary = json.loads(tol_summary_path.read_text(encoding='utf-8'))
+groups_doc = json.loads(groups_path.read_text(encoding='utf-8'))['groups']
+
+mtf_cfg = cfg['mtf']
+comp_cfg = cfg['compensation']
+active_params = [p for p in cfg['parameters'] if p.get('enabled')]
+obs_id = mtf_cfg['observationId']
+freq = float(mtf_cfg['frequencyCycPerMm'])
+min_mtf = float(mtf_cfg['minimumMtf'])
+max_mtf = float(mtf_cfg.get('maximumMtf', 1.0))
+angles = [float(a) for a in mtf_cfg['fieldAnglesDeg']]
+wls = sorted(list({round(float(w), 6): float(w) for w in mtf_cfg['wavelengthsNm']}.values()))
+ref_wl = float(mtf_cfg['referenceWavelengthNm'])
+pupil_samples = int(mtf_cfg['pupilSamples'])
+stop_id = mtf_cfg.get('stopSurfaceId')
+
+eval_shifts = []
+if comp_cfg.get('enabled'):
+    lo, hi = float(comp_cfg['focusShimBoundsMm'][0]), float(comp_cfg['focusShimBoundsMm'][1])
+    steps = max(3, int(comp_cfg.get('focusShimSteps', 9)))
+    raw_grid = [
+        lo if k == 0 else (hi if k == steps - 1 else lo + (hi - lo) * k / (steps - 1))
+        for k in range(steps)
+    ]
+    eval_shifts = sorted(set(min(hi, max(lo, x)) for x in raw_grid))
+    if lo <= 0.0 <= hi and all(x != 0.0 for x in eval_shifts):
+        eval_shifts = sorted(set(eval_shifts + [0.0]))
+else:
+    eval_shifts = [0.0]
+
+def auto_find_stop(doc):
+    for comp in (doc.get('components') or []):
+        cid, mid = comp.get('instance_id'), comp.get('optical_model_id')
+        if not cid or not mid:
+            continue
+        m = next((x for x in (doc.get('optical_models') or []) if x.get('model_id') == mid), None)
+        mod = (m or {}).get('model') or {}
+        if mod.get('model_kind') == 'APERTURE_STOP':
+            return None
+        if mod.get('model_kind') == 'COMPOUND':
+            for mem in (mod.get('members') or []):
+                cm = next((x for x in (doc.get('optical_models') or []) if x.get('model_id') == mem.get('model_id')), None)
+                if cm and (cm.get('model') or {}).get('model_kind') == 'APERTURE_STOP':
+                    return None
+    for comp in (doc.get('components') or []):
+        cid, mid = comp.get('instance_id'), comp.get('optical_model_id')
+        if not cid or not mid:
+            continue
+        m = next((x for x in (doc.get('optical_models') or []) if x.get('model_id') == mid), None)
+        mod = (m or {}).get('model') or {}
+        if mod.get('model_kind') == 'SURFACE_SEQUENCE' and (mod.get('surfaces') or []):
+            return f"{cid}/{mod['surfaces'][0].get('surface_id') or 'S1'}"
+        if mod.get('model_kind') == 'COMPOUND':
+            for mem in (mod.get('members') or []):
+                cm = next((x for x in (doc.get('optical_models') or []) if x.get('model_id') == mem.get('model_id')), None)
+                cmod = (cm or {}).get('model') or {}
+                if cmod.get('model_kind') == 'SURFACE_SEQUENCE' and (cmod.get('surfaces') or []):
+                    return f"{cid}/{mem.get('member_id')}-{cmod['surfaces'][0].get('surface_id') or 'S1'}"
+    return None
+
+effective_stop = stop_id or auto_find_stop(base_doc)
+
+def apply_perturbations(doc, deltas):
+    ops = []
+    for p in active_params:
+        delta = float(deltas.get(p['name'], 0.0))
+        if abs(delta) <= 1e-15:
+            continue
+        kind = p['kind']
+        if kind == 'surface_radius':
+            ops.append({'op': 'set_optical_model_value', 'model_id': p['modelId'], 'path': f"/surfaces/{int(p['surfaceIndex'])}/radius_mm", 'value': float(p['nominalValue']) + delta})
+        elif kind == 'surface_vertex_z':
+            ops.append({'op': 'set_optical_model_value', 'model_id': p['modelId'], 'path': f"/surfaces/{int(p['surfaceIndex'])}/vertex_z_mm", 'value': float(p['nominalValue']) + delta})
+        elif kind == 'component_axial':
+            cid = p['instanceId']
+            ops.append({'op': 'transform', 'selector': {'ids': [cid]}, 'frame': {'component': cid}, 'translation_mm': [0.0, 0.0, delta]})
+        elif kind == 'component_decenter_x':
+            cid = p['instanceId']
+            ops.append({'op': 'transform', 'selector': {'ids': [cid]}, 'frame': {'component': cid}, 'translation_mm': [delta, 0.0, 0.0]})
+        elif kind == 'component_decenter_y':
+            cid = p['instanceId']
+            ops.append({'op': 'transform', 'selector': {'ids': [cid]}, 'frame': {'component': cid}, 'translation_mm': [0.0, delta, 0.0]})
+        elif kind in ('component_tilt_x', 'component_tilt_y'):
+            cid = p['instanceId']
+            axis = [1.0, 0.0, 0.0] if kind == 'component_tilt_x' else [0.0, 1.0, 0.0]
+            ops.append({'op': 'transform', 'selector': {'ids': [cid]}, 'frame': {'component': cid}, 'pivot': 'frame_origin', 'rotation': {'axis': axis, 'angle_deg': delta}})
+    return kit_edit.apply_edits(doc, ops, validate=True)['project'] if ops else doc
+
+def eval_sample(doc):
+    p_lo = max(17, min(65, pupil_samples))
+    p_hi = min(129, max(p_lo + 16, p_lo * 2 - 1))
+    sreq = {
+        'schema_version': '1.0',
+        'observation_id': obs_id,
+        'spectrum': [{'wavelength_nm': w, 'weight': 2.0 if abs(w - ref_wl) < 1.0 else 1.0} for w in wls],
+        'reference_wavelength_nm': ref_wl,
+        'fields': [{'field_id': f'f{idx}', 'angle_deg': ang, 'azimuth_deg': 0.0} for idx, ang in enumerate(angles)],
+        'frequencies_cyc_per_mm': [freq],
+        'pupil_samples': [p_lo, p_hi],
+        'convergence': {'mtf_absolute': 0.025, 'relative_illumination_absolute': 0.05},
+        'relative_illumination': False,
+        'bulk_loss': False,
+        'sensor_shifts_mm': eval_shifts,
+    }
+    if effective_stop:
+        sreq['stop_surface_id'] = effective_stop
+    ans, _ = call_method('sensor_imaging', {'document': doc, 'request': sreq})
+    if not isinstance(ans, dict) or ans.get('ok') is False:
+        return None
+    best = None
+    for pos in (ans.get('positions') or []):
+        vals = []
+        ok = True
+        for fld in (pos.get('fields') or []):
+            ml = fld.get('mtf') or []
+            if not ml:
+                ok = False; break
+            mv = (ml[0].get('meridional') or {}).get('value')
+            sv = (ml[0].get('sagittal') or {}).get('value')
+            if isinstance(mv, (int, float)) and isinstance(sv, (int, float)) and math.isfinite(mv) and math.isfinite(sv):
+                vals.append(min(float(mv), float(sv)))
+            else:
+                ok = False; break
+        if ok and vals:
+            v = min(vals)
+            if best is None or v > best:
+                best = v
+    return best
+
+records = tol_summary.get('records') or []
+n_req = max(1, int(tol_summary.get('requested_samples') or len(records) or 1))
+base_vals = []
+base_pass = 0
+for rec in records:
+    v = rec.get('compensatedValue') if comp_cfg.get('enabled') else rec.get('asBuiltValue')
+    if isinstance(v, (int, float)) and math.isfinite(v):
+        base_vals.append(float(v))
+        if min_mtf - 1e-12 <= float(v) <= max_mtf + 1e-12:
+            base_pass += 1
+
+def median_of(arr):
+    if not arr:
+        return None
+    s = sorted(arr)
+    m = len(s) // 2
+    return s[m] if len(s) % 2 == 1 else 0.5 * (s[m - 1] + s[m])
+
+base_med = median_of(base_vals)
+base_frac = base_pass / n_req
+
+rows = []
+for gid, reset_names in groups_doc.items():
+    if gid == 'control' or not reset_names:
+        continue
+    reset_set = set(reset_names)
+    ivals = []
+    ipass = 0
+    deltas = []
+    for rec in records:
+        pert = dict(rec.get('perturbations') or {})
+        for nm in reset_set:
+            pert[nm] = 0.0
+        try:
+            v = eval_sample(apply_perturbations(base_doc, pert))
+        except Exception:
+            v = None
+        if isinstance(v, (int, float)) and math.isfinite(v):
+            ivals.append(float(v))
+            if min_mtf - 1e-12 <= float(v) <= max_mtf + 1e-12:
+                ipass += 1
+            bv = rec.get('compensatedValue') if comp_cfg.get('enabled') else rec.get('asBuiltValue')
+            if isinstance(bv, (int, float)) and math.isfinite(bv):
+                deltas.append(float(v) - float(bv))
+    ifrac = ipass / n_req
+    rows.append({
+        'groupId': gid,
+        'label': gid,
+        'members': list(reset_names),
+        'baselinePassFraction': base_frac,
+        'intervenedPassFraction': ifrac,
+        'yieldGain': ifrac - base_frac,
+        'baselineMedian': base_med,
+        'intervenedMedian': median_of(ivals),
+        'meanImprovement': (sum(deltas) / len(deltas)) if deltas else None,
+        'status': 'COMPLETED',
+    })
+
+rows.sort(key=lambda r: (-(r['yieldGain'] or 0.0), -(r['meanImprovement'] or 0.0)))
+out = {'schema': 'rimeoptics.tolerance_intervene', 'rows': rows}
+(out_dir / 'summary.json').write_text(json.dumps(out, indent=2), encoding='utf-8')
+sys.stdout.write(json.dumps(out, ensure_ascii=True))
 `
 
 export class ToleranceService {
@@ -502,7 +765,17 @@ export class ToleranceService {
       environmentId: environment.envId,
       environmentRoot: environment.root,
     })
-    await put('config.json', effectiveConfig)
+    await put('config.json', {
+      ...effectiveConfig,
+      ...((effectiveConfig.usePhysicalGroups || (effectiveConfig.physicalGroups?.length ?? 0) > 0)
+        ? {
+            ResolvedPhysicalGroups: resolvePhysicalGroupsPartition(
+              effectiveConfig.parameters.filter(p => p.enabled),
+              effectiveConfig.physicalGroups,
+            ),
+          }
+        : {}),
+    })
 
     const pythonExe = join(environment.root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
     const commands: CommandRecord[] = []
@@ -766,10 +1039,12 @@ export class ToleranceService {
     }
 
     let compStage: ToleranceDistributionStage | undefined
-    if (compValues.length > 0) {
-      const cPass = bounds.minimum !== null || bounds.maximum !== null
-        ? compValues.filter(v => isValueWithinBounds(v, bounds)).length
-        : counts.pass
+    if (config.compensation.enabled || hasCompCol) {
+      const cPass = compValues.length === 0
+        ? 0
+        : bounds.minimum !== null || bounds.maximum !== null
+          ? compValues.filter(v => isValueWithinBounds(v, bounds)).length
+          : counts.pass
       compStage = {
         values: compValues,
         sampleIndices: compIndices,
@@ -784,16 +1059,18 @@ export class ToleranceService {
       .sort((a, b) => {
         const rankOut = (o: string) => (o === 'ERROR' || o === 'OUT_OF_MODEL' ? 0 : o === 'FAIL' ? 1 : 2)
         if (rankOut(a.outcome) !== rankOut(b.outcome)) return rankOut(a.outcome) - rankOut(b.outcome)
+        const valA = (config.compensation.enabled || hasCompCol ? a.compensatedValue : a.asBuiltValue) ?? null
+        const valB = (config.compensation.enabled || hasCompCol ? b.compensatedValue : b.asBuiltValue) ?? null
         if (bounds.maximum !== null && bounds.minimum === null) {
-          return (b.asBuiltValue ?? Infinity) - (a.asBuiltValue ?? Infinity)
+          return (valB ?? Infinity) - (valA ?? Infinity)
         }
-        return (a.asBuiltValue ?? -Infinity) - (b.asBuiltValue ?? -Infinity)
+        return (valA ?? -Infinity) - (valB ?? -Infinity)
       })
       .slice(0, 8)
 
     const passFrac = typeof summary?.counts?.pass_fraction?.value === 'number'
       ? summary.counts.pass_fraction.value
-      : asBuiltStage.passFraction
+      : (compStage ? compStage.passFraction : asBuiltStage.passFraction)
 
     return {
       taskId,
@@ -906,7 +1183,7 @@ export class ToleranceService {
     }
 
     let compensated: ToleranceDistributionStage | undefined
-    if (config.compensation.enabled && compValues.length > 0) {
+    if (config.compensation.enabled) {
       const cPass = compValues.filter(v => isValueWithinBounds(v, bounds)).length
       compensated = {
         values: compValues,
@@ -941,11 +1218,11 @@ export class ToleranceService {
       seed: Number(summary?.seed ?? config.seed),
       seedVerified: Boolean(summary?.seed_verified),
       requestedSamples: requested,
-      evaluatedSamples: asBuiltValues.length,
+      evaluatedSamples: config.compensation.enabled ? compValues.length : asBuiltValues.length,
       bounds,
       nominalValue,
       counts,
-      passFraction: compensated ? compensated.passFraction : asBuilt.passFraction,
+      passFraction: config.compensation.enabled ? compensated!.passFraction : asBuilt.passFraction,
       asBuilt,
       ...(compensated ? { compensated } : {}),
       worstSamples,
@@ -1031,5 +1308,231 @@ export class ToleranceService {
       samplesCsv,
       histogramSvg,
     }
+  }
+
+  async runIntervention(
+    toleranceTaskId?: string,
+    progress?: (text: string) => void,
+    signal?: AbortSignal,
+  ): Promise<ToleranceInterventionReport> {
+    const tolId = toleranceTaskId ?? this.lastToleranceTaskId
+    if (!tolId) {
+      throw new Error('Run a Monte Carlo tolerance study first before running error-group intervention attribution.')
+    }
+    const sourceReport = await this.read(tolId)
+    if (sourceReport.execution !== 'completed' || sourceReport.kind !== 'tolerance') {
+      throw new Error('Selected task is not a completed Monte Carlo tolerance study.')
+    }
+    const store = this.workspace.store
+    if (!store.loaded || !store.path) throw new Error('Open a project first.')
+    const projectDir = dirname(store.path)
+    const sourceTaskDir = join(projectDir, '.rimeoptics', 'tasks', tolId)
+    const sourceStudyDir = join(sourceTaskDir, 'study')
+    await assertSafeTaskDirectory(projectDir, sourceStudyDir)
+
+    const engine = this.workspace.engine
+    await engine.doctor()
+    const environment = await engine.activeEnvironment()
+    const pythonExe = join(environment.root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+
+    const taskId = randomUUID()
+    const taskDir = await createTaskDirectory(projectDir, taskId)
+    const interveneDir = join(taskDir, 'intervene')
+    const put = async (name: string, val: unknown) => {
+      const f = join(taskDir, name)
+      await assertSafeTaskWrite(projectDir, f)
+      await writeFile(f, typeof val === 'string' ? val : JSON.stringify(val, null, 2), 'utf8')
+    }
+
+    const cfg = sourceReport.config
+    const activeParams = cfg.parameters.filter(p => p.enabled)
+    const usedPhysical = cfg.usePhysicalGroups === true || (Array.isArray(cfg.physicalGroups) && cfg.physicalGroups.length > 0)
+    const groupsMap: Record<string, string[]> = { control: [] }
+    const labelByGroup: Record<string, string> = {}
+
+    if (sourceReport.mode === 'kit-targets' && usedPhysical) {
+      const pg = resolvePhysicalGroupsPartition(activeParams, cfg.physicalGroups)
+      for (const g of pg) {
+        groupsMap[g.id] = [g.id]
+        const memberNames = Object.values(g.channels).flat()
+        labelByGroup[g.id] = `${g.id} (${g.kind}: ${memberNames.join(', ')})`
+      }
+    } else {
+      // Group logically by component instanceId (pose) and modelId (surface tolerances) so multi-DOF groups reveal joint attribution
+      for (const p of activeParams) {
+        const key = p.instanceId
+          ? `${p.instanceId}_pose`
+          : p.modelId
+            ? `${p.modelId}_surfaces`
+            : p.name
+        const cleanKey = key.replace(/[^A-Za-z0-9_]+/g, '_').slice(0, 64)
+        groupsMap[cleanKey] ??= []
+        if (!groupsMap[cleanKey]!.includes(p.name)) groupsMap[cleanKey]!.push(p.name)
+        labelByGroup[cleanKey] = p.instanceId
+          ? `${p.instanceId} Alignment / Pose`
+          : p.modelId
+            ? `${p.modelId} Surface Prescription`
+            : p.label
+      }
+    }
+
+    await put('groups.json', { groups: groupsMap })
+    await put('metadata.json', {
+      kind: 'tolerance-intervene',
+      sourceToleranceTaskId: tolId,
+      mode: sourceReport.mode,
+      project: store.path,
+      inputSha256: sourceReport.inputSha256,
+    })
+
+    if (sourceReport.mode === 'kit-targets') {
+      const cmd = await execute(
+        pythonExe,
+        ['-I', '-m', 'os_optics_kit', 'sensitivity', join(taskDir, 'groups.json'), '--intervene', sourceStudyDir, '--out', interveneDir, '--workers', String(cfg.workers)],
+        taskDir,
+        runtimeEnvironment(environment.root),
+        progress,
+        signal,
+      )
+      await put('commands.json', [cmd])
+      if (cmd.cancelled) throw Object.assign(new Error('Intervention study was cancelled.'), { name: 'AbortError' })
+      if (cmd.truncated || ![0, 2].includes(cmd.exitCode ?? -1)) {
+        return {
+          taskId,
+          sourceToleranceTaskId: tolId,
+          mode: 'kit-targets',
+          inputSha256: sourceReport.inputSha256,
+          execution: 'failed',
+          exitCode: cmd.exitCode,
+          error: (cmd.stderr.trim() || cmd.stdout.trim() || 'os-optics-kit sensitivity --intervene failed.').slice(0, 1800),
+          metricId: sourceReport.metricId,
+          metricLabel: sourceReport.metricLabel,
+          unit: sourceReport.unit,
+          rows: [],
+          rawSummary: null,
+        }
+      }
+      const summary = JSON.parse(await this.file(interveneDir, 'summary.json'))
+      const targetId = sourceReport.metricId
+      const baseViews: Record<string, any> = summary?.baseline ?? {}
+      const baseEntries = Object.values(baseViews)
+      const nTotal = Math.max(1, baseEntries.length || sourceReport.requestedSamples)
+      const basePass = baseEntries.filter((v: any) => v?.outcome === 'PASS').length
+      const baseVals = baseEntries
+        .map((v: any) => v?.values?.[targetId])
+        .filter((x: any): x is number => typeof x === 'number' && Number.isFinite(x))
+      const baseFrac = basePass / nTotal
+      const baseMed = computeQuantiles(baseVals).p50
+
+      const rows: ToleranceInterventionGroupRow[] = []
+      const rawGroups: Record<string, any> = summary?.groups ?? {}
+      const lowerIsBetter = sourceReport.bounds.maximum !== null && sourceReport.bounds.minimum === null
+      for (const [gid, gData] of Object.entries(rawGroups)) {
+        if (gid === 'control') continue
+        const stages = gData?.stages ?? {}
+        const activeViews: Record<string, any> = stages.recompensated ?? stages.held ?? stages.as_built ?? {}
+        const entries = Object.values(activeViews)
+        const iPass = entries.filter((v: any) => v?.outcome === 'PASS').length
+        const iFrac = entries.length > 0 ? iPass / nTotal : null
+        const iVals = entries
+          .map((v: any) => v?.values?.[targetId])
+          .filter((x: any): x is number => typeof x === 'number' && Number.isFinite(x))
+        const iMed = computeQuantiles(iVals).p50
+        const improvements: number[] = []
+        for (const [sid, iv] of Object.entries(activeViews)) {
+          const bv = baseViews[sid]?.values?.[targetId]
+          const nv = (iv as any)?.values?.[targetId]
+          if (typeof bv === 'number' && Number.isFinite(bv) && typeof nv === 'number' && Number.isFinite(nv)) {
+            improvements.push(lowerIsBetter ? bv - nv : nv - bv)
+          }
+        }
+        rows.push({
+          groupId: gid,
+          label: labelByGroup[gid] ?? gid,
+          members: Array.isArray(gData?.parameters) ? gData.parameters.map(String) : (groupsMap[gid] ?? []),
+          baselinePassFraction: baseFrac,
+          intervenedPassFraction: iFrac,
+          yieldGain: iFrac !== null ? iFrac - baseFrac : null,
+          baselineMedian: baseMed,
+          intervenedMedian: iMed,
+          meanImprovement: improvements.length > 0 ? improvements.reduce((a, b) => a + b, 0) / improvements.length : null,
+          status: String(summary?.status ?? 'COMPLETED'),
+        })
+      }
+      rows.sort((a, b) => ((b.yieldGain ?? -9) - (a.yieldGain ?? -9)) || ((b.meanImprovement ?? -1e9) - (a.meanImprovement ?? -1e9)))
+      const outReport: ToleranceInterventionReport = {
+        taskId,
+        sourceToleranceTaskId: tolId,
+        mode: 'kit-targets',
+        inputSha256: sourceReport.inputSha256,
+        execution: 'completed',
+        exitCode: cmd.exitCode,
+        error: null,
+        metricId: sourceReport.metricId,
+        metricLabel: sourceReport.metricLabel,
+        unit: sourceReport.unit,
+        rows,
+        rawSummary: summary,
+      }
+      await put('intervene-report.json', outReport)
+      return outReport
+    }
+
+    const cmd = await execute(
+      pythonExe,
+      [
+        '-I',
+        '-c',
+        SENSOR_MTF_INTERVENE_PYTHON,
+        join(sourceTaskDir, 'input.json'),
+        join(sourceTaskDir, 'config.json'),
+        join(sourceStudyDir, 'summary.json'),
+        join(taskDir, 'groups.json'),
+        interveneDir,
+      ],
+      taskDir,
+      runtimeEnvironment(environment.root),
+      progress,
+      signal,
+    )
+    await put('commands.json', [cmd])
+    if (cmd.cancelled) throw Object.assign(new Error('Intervention study was cancelled.'), { name: 'AbortError' })
+    if (cmd.truncated || cmd.exitCode !== 0) {
+      return {
+        taskId,
+        sourceToleranceTaskId: tolId,
+        mode: 'sensor-mtf',
+        inputSha256: sourceReport.inputSha256,
+        execution: 'failed',
+        exitCode: cmd.exitCode,
+        error: (cmd.stderr.trim() || cmd.stdout.trim() || 'Sensor-MTF intervention attribution failed.').slice(0, 1800),
+        metricId: sourceReport.metricId,
+        metricLabel: sourceReport.metricLabel,
+        unit: sourceReport.unit,
+        rows: [],
+        rawSummary: null,
+      }
+    }
+    const summary = JSON.parse(await this.file(interveneDir, 'summary.json'))
+    const rows: ToleranceInterventionGroupRow[] = (Array.isArray(summary?.rows) ? summary.rows : []).map((r: any) => ({
+      ...r,
+      label: labelByGroup[r.groupId] ?? r.label ?? r.groupId,
+    }))
+    const outReport: ToleranceInterventionReport = {
+      taskId,
+      sourceToleranceTaskId: tolId,
+      mode: 'sensor-mtf',
+      inputSha256: sourceReport.inputSha256,
+      execution: 'completed',
+      exitCode: 0,
+      error: null,
+      metricId: sourceReport.metricId,
+      metricLabel: sourceReport.metricLabel,
+      unit: sourceReport.unit,
+      rows,
+      rawSummary: summary,
+    }
+    await put('intervene-report.json', outReport)
+    return outReport
   }
 }
