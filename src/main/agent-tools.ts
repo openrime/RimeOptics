@@ -414,57 +414,123 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     },
   }
 
+  const formatToolError = (e: unknown, fallback: string): string => {
+    const msg = e instanceof Error ? e.message : fallback
+    if (/Cannot start the private runtime|Bundled uv is missing/i.test(msg)) {
+      return `${msg} (Run "npm run runtime:bootstrap" once in source development, then open top tab "环境 / Environment" and click "准备私有环境 / Prepare private environment" to install isolated Python 3.12 + os-optics-lens.)`
+    }
+    return msg
+  }
+
   const searchLensTool: DurableAgentTool = {
     name: 'search_lens_library',
-    description: 'Search the offline 2,803-prescription os-optics-lens library by plain keyword (brands, focal lengths, structures, patents), facets (e.g. "design_type=camera_lens", "image_format=full_frame"), numeric range filters, or target EFL.',
+    description: 'Search the offline 2,803-prescription os-optics-lens library by plain keyword (brands, optical types like "鱼眼"/"fisheye"/"Sonnar", patents), facets, numeric range filters, or target EFL. Keep numeric bounds in eflMinMm/eflMaxMm/targetEflMm/where rather than query.',
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Keyword such as "50mm", "Zeiss", "fisheye", "microscope", "US2024".' },
-        filters: { type: 'array', items: { type: 'string' }, description: 'Optional FACET=VALUE strings (max 8), e.g. ["design_type=camera_lens", "image_format=full_frame"].' },
-        where: { type: 'array', items: { type: 'string' }, description: 'Optional FACT OP VALUE strings (max 8), e.g. ["efl >= 35", "f_number <= 2.0"].' },
-        targetEflMm: { type: 'number', description: 'Optional target focal length in mm for proximity ranking.' },
+        query: { type: 'string', description: 'Plain keyword tokens AND-matched against title/brand/patent/facets, e.g. "鱼眼", "fisheye", "Zeiss", "Sonnar", "microscope", "US2024".' },
+        filters: { type: 'array', items: { type: 'string' }, description: 'Optional FACET=VALUE strings (max 8), e.g. ["design_type=camera_lens", "image_format=full_frame", "structure=aspheric"].' },
+        where: { type: 'array', items: { type: 'string' }, description: 'Optional FACT OP VALUE strings (max 8). Supported aliases: efl, f_number, ttl, bfl, hfov (HALF field angle in deg, e.g. full FOV 200° => "hfov >= 100"), image_circle, wavelength, elements.' },
+        eflMinMm: { type: 'number', description: 'Optional minimum effective focal length (mm).' },
+        eflMaxMm: { type: 'number', description: 'Optional maximum effective focal length (mm).' },
+        targetEflMm: { type: 'number', description: 'Optional target effective focal length (mm) for proximity ranking.' },
+        targetEflToleranceMm: { type: 'number', description: 'Optional target EFL tolerance (mm).' },
+        fNumberMax: { type: 'number', description: 'Optional maximum entrance-pupil F-number (e.g. 2.8).' },
+        ttlMaxMm: { type: 'number', description: 'Optional maximum total track length TTL (mm).' },
+        imageCircleMinMm: { type: 'number', description: 'Optional minimum image circle diameter (mm), e.g. 1/1.3" sensor diagonal ~ 12.3 mm.' },
+        imageCircleMaxMm: { type: 'number', description: 'Optional maximum image circle diameter (mm).' },
         sort: { type: 'string', enum: ['relevance', 'efl_asc', 'efl_desc', 'fnum_asc', 'ttl_asc'] },
         includeUnconfirmed: { type: 'boolean', description: 'Include records with UNCONFIRMED evidence on constrained facts (default false).' },
+        cursor: { type: 'string', description: 'Optional pagination nextCursor from a previous search.' },
       },
     },
     annotations: { readOnly: true, idempotent: true, executionMode: 'serial' },
     async execute(args) {
       try {
+        const ranges: { fact: string; min?: number; max?: number }[] = []
+        const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+        const eflMin = num(args.eflMinMm), eflMax = num(args.eflMaxMm)
+        if (eflMin !== undefined || eflMax !== undefined) {
+          const lo = eflMin !== undefined && eflMax !== undefined && eflMin > eflMax ? eflMax : eflMin
+          const hi = eflMin !== undefined && eflMax !== undefined && eflMin > eflMax ? eflMin : eflMax
+          ranges.push({
+            fact: 'first_order.effective_focal_length_mm',
+            ...(lo !== undefined ? { min: lo } : {}),
+            ...(hi !== undefined ? { max: hi } : {}),
+          })
+        }
+        const fMax = num(args.fNumberMax)
+        if (fMax !== undefined && fMax > 0) ranges.push({ fact: 'aperture.entrance_pupil_f_number', max: fMax })
+        const ttlMax = num(args.ttlMaxMm)
+        if (ttlMax !== undefined && ttlMax > 0) ranges.push({ fact: 'first_order.total_track_mm', max: ttlMax })
+        const icMin = num(args.imageCircleMinMm), icMax = num(args.imageCircleMaxMm)
+        if (icMin !== undefined || icMax !== undefined) {
+          const lo = icMin !== undefined && icMax !== undefined && icMin > icMax ? icMax : icMin
+          const hi = icMin !== undefined && icMax !== undefined && icMin > icMax ? icMin : icMax
+          ranges.push({
+            fact: 'image_format.image_circle_diameter_mm',
+            ...(lo !== undefined ? { min: lo } : {}),
+            ...(hi !== undefined ? { max: hi } : {}),
+          })
+        }
+
+        const targetVal = num(args.targetEflMm)
+        const targetTol = num(args.targetEflToleranceMm)
+        const includeUnconfirmed = args.includeUnconfirmed === true
+
         const req = validateInterop({
           kind: 'search',
-          query: typeof args.query === 'string' ? args.query.slice(0, 200) : '',
+          ...(typeof args.query === 'string' && args.query.trim() ? { query: args.query.trim().slice(0, 200) } : {}),
           filters: Array.isArray(args.filters) ? args.filters.slice(0, 8).map(String) : [],
           where: Array.isArray(args.where) ? args.where.slice(0, 8).map(String) : [],
-          ...(typeof args.targetEflMm === 'number' && Number.isFinite(args.targetEflMm) && args.targetEflMm > 0
-            ? { targetEfl: { value: args.targetEflMm } }
+          ...(ranges.length > 0 ? { ranges } : {}),
+          ...(targetVal !== undefined && targetVal > 0
+            ? { targetEfl: { value: targetVal, ...(targetTol !== undefined && targetTol > 0 ? { tolerance: targetTol } : {}) } }
             : {}),
           sort: typeof args.sort === 'string' ? args.sort : 'relevance',
-          includeUnconfirmed: args.includeUnconfirmed === true,
+          includeUnconfirmed,
+          ...(typeof args.cursor === 'string' && args.cursor.trim() ? { cursor: args.cursor.trim() } : {}),
         })
         if (req.kind !== 'search') return failResult('Invalid search schema.')
         const res: any = await host.interop.search(req)
-        const items = Array.isArray(res?.items) ? res.items.slice(0, 15) : []
-        return okResult(`Found ${res?.total_matching ?? items.length} matching lens configurations (showing top ${items.length}). Remember: UNCONFIRMED means missing indexed evidence, never zero.`, {
-          totalMatching: res?.total_matching ?? items.length,
-          includeUnconfirmed: args.includeUnconfirmed === true,
-          candidates: items,
-        })
+        const candidates = Array.isArray(res?.result?.candidates) ? res.result.candidates.slice(0, 20) : []
+        const total = res?.result?.total ?? null
+        const listed = typeof total?.listed === 'number' ? total.listed : candidates.length
+        const matchCount = typeof total?.MATCH === 'number' ? total.MATCH : candidates.length
+        const unconfirmedCount = typeof total?.UNCONFIRMED === 'number' ? total.UNCONFIRMED : 0
+        const nextCursor = typeof res?.result?.page?.next_cursor === 'string' ? res.result.page.next_cursor : null
+        const unconfirmedHint = listed === 0 && unconfirmedCount > 0 && !includeUnconfirmed
+          ? ` Note: ${unconfirmedCount} candidate(s) had UNCONFIRMED evidence on constrained facts; retry with includeUnconfirmed=true to inspect them.`
+          : ''
+
+        return okResult(
+          `Found ${listed} listed lens configuration(s) (MATCH=${matchCount}, UNCONFIRMED=${unconfirmedCount}; returning ${candidates.length}). Remember: UNCONFIRMED means missing indexed evidence, never zero.${unconfirmedHint}`,
+          {
+            snapshot: res?.snapshot ?? null,
+            mode: res?.result?.mode ?? null,
+            total,
+            listed,
+            returned: candidates.length,
+            nextCursor,
+            includeUnconfirmed,
+            candidates,
+          },
+        )
       } catch (e) {
-        return failResult(e instanceof Error ? e.message : 'Lens library search failed.')
+        return failResult(formatToolError(e, 'Lens library search failed.'))
       }
     },
   }
 
   const inspectResourceTool: DurableAgentTool = {
     name: 'inspect_library_resource',
-    description: 'Discover the 21 installed os-optics-kit engineering cases and lens facets (action="discover"), or inspect a specific lens prescription (action="lens") or Kit case (action="case") with verified SHA-256 and metrics.',
+    description: 'Discover the 21 installed os-optics-kit engineering cases, lens facets, and searchable FACT fields (action="discover"), or inspect a specific lens prescription (action="lens") or Kit case (action="case") with verified SHA-256 and prescription metrics.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['discover', 'lens', 'case'] },
-        id: { type: 'string', description: 'Lens ID or Kit case ID (required for "lens" and "case").' },
-        configuration: { type: 'string', description: 'Optional configuration ID when inspecting a multi-configuration lens.' },
+        id: { type: 'string', description: 'Lens record_id or Kit case name (required for "lens" and "case").' },
+        configuration: { type: 'string', description: 'Optional configuration_id when inspecting a multi-configuration lens.' },
       },
       required: ['action'],
     },
@@ -473,10 +539,25 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       try {
         if (args.action === 'discover') {
           const disc: any = await host.interop.discover()
-          return okResult('Loaded installed resource catalog metadata and Kit engineering cases.', {
-            packages: disc?.packages ?? null,
-            cases: Array.isArray(disc?.cases) ? disc.cases : [],
-            facetKeys: disc?.facets ? Object.keys(disc.facets) : [],
+          const cases = Array.isArray(disc?.cases?.cases)
+            ? disc.cases.cases
+            : (Array.isArray(disc?.cases) ? disc.cases : [])
+          const rawFields = disc?.fields?.result?.fields
+          const fields = rawFields && typeof rawFields === 'object'
+            ? Object.entries(rawFields).slice(0, 100).map(([key, meta]: [string, any]) => ({
+              field: key,
+              unit: meta?.unit ?? null,
+              indexedRecords: meta?.records ?? meta?.count ?? null,
+              min: meta?.min ?? null,
+              max: meta?.max ?? null,
+            }))
+            : []
+          const facets = disc?.facets?.result?.facets ?? disc?.facets?.result ?? null
+          return okResult(`Loaded installed resource index (${cases.length} Kit engineering cases, ${fields.length} searchable lens fields).`, {
+            lensInfo: disc?.info?.result ?? null,
+            facets,
+            fields,
+            cases,
           })
         }
         const id = typeof args.id === 'string' ? args.id.trim() : ''
@@ -486,10 +567,12 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
           if (req.kind !== 'case') return failResult('Invalid case request.')
           const preview = await host.interop.case(req.id)
           const parsed = JSON.parse(preview.native)
+          const detailsObj = (preview.details ?? {}) as Record<string, unknown>
           return okResult(`Inspected Kit case ${id} (SHA-256 ${preview.sha256.slice(0, 12)}…).`, {
             id,
             sha256: preview.sha256,
-            details: preview.details,
+            entry: detailsObj.entry ?? null,
+            description: typeof detailsObj.description === 'string' ? detailsObj.description.slice(0, 8000) : null,
             componentCount: parsed?.components?.length ?? 0,
             modelCount: parsed?.optical_models?.length ?? 0,
             observationCount: parsed?.observations?.length ?? 0,
@@ -500,17 +583,31 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         if (req.kind !== 'inspect') return failResult('Invalid lens inspect request.')
         const preview = await host.interop.lens(req.id, req.configuration)
         const parsed = JSON.parse(preview.native)
+        const detailResult = ((preview.details as any)?.result ?? preview.details ?? {}) as Record<string, unknown>
+        const modelsSummary = Array.isArray(parsed?.optical_models)
+          ? parsed.optical_models.slice(0, 32).map((m: any) => ({
+            modelId: m.model_id,
+            modelKind: m.model?.model_kind ?? 'unknown',
+            surfaces: Array.isArray(m.model?.surfaces) ? m.model.surfaces.slice(0, 40) : null,
+            media: m.model?.media ?? null,
+            members: m.model?.members ?? null,
+          }))
+          : []
         return okResult(`Inspected lens prescription ${id} (SHA-256 ${preview.sha256.slice(0, 12)}…).`, {
           id,
           configuration: cfg,
           sha256: preview.sha256,
-          details: preview.details,
+          title: detailResult.title ?? null,
+          revision: detailResult.revision ?? null,
+          metrics: detailResult.metrics ?? detailResult.facts ?? null,
+          evidence: detailResult.evidence ?? null,
           configurations: Array.isArray(parsed?.configurations) ? parsed.configurations.map((c: any) => c.configuration_id) : [],
           componentCount: parsed?.components?.length ?? 0,
           modelCount: parsed?.optical_models?.length ?? 0,
+          opticalModels: modelsSummary,
         })
       } catch (e) {
-        return failResult(e instanceof Error ? e.message : 'Resource inspection failed.')
+        return failResult(formatToolError(e, 'Resource inspection failed.'))
       }
     },
   }

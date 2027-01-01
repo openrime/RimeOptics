@@ -1,6 +1,7 @@
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   validateAgentRequest,
@@ -17,6 +18,9 @@ import {
 } from './agent-backend'
 import { AgentService } from './agent-service'
 import { openProjectAgentStores } from './agent-store'
+import { createOpticalTools } from './agent-tools'
+import { Engine } from './engine'
+import { Interop } from './interop'
 import { ProjectStore } from './project-store'
 
 function sseResponse(lines: string[]): Response {
@@ -375,5 +379,131 @@ describe('.rimeoptics/agent sidecar stores & AgentService durable lifecycle', { 
     // Manual edit (162 mm) stays intact!
     expect(JSON.parse(projectStore.snapshot().text).components[1].nominal_pose.position_mm[0]).toBe(162)
     service2.dispose()
+  })
+})
+
+describe('search_lens_library and inspect_library_resource upstream Interop wiring', { timeout: 60_000 }, () => {
+  it('maps Interop.search result.candidates, numeric ranges, UNCONFIRMED hints, and Interop.discover cases/fields', async () => {
+    let capturedSearchReq: any = null
+    const stubHost: any = {
+      workspace: { store: new ProjectStore() },
+      operations: {},
+      optimization: {},
+      getBinding: () => undefined,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+      interop: {
+        async search(req: unknown) {
+          capturedSearchReq = req
+          return {
+            ok: true,
+            snapshot: { id: 'snap-2803', records: 2803 },
+            result: {
+              mode: 'starting_point',
+              total: { evaluated: 18, MATCH: 2, UNCONFIRMED: 5, DOES_NOT_MATCH: 11, listed: 2 },
+              candidates: [
+                { record_id: 'us2021001', configuration_id: 'cfg1', title: '2.6mm Fisheye Objective', outcome: 'MATCH' },
+                { record_id: 'us2022002', configuration_id: null, title: 'Wide Fisheye Lens', outcome: 'MATCH' },
+              ],
+              page: { limit: 20, offset: 0, returned: 2, next_cursor: 'cursor_abc' },
+            },
+          }
+        },
+        async discover() {
+          return {
+            info: { ok: true, result: { package: { version: '0.4.0' }, records: 2803 } },
+            facets: { ok: true, result: { facets: { design_type: ['camera_lens'] } } },
+            fields: {
+              ok: true,
+              result: {
+                fields: {
+                  'first_order.effective_focal_length_mm': { unit: 'mm', records: 2803, min: 0.4, max: 2500 },
+                  'field.half_field_deg': { unit: 'deg', records: 1900, min: 1, max: 115 },
+                },
+              },
+            },
+            cases: { ok: true, cases: [{ name: 'achromatic-imaging', title: 'Achromatic doublet' }] },
+          }
+        },
+      },
+    }
+
+    const tools = createOpticalTools(stubHost)
+    const searchTool = tools.find(t => t.name === 'search_lens_library')!
+    const inspectTool = tools.find(t => t.name === 'inspect_library_resource')!
+
+    const searchExec = await searchTool.execute({
+      query: '鱼眼',
+      eflMinMm: 1.5,
+      eflMaxMm: 4.5,
+      targetEflMm: 2.6,
+      imageCircleMinMm: 11.5,
+      where: ['hfov >= 97.5'],
+    })
+
+    expect(searchExec.result.success).toBe(true)
+    expect(capturedSearchReq.ranges).toEqual([
+      { fact: 'first_order.effective_focal_length_mm', min: 1.5, max: 4.5 },
+      { fact: 'image_format.image_circle_diameter_mm', min: 11.5 },
+    ])
+    expect(capturedSearchReq.targetEfl).toEqual({ value: 2.6 })
+    expect((searchExec.result.data as any).listed).toBe(2)
+    expect((searchExec.result.data as any).returned).toBe(2)
+    expect((searchExec.result.data as any).nextCursor).toBe('cursor_abc')
+    expect((searchExec.result.data as any).candidates).toHaveLength(2)
+    expect((searchExec.result.data as any).candidates[0].record_id).toBe('us2021001')
+
+    const discoverExec = await inspectTool.execute({ action: 'discover' })
+    expect(discoverExec.result.success).toBe(true)
+    expect((discoverExec.result.data as any).cases).toHaveLength(1)
+    expect((discoverExec.result.data as any).fields).toHaveLength(2)
+    expect((discoverExec.result.data as any).fields[1].field).toBe('field.half_field_deg')
+  })
+
+  const runtimePython = existsSync(resolve('.runtime/venv/Scripts/python.exe'))
+    ? process.cwd()
+    : existsSync(resolve('../../.runtime/venv/Scripts/python.exe'))
+      ? resolve('../..')
+      : null
+
+  it.skipIf(!runtimePython)('executes real search_lens_library ("鱼眼", targetEflMm=2.6) and inspect_library_resource against installed Python .runtime', async () => {
+    const engine = new Engine(process.execPath, process.cwd(), true, runtimePython!)
+    const interop = new Interop(engine)
+    const tools = createOpticalTools({
+      workspace: { store: new ProjectStore() } as any,
+      operations: {} as any,
+      interop,
+      optimization: {} as any,
+      getBinding: () => undefined,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    })
+    const searchTool = tools.find(t => t.name === 'search_lens_library')!
+    const inspectTool = tools.find(t => t.name === 'inspect_library_resource')!
+
+    const disc = await inspectTool.execute({ action: 'discover' })
+    expect(disc.result.success).toBe(true)
+    expect(((disc.result.data as any).cases as unknown[]).length).toBeGreaterThanOrEqual(20)
+    expect(((disc.result.data as any).fields as unknown[]).length).toBeGreaterThan(10)
+
+    const fisheye = await searchTool.execute({
+      query: '鱼眼',
+      targetEflMm: 2.6,
+      includeUnconfirmed: true,
+    })
+    expect(fisheye.result.success).toBe(true)
+    const candidates = (fisheye.result.data as any).candidates as any[]
+    expect(candidates.length).toBeGreaterThan(0)
+
+    const top = candidates[0]
+    const inspected = await inspectTool.execute({
+      action: 'lens',
+      id: top.record_id,
+      ...(top.configuration_id ? { configuration: top.configuration_id } : {}),
+    })
+    expect(inspected.result.success).toBe(true)
+    expect((inspected.result.data as any).componentCount).toBeGreaterThan(0)
   })
 })
