@@ -50,6 +50,7 @@ export interface AgentProposalPayload {
   fields: AgentProposalFieldDiff[]
   scopeNote?: string
   warning?: string
+  auditDetails?: string
 }
 
 export interface AgentPendingApproval {

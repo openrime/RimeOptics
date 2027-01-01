@@ -1,8 +1,23 @@
 import { readNotices } from './resource-notices'
 import { open, readFile, rename, unlink, lstat, writeFile, link } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { ProjectSnapshot } from '../shared/project'
+
+function validateNoticesBuffer(b: Buffer): void {
+  if (b.length > 4 * 1024 * 1024) throw new Error('Invalid origin notices sidecar.')
+  let v: any
+  try { v = JSON.parse(b.toString('utf8')) } catch { throw new Error('Invalid origin notices sidecar.') }
+  const payloadDigest = createHash('sha256').update(Buffer.from(JSON.stringify(v?.payload))).digest('hex')
+  if (
+    v?.payload?.format !== 'rimeoptics-origin' ||
+    v.payload.version !== 1 ||
+    !/^[a-f0-9]{64}$/.test(String(v.payload.originProjectSha256 ?? '')) ||
+    v.sha256 !== payloadDigest
+  ) {
+    throw new Error('Origin notices hash mismatch.')
+  }
+}
 
 export async function assertNewProjectDestination(path: string, preparedManifest?: Buffer): Promise<void> {
   for (const candidate of [path, `${path}.notices.json`, `${path}.resources.json`]) {
@@ -47,8 +62,8 @@ async function readBounded(path: string): Promise<Buffer> {
 export class ProjectStore {
   private current?: { path: string; bytes: Buffer; text: string; sessionId: string }
   private preparedSaveAs?: { path: string; manifest: Buffer }
-  private undoBytes: Buffer[] = []
-  private redoBytes: Buffer[] = []
+  private undoEntries: { bytes: Buffer; notices?: Buffer | null }[] = []
+  private redoEntries: { bytes: Buffer; notices?: Buffer | null }[] = []
   get loaded(): boolean { return !!this.current }
   get path(): string | undefined { return this.current?.path }
   bytes(): Buffer {
@@ -57,28 +72,92 @@ export class ProjectStore {
   }
   snapshot(): ProjectSnapshot {
     if (!this.current) throw new Error('Open a project first.')
-    return { sessionId: this.current.sessionId, name: basename(this.current.path), text: this.current.text, byteLength: this.current.bytes.length, canUndo: this.undoBytes.length > 0, canRedo: this.redoBytes.length > 0 }
+    return { sessionId: this.current.sessionId, name: basename(this.current.path), text: this.current.text, byteLength: this.current.bytes.length, canUndo: this.undoEntries.length > 0, canRedo: this.redoEntries.length > 0 }
   }
   async load(path: string): Promise<ProjectSnapshot> {
     const bytes = await readBounded(path)
     const text = inspectBytes(bytes)
     await readNotices(path)
     this.current = { path, bytes, text, sessionId: randomUUID() }
-    this.undoBytes = []; this.redoBytes = []
+    this.undoEntries = []; this.redoEntries = []
     return this.snapshot()
   }
-  async replaceFromEngine(text: string): Promise<ProjectSnapshot> {
+  async replaceFromEngine(text: string, nextNotices?: Buffer): Promise<ProjectSnapshot> {
     if (!this.current) throw new Error('Open a project first.')
     await this.assertUnchanged()
     const bytes = Buffer.from(text, 'utf8')
     inspectBytes(bytes)
+    let previousNotices: Buffer | undefined
+    if (nextNotices !== undefined) {
+      validateNoticesBuffer(nextNotices)
+      previousNotices = await readNotices(this.current.path)
+    }
     await writeFile(`${this.current.path}.backup-${randomUUID()}`, this.current.bytes, { flag: 'wx' })
     await this.assertUnchanged()
-    await this.writeProjectAndManifest(this.current.path, this.current.bytes, bytes, this.current.text, text)
-    this.undoBytes.push(Buffer.from(this.current.bytes)); this.undoBytes = this.undoBytes.slice(-32)
-    this.redoBytes = []
+    await this.writeProjectManifestAndNotices(
+      this.current.path,
+      this.current.bytes,
+      bytes,
+      this.current.text,
+      text,
+      previousNotices,
+      nextNotices,
+    )
+    this.undoEntries.push({
+      bytes: Buffer.from(this.current.bytes),
+      ...(nextNotices !== undefined ? { notices: previousNotices ? Buffer.from(previousNotices) : null } : {}),
+    })
+    this.undoEntries = this.undoEntries.slice(-32)
+    this.redoEntries = []
     this.current = { ...this.current, bytes, text }
     return this.snapshot()
+  }
+  private async writeProjectManifestAndNotices(
+    path: string,
+    previous: Buffer,
+    next: Buffer,
+    previousText: string,
+    nextText: string,
+    previousNotices: Buffer | undefined,
+    nextNotices: Buffer | null | undefined,
+  ) {
+    const manifestPath = `${path}.resources.json`
+    let previousManifest: Buffer | undefined
+    if (nextNotices !== undefined) {
+      try { previousManifest = await readFile(manifestPath) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+    }
+    await this.writeProjectAndManifest(path, previous, next, previousText, nextText)
+    if (nextNotices === undefined) return
+    const noticesPath = `${path}.notices.json`
+    try {
+      if (nextNotices === null) {
+        await unlink(noticesPath).catch(e => { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e })
+      } else {
+        await atomicWrite(noticesPath, nextNotices)
+      }
+    } catch (noticesError) {
+      const failures: unknown[] = [noticesError]
+      try { await atomicWrite(path, previous) } catch (rollback) { failures.push(rollback) }
+      if (previousManifest) {
+        try { await atomicWrite(manifestPath, previousManifest) } catch (rollback) { failures.push(rollback) }
+      }
+      try {
+        if (previousNotices) {
+          const diskNotices = await readFile(noticesPath).catch(() => undefined)
+          if (!diskNotices || !diskNotices.equals(previousNotices)) {
+            await atomicWrite(noticesPath, previousNotices)
+          }
+        } else {
+          await unlink(noticesPath).catch(e => { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e })
+        }
+      } catch (rollback) {
+        failures.push(rollback)
+      }
+      if (failures.length > 1) {
+        throw new AggregateError(failures, 'Notices write failed and rollback was incomplete. Reopen before editing.')
+      }
+      throw noticesError
+    }
   }
   private async writeProjectAndManifest(path: string, previous: Buffer, next: Buffer, previousText: string, nextText: string) {
     const { resourceReferences, inspectResources, writeResourceManifest } = await import('./project-resources')
@@ -114,14 +193,28 @@ export class ProjectStore {
   }
   async travel(direction: 'undo' | 'redo'): Promise<ProjectSnapshot> {
     await this.assertUnchanged()
-    const from = direction === 'undo' ? this.undoBytes : this.redoBytes
-    const to = direction === 'undo' ? this.redoBytes : this.undoBytes
+    const from = direction === 'undo' ? this.undoEntries : this.redoEntries
+    const to = direction === 'undo' ? this.redoEntries : this.undoEntries
     if (!from.length) throw new Error(`Nothing to ${direction}.`)
-    const bytes = Buffer.from(from[from.length-1]), text = inspectBytes(bytes)
+    const target = from[from.length - 1]!
+    const bytes = Buffer.from(target.bytes), text = inspectBytes(bytes)
+    const currentNotices = target.notices !== undefined ? await readNotices(this.current!.path) : undefined
     await writeFile(`${this.current!.path}.backup-${randomUUID()}`, this.current!.bytes, { flag: 'wx' })
     await this.assertUnchanged()
-    await this.writeProjectAndManifest(this.current!.path, this.current!.bytes, bytes, this.current!.text, text)
-    to.push(Buffer.from(this.current!.bytes)); from.pop()
+    await this.writeProjectManifestAndNotices(
+      this.current!.path,
+      this.current!.bytes,
+      bytes,
+      this.current!.text,
+      text,
+      currentNotices,
+      target.notices,
+    )
+    to.push({
+      bytes: Buffer.from(this.current!.bytes),
+      ...(target.notices !== undefined ? { notices: currentNotices ? Buffer.from(currentNotices) : null } : {}),
+    })
+    from.pop()
     this.current = { ...this.current!, bytes, text }
     return this.snapshot()
   }

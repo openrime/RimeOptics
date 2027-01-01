@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { link, mkdir, mkdtemp, open, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join } from 'node:path'
 import {
@@ -23,7 +23,7 @@ import { validateEdit } from './native-edit'
 import type { OperationHistory } from './operation-history'
 import type { Optimization } from './optimization'
 import { inspectResources, safeResourcePath } from './project-resources'
-import { assertNewProjectDestination, atomicWrite, inspectBytes } from './project-store'
+import { assertNewProjectDestination, inspectBytes } from './project-store'
 import { noticeBytes, readNotices } from './resource-notices'
 import { validateAnalysis } from './science'
 import type { Workspace } from './workspace'
@@ -251,6 +251,83 @@ function formatKitDiagnostic(stdout: string, stderr: string, fallback: string): 
   return (stderr.trim() || stdout.trim() || fallback).slice(0, 2400)
 }
 
+interface AuditedPrescriptionCompileResult {
+  candidateDoc: any
+  audit: any
+  sourceName: string
+  sourceSha256: string
+  warnings: { code?: string; message?: string; location?: unknown }[]
+  assumptions: string[]
+  glasses: { written?: string; material_id?: string; how?: string }[]
+  originEvidence: {
+    sourceName: string
+    sourceSha256: string
+    audit: unknown
+    notice: string
+  }
+}
+
+async function compileAuditedPrescription(
+  host: OpticalToolHost,
+  prescriptionText: string,
+  prescriptionFormat: unknown,
+): Promise<AuditedPrescriptionCompileResult> {
+  const ext = prescriptionFormat === 'seq' ? '.seq' : '.zmx'
+  const sourceBytes = Buffer.from(prescriptionText, 'utf8')
+  if (sourceBytes.length === 0 || sourceBytes.length > 8 * 1024 * 1024) {
+    throw new Error('Prescription must be non-empty UTF-8 text below 8 MiB.')
+  }
+  const sourceName = `agent-prescription${ext}`
+  const sourceSha256 = createHash('sha256').update(sourceBytes).digest('hex')
+  await host.workspace.engine.doctor()
+  const stageDir = await createInteropStageDir(host)
+  try {
+    const srcFile = join(stageDir, `source${ext}`)
+    const outFile = join(stageDir, 'compiled.project.json')
+    await writeFile(srcFile, sourceBytes, { flag: 'wx' })
+    const r = await execute(
+      host.workspace.engine.python,
+      ['-I', '-m', 'os_optics_kit', 'import-prescription', srcFile, '--out', outFile, '--audit', '--unknown-glass', 'refuse'],
+      stageDir,
+      runtimeEnvironment(host.workspace.engine.root),
+      text => host.onProgress(text),
+    )
+    if (r.truncated) {
+      throw new Error('Prescription import output exceeded safety bounds.')
+    }
+    if (r.exitCode !== 0) {
+      throw new Error(formatKitDiagnostic(r.stdout, r.stderr, 'Prescription compilation refused.'))
+    }
+    let audit: any = null
+    try { audit = JSON.parse(r.stdout) } catch { audit = null }
+    if (!audit || audit.status !== 'IMPORTED' || !audit.audit?.reader) {
+      throw new Error('Missing Engine import audit; activation refused.')
+    }
+    const candidateDoc = JSON.parse(await readFile(outFile, 'utf8'))
+    const reader = audit.audit.reader
+    const warnings = Array.isArray(reader.warnings) ? reader.warnings : []
+    const assumptions = Array.isArray(reader.assumptions) ? reader.assumptions.map(String) : []
+    const glasses = Array.isArray(reader.glasses) ? reader.glasses : []
+    return {
+      candidateDoc,
+      audit,
+      sourceName,
+      sourceSha256,
+      warnings,
+      assumptions,
+      glasses,
+      originEvidence: {
+        sourceName,
+        sourceSha256,
+        audit,
+        notice: 'Source rights remain with its owner. Reader warnings and approximations are not compatibility certification.',
+      },
+    }
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
 async function verifyAndCommitNativeDesign(
   host: OpticalToolHost,
   before: ExternalStateBinding | undefined,
@@ -305,20 +382,16 @@ async function verifyAndCommitNativeDesign(
   const store = host.workspace.store
   if (store.loaded && store.path) {
     const activePath = store.path
-    const project = await store.replaceFromEngine(formattedText)
+    let nextNotices: Buffer | undefined
     if (options.originEvidence !== undefined) {
-      let existingOriginPayload: unknown = undefined
-      try {
-        const existingBuf = await readNotices(activePath)
-        if (existingBuf) existingOriginPayload = JSON.parse(existingBuf.toString('utf8'))?.payload
-      } catch {
-        existingOriginPayload = undefined
-      }
+      const existingBuf = await readNotices(activePath)
+      const existingOriginPayload = existingBuf ? JSON.parse(existingBuf.toString('utf8'))?.payload : undefined
       const combinedEvidence = existingOriginPayload
         ? { previousOrigin: existingOriginPayload, adoptedOrigin: options.originEvidence }
         : options.originEvidence
-      await atomicWrite(`${activePath}.notices.json`, noticeBytes(candidateBytes, combinedEvidence))
+      nextNotices = noticeBytes(candidateBytes, combinedEvidence)
     }
+    const project = await store.replaceFromEngine(formattedText, nextNotices)
     host.onProjectMutated({ status: 'ok', project, action: 'saved' })
     if (before) {
       const after = host.getBinding()
@@ -657,6 +730,63 @@ export function createOpticalApprovalGate(host: OpticalToolHost): ApprovalGate {
       const name = context.toolCall.function.name
       const args = parseCallArgs(context.toolCall.function.arguments)
       let proposal = buildMutatingToolProposal(host, name, args)
+      if (name === 'apply_native_project_design' && typeof args?.zmxPrescription === 'string' && args.zmxPrescription.trim()) {
+        try {
+          const compiled = await compileAuditedPrescription(host, args.zmxPrescription, args.prescriptionFormat)
+          const glassSummary = compiled.glasses.length > 0
+            ? compiled.glasses.map(g => `${g.written ?? '?'} → ${g.material_id ?? '?'} (${g.how ?? 'verified'})`).join('; ')
+            : 'air only'
+          const warningLines = compiled.warnings.map(
+            w => `[${typeof w.code === 'string' ? w.code : 'READER_WARNING'}] ${typeof w.message === 'string' ? w.message : JSON.stringify(w)}`,
+          )
+          const auditFields: AgentProposalFieldDiff[] = [
+            ...proposal.fields,
+            {
+              label: 'Reader audit (--unknown-glass refuse)',
+              before: 'sequential prescription source',
+              after: `IMPORTED (${compiled.audit.audit?.reader?.format ?? '.zmx'} · SHA-256 ${compiled.sourceSha256.slice(0, 12)}…)`,
+            },
+            {
+              label: 'Material resolution',
+              before: 'declared GLAS records',
+              after: glassSummary,
+            },
+            {
+              label: 'Reader warnings & approximations',
+              before: 'none accepted yet',
+              after: `${compiled.warnings.length} warning(s), ${compiled.assumptions.length} reader assumption(s)`,
+            },
+          ]
+          const combinedWarnings = [
+            ...(proposal.warning ? [proposal.warning] : []),
+            ...warningLines,
+          ].join('\n')
+          proposal = {
+            ...proposal,
+            fields: auditFields,
+            ...(combinedWarnings ? { warning: combinedWarnings } : {}),
+            auditDetails: JSON.stringify(
+              {
+                sourceName: compiled.sourceName,
+                sourceSha256: compiled.sourceSha256,
+                counts: compiled.audit.audit?.reader?.counts ?? null,
+                glasses: compiled.glasses,
+                warnings: compiled.warnings,
+                assumptions: compiled.assumptions,
+                notice: compiled.originEvidence.notice,
+              },
+              null,
+              2,
+            ),
+          }
+        } catch (e) {
+          const refusalMsg = e instanceof Error ? e.message : 'Prescription audit refused.'
+          proposal = {
+            ...proposal,
+            warning: proposal.warning ? `${proposal.warning}\n${refusalMsg}` : refusalMsg,
+          }
+        }
+      }
       if (name === 'adopt_optimization_candidate' && typeof args?.taskId === 'string' && host.workspace.store.loaded) {
         try {
           const report = await host.optimization.read(args.taskId)
@@ -1433,12 +1563,12 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const applyNativeDesignTool: DurableAgentTool = {
     name: 'apply_native_project_design',
-    description: 'Author, compile, or batch-update a complete optical system and synchronize it directly into the active RimeOptics Design workspace (requires user approval and passes real os-optics project check). Choose ONE of: (1) zmxPrescription: standard sequential .zmx/.seq text (VERS, MODE SEQ, UNIT MM, ENPD, FTYP, XFLN/YFLN, FWGN, WAVM, PWAV, SURF 0..N with CURV, DISZ, GLAS <catalog_name> or "GLAS ___BLANK 1 0 <nd> <vd>", DIAM semi-diameter, STOP, CONI, PARM) compiled by os-optics-kit import-prescription into opensci.project 2.0; (2) kitEdits: atomic batch array of os-optics-kit edit operations on the open project (set_component_pose, set_observation_pose, set_observation, set_source_model, set_target, set_optical_model_value, transform); or (3) projectJson: complete opensci.project 2.0 JSON.',
+    description: 'Author, compile, or batch-update a complete optical system and synchronize it directly into the active RimeOptics Design workspace (requires user approval and passes real os-optics project check). Choose ONE of: (1) zmxPrescription: standard sequential .zmx/.seq text (VERS, MODE SEQ, UNIT MM, ENPD, FTYP, XFLN/YFLN, FWGN, WAVM, PWAV, SURF 0..N with CURV, DISZ, verified catalog GLAS <name> or explicit model glass "GLAS ___BLANK 1 0 <nd> <vd>", DIAM semi-diameter, STOP, CONI, PARM) compiled by os-optics-kit import-prescription --audit --unknown-glass refuse (unknown glass names are refused, never silently substituted; reader warnings/approximations are audited and saved in .notices.json); (2) kitEdits: atomic batch array of os-optics-kit edit operations on the open project (set_component_pose, set_observation_pose, set_observation, set_source_model, set_target, set_optical_model_value, transform); or (3) projectJson: complete opensci.project 2.0 JSON.',
     parameters: {
       type: 'object',
       properties: {
         summary: { type: 'string', description: 'Concise engineering summary shown on the user approval card.' },
-        zmxPrescription: { type: 'string', description: 'Sequential .zmx (or .seq) prescription text to compile into a complete opensci.project 2.0 native system. Note: in .zmx, DIAM is semi-diameter (clear_radius_mm) and every curved surface must satisfy |1/CURV| >= element max semi-diameter unless MEMA is set.' },
+        zmxPrescription: { type: 'string', description: 'Sequential .zmx (or .seq) prescription text to compile into opensci.project 2.0 under --unknown-glass refuse. Use verified public catalog glass names (e.g. N-BK7) or explicit model glass "GLAS ___BLANK 1 0 <nd> <vd>". Note: DIAM is semi-diameter (clear_radius_mm) and every curved surface must satisfy |1/CURV| >= element max semi-diameter unless MEMA is set.' },
         prescriptionFormat: { type: 'string', enum: ['zmx', 'seq'], description: 'Format of zmxPrescription (default "zmx").' },
         kitEdits: {
           type: 'array',
@@ -1461,29 +1591,14 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       try {
         await host.workspace.engine.doctor()
         let candidateDoc: any = null
+        let originEvidence: unknown = undefined
+        let auditWarningCount = 0
 
         if (typeof args.zmxPrescription === 'string' && args.zmxPrescription.trim()) {
-          const ext = args.prescriptionFormat === 'seq' ? '.seq' : '.zmx'
-          const stageDir = await createInteropStageDir(host)
-          try {
-            const srcFile = join(stageDir, `design${ext}`)
-            const outFile = join(stageDir, 'compiled.project.json')
-            await writeFile(srcFile, args.zmxPrescription, { encoding: 'utf8', flag: 'wx' })
-            const r = await execute(
-              host.workspace.engine.python,
-              ['-I', '-m', 'os_optics_kit', 'import-prescription', srcFile, '--out', outFile, '--audit', '--unknown-glass', 'substitute_any_maker'],
-              stageDir,
-              runtimeEnvironment(host.workspace.engine.root),
-              text => host.onProgress(text),
-            )
-            if (r.truncated) return failResult('Prescription import output exceeded safety bounds.')
-            if (r.exitCode !== 0) {
-              return failResult(formatKitDiagnostic(r.stdout, r.stderr, 'Prescription compilation failed.'))
-            }
-            candidateDoc = JSON.parse(await readFile(outFile, 'utf8'))
-          } finally {
-            await rm(stageDir, { recursive: true, force: true }).catch(() => {})
-          }
+          const compiled = await compileAuditedPrescription(host, args.zmxPrescription, args.prescriptionFormat)
+          candidateDoc = compiled.candidateDoc
+          originEvidence = compiled.originEvidence
+          auditWarningCount = compiled.warnings.length
         } else if (Array.isArray(args.kitEdits) && args.kitEdits.length > 0) {
           if (!store.loaded) {
             return failResult('kitEdits requires an active open project. Use zmxPrescription or load_library_resource_to_workspace when no project is open.')
@@ -1536,18 +1651,22 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         applyObservationOverride(candidateDoc, args)
 
         const suggestedFilename = sanitizeSuggestedFilename(args.suggestedFilename, 'optical-design.json')
-        const committed = await verifyAndCommitNativeDesign(host, before, candidateDoc, { suggestedFilename })
+        const committed = await verifyAndCommitNativeDesign(host, before, candidateDoc, {
+          suggestedFilename,
+          ...(originEvidence !== undefined ? { originEvidence } : {}),
+        })
         if (!committed.ok) return failResult(committed.error)
 
         return {
           result: {
             success: true,
-            message: `Applied and verified native optical design in ${committed.project.name} (${summarizeProjectCounts(candidateDoc)}; Engine project_hash=${committed.projectHash.slice(0, 12)}…). Call run_simulation now to synchronize the Optical Path and Analysis views.`,
+            message: `Applied and verified native optical design in ${committed.project.name} (${summarizeProjectCounts(candidateDoc)}; Engine project_hash=${committed.projectHash.slice(0, 12)}…${originEvidence ? `; retained reader audit with ${auditWarningCount} warning(s) in .notices.json` : ''}). Call run_simulation now to synchronize the Optical Path and Analysis views.`,
             data: toJsonRecord({
               projectName: committed.project.name,
               action: committed.action,
               projectHash: committed.projectHash,
               summary: summarizeProjectCounts(candidateDoc),
+              ...(originEvidence ? { readerWarnings: auditWarningCount, auditSavedInNotices: true } : {}),
             }),
           },
           ...(committed.stateChange ? { receipt: { stateChange: committed.stateChange } } : {}),

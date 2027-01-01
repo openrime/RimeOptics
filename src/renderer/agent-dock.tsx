@@ -20,7 +20,7 @@ export interface AgentDockPanelProps {
   onOpenBriefWizard: () => void
   onMatchBrief: () => void
   onCopyPrompt: () => void
-  onCalculationReport: (report: unknown) => void
+  onCalculationReport?: (report: unknown) => void
   onAnalysisReport?: (analysis: unknown) => void
   onLog: (message: string) => void
 }
@@ -93,7 +93,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
       } else if (packet.kind === 'tool_calls') {
         setStreamingCalls(packet.calls)
       } else if (packet.kind === 'calculation_completed') {
-        onCalculationReport(packet.report)
+        onCalculationReport?.(packet.report)
       } else if (packet.kind === 'analysis_completed') {
         onAnalysisReport?.(packet.analysis)
       } else if (packet.kind === 'state') {
@@ -528,6 +528,12 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
             )}
             {view.pendingApproval.proposal?.warning && (
               <p className="agent-approval-warn">{view.pendingApproval.proposal.warning}</p>
+            )}
+            {view.pendingApproval.proposal?.auditDetails && (
+              <details className="agent-audit-details">
+                <summary>{t('agent.approvalAuditToggle')}</summary>
+                <pre>{view.pendingApproval.proposal.auditDetails}</pre>
+              </details>
             )}
             {view.staleBindingConflict && (
               <p className="agent-approval-warn">{t('agent.approvalStale')}</p>

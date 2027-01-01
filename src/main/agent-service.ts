@@ -6,6 +6,7 @@ import {
   registerLLMBackendFor,
   type AgentRuntime,
   type AgentRuntimeEvent,
+  type AgentMessage,
   type AgentSessionEntry,
   type ContextSummary,
   type ExternalStateBinding,
@@ -47,6 +48,195 @@ import type { Optimization } from './optimization'
 import type { Workspace } from './workspace'
 
 const OPTICS_ROLE_ID = 'optics-engineer'
+
+const BARE_CONTINUATION_RE = /^(继续|继续优化|继续调整|继续设计|下一步|好的?|行|可以|确认|没问题|ok|okay|yes|sure|continue|go ahead|proceed|next)[!！。.,，\s]*$/i
+const CONSTRAINT_HINT_RE = /(\d+(?:\.\d+)?\s*(?:mm|nm|um|μm|deg|°|lp\/mm|cyc\/mm|%|w|mw)\b|f\/\d|f#|efl|fov|hfov|ttl|bfl|mtf|rms|opd|na\b|1\/\d+(?:\.\d+)?|靶面|像面|像圆|焦距|视场|总长|后焦|光圈|通光|口径|波段|波长|色差|畸变|非球面|球面|片数|透镜|材料|玻璃|冕牌|火石|含铅|无铅|环保|公差|必须|不能|禁止|不要|限制|上限|下限|小于|大于|不超过|至少|范围|<=|>=|<|>|must|cannot|must not|avoid|forbid|limit|max|min|within|between|target|require|glass|material|sensor|aperture|wavelength|field)/i
+const DECISION_HINT_RE = /(选用|采用|选择|选定|排除|放弃|不采用|缩放|设定|方案|结论|评估|达标|未达标|折中|收敛|基准|selected|chose|chosen|adopted|excluded|rejected|ruled out|scaled|decided|decision|verdict|baseline|trade-?off)/i
+const NEXT_STEP_HINT_RE = /(下一步|接下来|建议|随后|请确认|待确认|批准|继续|优化|追迹|仿真|分析|next step|recommend|propose|follow-up|approve|run_simulation|analyze_simulation|load_library_resource_to_workspace|apply_native_project_design)/i
+
+function compactLine(text: string, maxLen = 220): string {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (normalized.length <= maxLen) return normalized
+  return `${normalized.slice(0, maxLen - 1)}…`
+}
+
+function mergeBoundedUnique(
+  existing: readonly string[],
+  incoming: readonly string[],
+  maxItems: number,
+  preserveHeadCount = 0,
+): string[] {
+  const combined: string[] = []
+  const seen = new Set<string>()
+  for (const raw of [...existing, ...incoming]) {
+    const item = compactLine(raw)
+    if (!item) continue
+    const key = item.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    combined.push(item)
+  }
+  if (combined.length <= maxItems) return combined
+  const head = Math.min(preserveHeadCount, Math.floor(maxItems / 2))
+  if (head > 0) {
+    return [...combined.slice(0, head), ...combined.slice(-(maxItems - head))]
+  }
+  return combined.slice(-maxItems)
+}
+
+function extractTextReferences(text: string): string[] {
+  const refs: string[] = []
+  for (const m of text.matchAll(/\blens-[a-z0-9_-]{6,64}\b/gi)) refs.push(m[0])
+  for (const m of text.matchAll(/\b(?:us|jp|ep|wo|cn)\d{6,14}[a-z0-9_-]*\b/gi)) refs.push(m[0])
+  for (const m of text.matchAll(/\b[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.(?:json|zmx|seq|len)\b/g)) refs.push(m[0])
+  return refs
+}
+
+export function summarizeCompactedContext(input: {
+  previousSummary?: ContextSummary
+  messages: readonly AgentMessage[]
+  signal?: AbortSignal
+}): ContextSummary {
+  input.signal?.throwIfAborted()
+  const prev = input.previousSummary
+  const messages = input.messages
+
+  let goal = prev?.goal?.trim() ?? ''
+  if (!goal) {
+    const substantiveUser = messages.find(
+      m => m.role === 'user' && m.content.trim().length > 0 && !BARE_CONTINUATION_RE.test(m.content.trim()),
+    )
+    const fallbackUser = messages.find(m => m.role === 'user' && m.content.trim().length > 0)
+    goal = compactLine(substantiveUser?.content ?? fallbackUser?.content ?? 'Optical design & verification session', 300) || 'Optical design session'
+  }
+
+  const newConstraints: string[] = []
+  const newCompletedWork: string[] = []
+  const newDecisions: string[] = []
+  const newFailedTools: string[] = []
+  let rollingQuestions: string[] = [...(prev?.openQuestions ?? [])]
+  const newNextSteps: string[] = []
+  const newReferences: string[] = []
+
+  const toolCallMeta = new Map<string, { name: string; args: Record<string, unknown> | null }>()
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && Array.isArray(msg.toolCalls)) {
+      for (const tc of msg.toolCalls) {
+        let parsedArgs: Record<string, unknown> | null = null
+        try {
+          const p = JSON.parse(tc.function.arguments)
+          if (p && typeof p === 'object' && !Array.isArray(p)) parsedArgs = p as Record<string, unknown>
+        } catch {
+          parsedArgs = null
+        }
+        toolCallMeta.set(tc.id, { name: tc.function.name, args: parsedArgs })
+        newReferences.push(...extractTextReferences(tc.function.arguments))
+      }
+    }
+  }
+
+  for (const msg of messages) {
+    input.signal?.throwIfAborted()
+    if (msg.role === 'user') {
+      const trimmed = msg.content.trim()
+      if (!trimmed) continue
+      newReferences.push(...extractTextReferences(trimmed))
+      // A substantive user reply resolves or supersedes older pending open questions
+      if (rollingQuestions.length > 0 && !trimmed.endsWith('?') && !trimmed.endsWith('？')) {
+        rollingQuestions = rollingQuestions.slice(-2)
+      }
+      if (BARE_CONTINUATION_RE.test(trimmed)) {
+        newNextSteps.push(`User directive: ${compactLine(trimmed, 120)}`)
+        continue
+      }
+      const clauses = trimmed
+        .split(/\r?\n|[；;。！？!?]+/)
+        .map(s => s.trim())
+        .filter(s => s.length > 2 && !BARE_CONTINUATION_RE.test(s))
+      for (const clause of clauses) {
+        if (CONSTRAINT_HINT_RE.test(clause)) {
+          newConstraints.push(clause)
+        } else if (compactLine(clause, 300) !== goal) {
+          newConstraints.push(clause)
+        }
+      }
+    } else if (msg.role === 'tool') {
+      const meta = msg.toolCallId ? toolCallMeta.get(msg.toolCallId) : undefined
+      const toolName = meta?.name ?? 'tool'
+      if (meta?.args) {
+        for (const key of ['id', 'modelId', 'instanceId', 'taskId', 'suggestedFilename'] as const) {
+          const v = meta.args[key]
+          if (typeof v === 'string' && v.trim()) newReferences.push(`${key}:${v.trim()}`)
+        }
+      }
+      let parsed: any = null
+      try { parsed = JSON.parse(msg.content) } catch { parsed = null }
+      const rawMessage = typeof parsed?.message === 'string' ? parsed.message : msg.content
+      newReferences.push(...extractTextReferences(rawMessage))
+
+      const data = parsed?.data
+      if (data && typeof data === 'object') {
+        if (typeof data.projectName === 'string') newReferences.push(data.projectName)
+        if (typeof data.sourceId === 'string') newReferences.push(data.sourceId)
+        if (typeof data.id === 'string') newReferences.push(data.id)
+        if (typeof data.taskId === 'string') newReferences.push(`taskId:${data.taskId}`)
+        if (typeof data.analysisId === 'string') newReferences.push(`analysisId:${data.analysisId}`)
+        if (typeof data.projectHash === 'string') newReferences.push(`project_hash:${data.projectHash.slice(0, 16)}`)
+        if (Array.isArray(data.candidates)) {
+          for (const c of data.candidates.slice(0, 3)) {
+            if (typeof c?.record_id === 'string') newReferences.push(c.record_id)
+          }
+        }
+      }
+
+      const succeeded = parsed && typeof parsed.success === 'boolean'
+        ? parsed.success
+        : !/\b(error|failed|refused|approval_denied)\b/i.test(rawMessage)
+      const summaryEntry = `[${toolName}] ${compactLine(rawMessage, 190)}`
+      if (succeeded) {
+        newCompletedWork.push(summaryEntry)
+      } else {
+        newFailedTools.push(summaryEntry)
+      }
+    } else if (msg.role === 'assistant') {
+      const trimmed = msg.content.trim()
+      if (!trimmed) continue
+      newReferences.push(...extractTextReferences(trimmed))
+      const segments = trimmed
+        .split(/\r?\n|(?<=[。！？.!?])\s+/)
+        .map(s => s.replace(/^[-*•\d.)\s]+/, '').trim())
+        .filter(s => s.length > 3)
+      let capturedDecisionInTurn = false
+      for (const seg of segments) {
+        if (seg.endsWith('?') || seg.endsWith('？')) {
+          rollingQuestions.push(seg)
+          continue
+        }
+        if (DECISION_HINT_RE.test(seg)) {
+          newDecisions.push(seg)
+          capturedDecisionInTurn = true
+        }
+        if (NEXT_STEP_HINT_RE.test(seg)) {
+          newNextSteps.push(seg)
+        }
+      }
+      if (!capturedDecisionInTurn && (!msg.toolCalls || msg.toolCalls.length === 0) && segments.length > 0) {
+        newDecisions.push(segments[0]!)
+      }
+    }
+  }
+
+  return {
+    goal,
+    constraints: mergeBoundedUnique(prev?.constraints ?? [], newConstraints, 20, 10),
+    completedWork: mergeBoundedUnique(prev?.completedWork ?? [], newCompletedWork, 18, 4),
+    decisions: mergeBoundedUnique(prev?.decisions ?? [], newDecisions, 16, 6),
+    failedTools: mergeBoundedUnique(prev?.failedTools ?? [], newFailedTools, 10, 0),
+    openQuestions: mergeBoundedUnique([], rollingQuestions, 8, 0),
+    nextSteps: mergeBoundedUnique(prev?.nextSteps ?? [], newNextSteps, 10, 0),
+    references: mergeBoundedUnique(prev?.references ?? [], newReferences, 24, 8),
+  }
+}
 
 let roleRegistered = false
 function ensureOpticsExpertRole(): void {
@@ -359,21 +549,7 @@ export class AgentService {
       },
       hooks: {
         getHostSnapshot: () => this.getHostSnapshotSync(stores),
-        summarizeContext: ({ previousSummary, messages, signal }): ContextSummary => {
-          signal?.throwIfAborted()
-          const latestUser = messages.findLast(m => m.role === 'user')?.content
-          const goal = (previousSummary?.goal ?? latestUser ?? 'Optical design & verification session').trim() || 'Optical design session'
-          return {
-            goal,
-            constraints: previousSummary?.constraints ?? [],
-            completedWork: previousSummary?.completedWork ?? [],
-            decisions: previousSummary?.decisions ?? [],
-            failedTools: previousSummary?.failedTools ?? [],
-            openQuestions: previousSummary?.openQuestions ?? [],
-            nextSteps: previousSummary?.nextSteps ?? [],
-            references: previousSummary?.references ?? [],
-          }
-        },
+        summarizeContext: input => summarizeCompactedContext(input),
         buildErrorRecovery: failures => {
           const hints: string[] = []
           for (const f of failures) {
@@ -383,6 +559,8 @@ export class AgentService {
               hints.push('The project uses multi-configuration overrides: specify configurationId explicitly in edit_optical_model instead of base pose/model edits.')
             } else if (/COMPOUND|edit-all|scope/i.test(f.errorMessage)) {
               hints.push('Shared or COMPOUND child models require explicit scope="all" in edit_optical_model.')
+            } else if (/GLASS_UNKNOWN/i.test(f.errorMessage)) {
+              hints.push('Unknown glass names are strictly refused (never silently substituted): specify a verified public catalog glass (e.g. N-BK7) or an explicit model glass "GLAS ___BLANK 1 0 <nd> <vd>".')
             } else if (/PRESCRIPTION_IMPORT_INVALID|EDGE_INVALID|SURFACE_INVALID/i.test(f.errorMessage)) {
               hints.push('In .zmx prescriptions, DIAM is clear semi-diameter (clear_radius_mm) and every curved surface must satisfy |1/CURV| >= the element max semi-diameter; alternatively load and scale a verified os-optics-lens record via load_library_resource_to_workspace(scaleFactor=...).')
             } else if (/Unknown task identity|Run this project/i.test(f.errorMessage)) {

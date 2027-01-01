@@ -3,6 +3,7 @@ import { NewProjectModal } from './new-project-modal'
 import { AgentDockPanel } from './agent-dock'
 import { StrictMode, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import type { AgentStreamPacket } from '../shared/agent'
 import type { ProjectBridge, ProjectResult, ProjectSnapshot, ProjectTemplateId } from '../shared/contracts'
 import './style.css'
 import { I18nProvider, useI18n } from './i18n'
@@ -123,6 +124,56 @@ export function WorkspaceApp() {
     return () => window.removeEventListener('rimeoptics:project-opened', listener)
   }, [locale])
   useEffect(() => bridge?.onProgress(log), [])
+
+  const agentSyncRef = useRef({
+    onCalculation: (report: unknown) => {
+      setResult(report)
+      setExternalAnalysis(null)
+      setTab('workspace')
+      const r = report as any
+      if (r?.science?.['optical_scene.json'] || r?.configurationScience) {
+        setWorkspaceTab('opticalPath')
+      }
+      log(t('app.calculated'))
+    },
+    onAnalysis: (analysisReport: unknown) => {
+      setExternalAnalysis(analysisReport)
+      setTab('workspace')
+      setWorkspaceTab('analysis')
+      const a = analysisReport as any
+      if (a?.taskId) log(t('science.returned', { taskId: String(a.taskId) }))
+    },
+  })
+  agentSyncRef.current = {
+    onCalculation: (report: unknown) => {
+      setResult(report)
+      setExternalAnalysis(null)
+      setTab('workspace')
+      const r = report as any
+      if (r?.science?.['optical_scene.json'] || r?.configurationScience) {
+        setWorkspaceTab('opticalPath')
+      }
+      log(t('app.calculated'))
+    },
+    onAnalysis: (analysisReport: unknown) => {
+      setExternalAnalysis(analysisReport)
+      setTab('workspace')
+      setWorkspaceTab('analysis')
+      const a = analysisReport as any
+      if (a?.taskId) log(t('science.returned', { taskId: String(a.taskId) }))
+    },
+  }
+
+  useEffect(() => {
+    if (!bridge?.onAgentEvent) return
+    return bridge.onAgentEvent((packet: AgentStreamPacket) => {
+      if (packet.kind === 'calculation_completed') {
+        agentSyncRef.current.onCalculation(packet.report)
+      } else if (packet.kind === 'analysis_completed') {
+        agentSyncRef.current.onAnalysis(packet.analysis)
+      }
+    })
+  }, [bridge])
 
   useEffect(() => {
     let active = true
@@ -539,23 +590,6 @@ export function WorkspaceApp() {
                 } else {
                   log(t('agent.copyFailed'))
                 }
-              }}
-              onCalculationReport={report => {
-                setResult(report)
-                setExternalAnalysis(null)
-                setTab('workspace')
-                const r = report as any
-                if (r?.science?.['optical_scene.json'] || r?.configurationScience) {
-                  setWorkspaceTab('opticalPath')
-                }
-                log(t('app.calculated'))
-              }}
-              onAnalysisReport={analysisReport => {
-                setExternalAnalysis(analysisReport)
-                setTab('workspace')
-                setWorkspaceTab('analysis')
-                const a = analysisReport as any
-                if (a?.taskId) log(t('science.returned', { taskId: String(a.taskId) }))
               }}
               onLog={log}
             />
