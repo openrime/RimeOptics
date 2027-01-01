@@ -116,6 +116,33 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
 
+export function extractAgentErrorMessage(error: unknown, fallback = 'Agent request failed.'): string {
+  if (error instanceof AggregateError && Array.isArray(error.errors) && error.errors.length > 0) {
+    const outer = error.message.trim()
+    const inner = extractAgentErrorMessage(error.errors[0], '')
+    if (outer && inner && !outer.includes(inner)) return `${outer}: ${inner}`
+    if (inner) return inner
+    if (outer) return outer
+  }
+  if (error instanceof Error) {
+    const trimmed = error.message.trim()
+    if (trimmed.length > 0) return trimmed
+  }
+  if (typeof error === 'string') {
+    const trimmed = error.trim()
+    if (trimmed.length > 0) return trimmed
+  }
+  if (isPlainObject(error)) {
+    if (typeof error.message === 'string' && error.message.trim().length > 0) {
+      return error.message.trim()
+    }
+    if (isPlainObject(error.error) && typeof error.error.message === 'string' && error.error.message.trim().length > 0) {
+      return error.error.message.trim()
+    }
+  }
+  return fallback
+}
+
 function hasExactKeys(v: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): boolean {
   const allowed = new Set([...required, ...optional])
   return required.every(k => Object.hasOwn(v, k)) && Object.keys(v).every(k => allowed.has(k))

@@ -3,7 +3,7 @@ import { validateOptimizeRequest } from '../shared/optimization'
 import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
 import { AgentService } from './agent-service'
-import { validateAgentRequest, type AgentStreamPacket } from '../shared/agent'
+import { extractAgentErrorMessage, validateAgentRequest, type AgentStreamPacket } from '../shared/agent'
 import { DesktopUpdaterService, createElectronNetTransport, resolveReleaseAdvisoryConfig } from './desktop-updater'
 import { validateAppUpdateRequest, type AppUpdateEvent } from '../shared/release-advisory'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, session, shell } from 'electron'
@@ -316,7 +316,7 @@ void app.whenReady().then(async () => {
       return { status: 'ok', value: await agentService.handle(req) }
     } catch (e) {
       const code = (e as { code?: string })?.code
-      return { status: 'error', message: e instanceof Error ? e.message : 'Agent request failed.', ...(code === 'BUSY' ? { code: 'BUSY' as const } : {}) }
+      return { status: 'error', message: extractAgentErrorMessage(e, 'Agent request failed.'), ...(code === 'BUSY' ? { code: 'BUSY' as const } : {}) }
     }
   })
   const readPackagedAdvisory = async () => {

@@ -253,6 +253,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
       }
     } finally {
       setSubmitting(false)
+      updateLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [] }))
     }
   }
 
@@ -274,6 +275,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
       }
     } finally {
       setSubmitting(false)
+      updateLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [] }))
     }
   }
 

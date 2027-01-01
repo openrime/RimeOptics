@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import {
   createAgentRuntime,
   ExpertRoleRegistry,
+  normalizeError,
   registerLLMBackendFor,
   type AgentRuntime,
   type AgentRuntimeEvent,
@@ -11,22 +12,24 @@ import {
   type ContextSummary,
   type ExternalStateBinding,
   type HostSnapshot,
+  type ToolCall,
 } from 'rimeagent'
 import {
   DEFAULT_DESIGN_BRIEF,
   buildAgentPromptBrief,
   type AgentWorkbenchContext,
 } from '../shared/agent-context'
-import type {
-  AgentChatItem,
-  AgentPendingApproval,
-  AgentProposalPayload,
-  AgentProviderUpdate,
-  AgentProviderView,
-  AgentRequest,
-  AgentSessionView,
-  AgentStreamPacket,
-  AgentUiContextInput,
+import {
+  extractAgentErrorMessage,
+  type AgentChatItem,
+  type AgentPendingApproval,
+  type AgentProposalPayload,
+  type AgentProviderUpdate,
+  type AgentProviderView,
+  type AgentRequest,
+  type AgentSessionView,
+  type AgentStreamPacket,
+  type AgentUiContextInput,
 } from '../shared/agent'
 import type { ProjectResult } from '../shared/contracts'
 import type { Locale } from '../shared/i18n'
@@ -286,6 +289,235 @@ export interface AgentServiceOptions {
   readonly promptNewProjectPath?: (suggestedFilename: string) => Promise<string | null>
 }
 
+function sameExternalBinding(a: ExternalStateBinding | undefined, b: ExternalStateBinding | undefined): boolean {
+  return a?.scopeId === b?.scopeId && a?.version === b?.version
+}
+
+const RECOVERABLE_REPLAY_RE = new RegExp([
+  'Tool call has an uncertain external effect',
+  'Tool call id belongs to another run',
+  'Tool call id was reused',
+  'Duplicate tool call id',
+  'Session has duplicate tool-call IDs',
+  'Run has no durable recovery cursor',
+  'Recovery cursor references an invalid checkpoint',
+  'Run has no valid checkpoint boundary',
+  'Checkpoint belongs to another run',
+  'Checkpoint context digest mismatch',
+  'Checkpoint has an invalid assistant suffix',
+  'Checkpoint has an unmatched result suffix',
+  'Checkpoint result has no committed execution',
+  'Checkpoint result artifact mismatch',
+  'Checkpoint adopted unverified state',
+  'Earlier checkpoint digest mismatch',
+  'Invalid checkpoint sequence order',
+  'Missing run state provenance',
+  'Unbound committed execution in state chain',
+  'Invalid committed execution artifact',
+  'Committed execution message digest mismatch',
+  'Committed execution state chain is discontinuous',
+  'Session has an unmatched tool result',
+  'Session has a non-final unfinished tool batch',
+  'Cannot resume a completed or failed run',
+  'Cannot resume a terminal ledger run',
+  'Cannot resume a stale run behind the session head',
+  'Unknown runId',
+].join('|'), 'i')
+
+export function isRecoverableReplayRejection(error: unknown): boolean {
+  const msg = extractAgentErrorMessage(error, '')
+  if (!msg) return false
+  if (RECOVERABLE_REPLAY_RE.test(msg)) return true
+  if (
+    error &&
+    typeof error === 'object' &&
+    !(error instanceof Error) &&
+    (error as { category?: unknown }).category === 'tool_failure' &&
+    (error as { retryable?: unknown }).retryable === false &&
+    !/external state|state binding mismatch/i.test(msg)
+  ) {
+    return true
+  }
+  return false
+}
+
+export interface SessionContinuationSeed {
+  initialMessages: AgentMessage[]
+  continuationPrompt: string
+  danglingToolNames: string[]
+}
+
+export function buildContinuationSeedFromEntries(
+  entries: readonly AgentSessionEntry[],
+  locale: Locale,
+  options?: { forResumeFallback?: boolean },
+): SessionContinuationSeed {
+  const relevant = entries.filter(
+    (
+      e,
+    ): e is Extract<
+      AgentSessionEntry,
+      { kind: 'user_message' | 'assistant_message' | 'tool_result' }
+    > => e.kind === 'user_message' || e.kind === 'assistant_message' || e.kind === 'tool_result',
+  )
+  const nonce = randomUUID().replace(/-/g, '').slice(0, 10)
+  let callCounter = 0
+  const out: AgentMessage[] = []
+  let danglingToolNames: string[] = []
+  let idx = 0
+
+  while (idx < relevant.length) {
+    const entry = relevant[idx]!
+    if (entry.kind === 'user_message') {
+      out.push({
+        id: entry.id,
+        createdAt: entry.ts,
+        role: 'user',
+        content: entry.content,
+      })
+      danglingToolNames = []
+      idx++
+      continue
+    }
+    if (entry.kind === 'assistant_message') {
+      let nextIdx = idx + 1
+      while (nextIdx < relevant.length && relevant[nextIdx]!.kind === 'tool_result') {
+        nextIdx++
+      }
+      const resultPool = relevant.slice(idx + 1, nextIdx) as Array<
+        Extract<AgentSessionEntry, { kind: 'tool_result' }>
+      >
+      const usedResultIndexes = new Set<number>()
+
+      if (!entry.toolCalls || entry.toolCalls.length === 0) {
+        if (entry.content.trim().length > 0) {
+          out.push({
+            id: entry.id,
+            createdAt: entry.ts,
+            role: 'assistant',
+            content: entry.content,
+          })
+        }
+        danglingToolNames = []
+        idx = nextIdx
+        continue
+      }
+
+      const matchedPairs: Array<{
+        tc: ToolCall
+        tr: Extract<AgentSessionEntry, { kind: 'tool_result' }>
+        newId: string
+      }> = []
+      const unmatchedNames: string[] = []
+
+      for (const tc of entry.toolCalls) {
+        let foundPoolIdx = -1
+        for (let rIdx = 0; rIdx < resultPool.length; rIdx++) {
+          if (!usedResultIndexes.has(rIdx) && resultPool[rIdx]!.toolCallId === tc.id) {
+            foundPoolIdx = rIdx
+            break
+          }
+        }
+        if (foundPoolIdx >= 0) {
+          usedResultIndexes.add(foundPoolIdx)
+          const tr = resultPool[foundPoolIdx]!
+          const newId = `hist_${nonce}_${++callCounter}`
+          const rawArgs = typeof tc.function?.arguments === 'string' && tc.function.arguments.trim().length > 0
+            ? tc.function.arguments
+            : '{}'
+          let safeArgs = '{}'
+          try {
+            JSON.parse(rawArgs)
+            safeArgs = rawArgs
+          } catch {
+            safeArgs = '{}'
+          }
+          matchedPairs.push({
+            tc: {
+              id: newId,
+              type: 'function',
+              function: {
+                name: tc.function.name,
+                arguments: safeArgs,
+              },
+            },
+            tr,
+            newId,
+          })
+        } else {
+          unmatchedNames.push(tc.function.name)
+        }
+      }
+
+      if (matchedPairs.length > 0) {
+        out.push({
+          id: entry.id,
+          createdAt: entry.ts,
+          role: 'assistant',
+          content: entry.content,
+          toolCalls: matchedPairs.map(p => p.tc),
+        })
+        for (const p of matchedPairs) {
+          const cleanData =
+            p.tr.result.data &&
+            typeof p.tr.result.data === 'object' &&
+            !Array.isArray(p.tr.result.data)
+              ? (JSON.parse(JSON.stringify(p.tr.result.data)) as Record<string, unknown>)
+              : undefined
+          const neutralResult = {
+            success: Boolean(p.tr.result.success),
+            message: String(p.tr.result.message ?? ''),
+            ...(cleanData !== undefined ? { data: cleanData } : {}),
+          }
+          out.push({
+            id: p.tr.id,
+            createdAt: p.tr.ts,
+            role: 'tool',
+            toolCallId: p.newId,
+            content: JSON.stringify(neutralResult),
+          })
+        }
+      } else if (entry.content.trim().length > 0) {
+        out.push({
+          id: entry.id,
+          createdAt: entry.ts,
+          role: 'assistant',
+          content: entry.content,
+        })
+      }
+
+      danglingToolNames = unmatchedNames
+      idx = nextIdx
+      continue
+    }
+    idx++
+  }
+
+  let continuationPrompt = locale === 'zh-CN'
+    ? '继续执行并完成上一轮中断的任务。'
+    : 'Continue and complete the interrupted task.'
+
+  if (options?.forResumeFallback) {
+    if (out.at(-1)?.role === 'user') {
+      const trailingUser = out.pop()!
+      if (trailingUser.content.trim().length > 0) {
+        continuationPrompt = trailingUser.content
+      }
+    } else if (danglingToolNames.length > 0) {
+      const joined = danglingToolNames.join(', ')
+      continuationPrompt = locale === 'zh-CN'
+        ? `继续执行上一轮中断的任务（上一轮在 ${joined} 完成提交前中断，项目快照未改变；请基于已完成的步骤与当前项目状态继续执行）。`
+        : `Continue the interrupted task (the previous call to ${joined} was interrupted before committing and the project snapshot is unchanged; proceed from the completed steps and current project state).`
+    }
+  }
+
+  return {
+    initialMessages: out,
+    continuationPrompt,
+    danglingToolNames,
+  }
+}
+
 export class AgentService {
   readonly providerStore: AgentProviderConfigStore
   private readonly backend: RimeOpticsLLMBackend
@@ -528,7 +760,12 @@ export class AgentService {
     }
   }
 
-  private createRuntimeInstance(stores: ManagedAgentWorkspaceStores, sessionId: string, llmConfig: Parameters<typeof createAgentRuntime>[0]['llmConfig']): AgentRuntime {
+  private createRuntimeInstance(
+    stores: ManagedAgentWorkspaceStores,
+    sessionId: string,
+    llmConfig: Parameters<typeof createAgentRuntime>[0]['llmConfig'],
+    initialMessages?: readonly AgentMessage[],
+  ): AgentRuntime {
     const toolHost = {
       workspace: this.options.workspace,
       operations: this.options.operations,
@@ -563,8 +800,9 @@ export class AgentService {
       ledger: stores.ledger,
       tools,
       approval,
+      ...(initialMessages && initialMessages.length > 0 ? { initialMessages: [...initialMessages] } : {}),
       executor: { parallelReadOnly: true },
-      maxIterations: 12,
+      maxIterations: 25,
       locale,
       context: {
         contextTokens: 65536,
@@ -687,8 +925,17 @@ export class AgentService {
       const checkpoints = await stores.sessionStore.listCheckpoints(sessionId)
       const latestRunCp = checkpoints.findLast(cp => cp.runId === headRunId)
       if (latestRunCp) {
-        const expected = latestRunCp.externalStateBinding
-        staleBindingConflict = expected?.scopeId !== currentBinding?.scopeId || expected?.version !== currentBinding?.version
+        let expected = latestRunCp.externalStateBinding
+        const cpSeq = latestRunCp.seq ?? 0
+        const runRecords = await stores.ledger.query(headRunId).catch(() => [])
+        for (const rec of runRecords) {
+          if (rec.seq <= cpSeq || rec.event.kind !== 'tool_exec') continue
+          const change = rec.event.receipt?.stateChange
+          if (change && sameExternalBinding(expected, change.before)) {
+            expected = change.after
+          }
+        }
+        staleBindingConflict = !sameExternalBinding(expected, currentBinding)
       }
 
       const lastAwaiting = headEntries.findLast(e => e.kind === 'run_awaiting_approval' && e.runId === headRunId)
@@ -843,6 +1090,38 @@ export class AgentService {
     return finalView
   }
 
+  private async closeUnfinishedSessionAndRotate(
+    stores: ManagedAgentWorkspaceStores,
+    sessionId: string,
+    reasonError?: unknown,
+  ): Promise<{ targetStores: ManagedAgentWorkspaceStores; nextSessionId: string; priorEntries: AgentSessionEntry[] }> {
+    const snap = await stores.sessionStore.load(sessionId)
+    const priorEntries = [...(snap?.entries ?? [])]
+    const headStartIdx = priorEntries.findLastIndex(e => e.kind === 'run_started')
+    const headStart = headStartIdx >= 0 ? priorEntries[headStartIdx] : undefined
+    const headRunId = headStart?.kind === 'run_started' ? headStart.runId : null
+    if (headRunId) {
+      const alreadyTerminal = priorEntries
+        .slice(headStartIdx)
+        .some(e => (e.kind === 'run_completed' || e.kind === 'run_failed') && e.runId === headRunId)
+      if (!alreadyTerminal && reasonError !== undefined) {
+        await stores.sessionStore.append(sessionId, {
+          id: `fail_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+          ts: Date.now(),
+          kind: 'run_failed',
+          runId: headRunId,
+          error: normalizeError(reasonError),
+        }).catch(() => {})
+      }
+    }
+
+    await this.migrateFinishedWorkbenchSessionIfLoaded(stores, sessionId).catch(() => {})
+    const targetStores = await this.activeStores()
+    const nextSessionId = await targetStores.createNewSession()
+    this.backend.rememberToolCallIds(await targetStores.knownToolCallIds())
+    return { targetStores, nextSessionId, priorEntries }
+  }
+
   async handle(request: AgentRequest): Promise<unknown> {
     if (request.kind === 'getState') {
       return this.getState()
@@ -887,32 +1166,78 @@ export class AgentService {
 
     try {
       await this.refreshCachedEnvId()
-      const stores = await this.activeStores()
+      let stores = await this.activeStores()
       let sessionId = stores.getActiveSessionId()
+      this.backend.rememberToolCallIds(await stores.knownToolCallIds())
       const currentView = await this.getState()
 
       if (request.kind === 'send') {
         if (currentView.state === 'awaiting_approval' && !currentView.staleBindingConflict) {
           throw new Error('Resolve (approve or deny) the pending proposal card above before sending a new message, or start a new session.')
         }
+        let initialMessages: AgentMessage[] | undefined
         // If the previous head run in this session was interrupted or invalidated by manual project edits,
-        // preserve its immutable ledger/history and transparently rotate to a clean session for the new prompt.
+        // preserve its immutable ledger/history and transparently rotate to a clean session seeded with completed context.
         if (currentView.state === 'interrupted' || (currentView.state === 'awaiting_approval' && currentView.staleBindingConflict)) {
-          sessionId = await stores.createNewSession()
+          const rotated = await this.closeUnfinishedSessionAndRotate(
+            stores,
+            sessionId,
+            new Error('Interrupted run superseded by follow-up user prompt'),
+          )
+          stores = rotated.targetStores
+          sessionId = rotated.nextSessionId
+          const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
+            forResumeFallback: false,
+          })
+          initialMessages = seed.initialMessages
         }
         const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
         const boundConfig = this.backend.bindKind(llmConfig, kind)
-        const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
+        const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig, initialMessages)
         const controller = new AbortController()
         return await this.consumeStream(stores, sessionId, runtime, runtime.run(request.message, controller.signal), controller)
       }
 
       if (request.kind === 'resume') {
+        if (currentView.staleBindingConflict) {
+          throw new Error(
+            this.options.getLocale() === 'zh-CN'
+              ? '当前项目在中断后已被外部修改，快照不一致；请直接发送新消息基于最新项目状态继续。'
+              : 'The active project changed after the run was interrupted; send a new message to continue from the current project state.',
+          )
+        }
         const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
         const boundConfig = this.backend.bindKind(llmConfig, kind)
+        const bindingBeforeResume = this.currentBindingSync(stores)
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
         const controller = new AbortController()
-        return await this.consumeStream(stores, sessionId, runtime, runtime.resume(request.runId, controller.signal), controller)
+        try {
+          return await this.consumeStream(stores, sessionId, runtime, runtime.resume(request.runId, controller.signal), controller)
+        } catch (err) {
+          const bindingAfterFailure = this.currentBindingSync(stores)
+          if (
+            !controller.signal.aborted &&
+            sameExternalBinding(bindingBeforeResume, bindingAfterFailure) &&
+            isRecoverableReplayRejection(err)
+          ) {
+            const rotated = await this.closeUnfinishedSessionAndRotate(stores, sessionId, err)
+            stores = rotated.targetStores
+            sessionId = rotated.nextSessionId
+            const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
+              forResumeFallback: true,
+            })
+            const followupRuntime = this.createRuntimeInstance(stores, sessionId, boundConfig, seed.initialMessages)
+            const followupController = new AbortController()
+            return await this.consumeStream(
+              stores,
+              sessionId,
+              followupRuntime,
+              followupRuntime.run(seed.continuationPrompt, followupController.signal),
+              followupController,
+            )
+          }
+          throw err
+        }
       }
 
       if (request.kind === 'resolveApproval') {
