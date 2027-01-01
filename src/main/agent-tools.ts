@@ -11,7 +11,7 @@ import {
   type PreflightDecision,
   type ToolCallContext,
 } from 'rimeagent'
-import type { AgentProposalFieldDiff, AgentProposalPayload } from '../shared/agent'
+import { extractAgentErrorMessage, type AgentProposalFieldDiff, type AgentProposalPayload } from '../shared/agent'
 import { validateInterop } from '../shared/interop'
 import { reachableModels, type ModelEdit } from '../shared/model-editor'
 import { verificationPassed } from '../shared/optimization'
@@ -981,7 +981,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
   }
 
   const formatToolError = (e: unknown, fallback: string): string => {
-    const msg = e instanceof Error ? e.message : fallback
+    const msg = extractAgentErrorMessage(e, fallback)
     if (/Cannot start the private runtime|Bundled uv is missing/i.test(msg)) {
       return `${msg} Call prepare_private_runtime now to request one-click user approval to automatically bootstrap and install the isolated Python 3.12 + os-optics-lens runtime right inside the chat dock.`
     }
@@ -1253,7 +1253,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       type: 'object',
       properties: {},
     },
-    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
+    annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
     async execute() {
       const before = host.getBinding()
       if (!store.loaded) return failResult('Open or load a native project before running a simulation.')
@@ -1342,7 +1342,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       },
       required: ['taskId', 'kind'],
     },
-    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
+    annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
     async execute(args) {
       const before = host.getBinding()
       if (!store.loaded) return failResult('Open and run a project before requesting analysis.')
@@ -1407,7 +1407,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       },
       required: ['action'],
     },
-    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
+    annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
     async execute(args) {
       const before = host.getBinding()
       if (!store.loaded) return failResult('Open the optimization project first.')

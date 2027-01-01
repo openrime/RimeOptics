@@ -572,6 +572,20 @@ class FileAgentLedger implements RuntimeLedger {
       return state.ledger.query(runId)
     })
   }
+
+  knownToolCallIds(): Promise<string[]> {
+    return this.serialize(async () => {
+      const state = await this.loadVerifiedLedger()
+      const ids = new Set<string>()
+      for (const rec of state.records) {
+        const ev = rec.event as { toolCallId?: unknown }
+        if (typeof ev?.toolCallId === 'string' && ev.toolCallId.length > 0) {
+          ids.add(ev.toolCallId)
+        }
+      }
+      return [...ids]
+    })
+  }
 }
 
 export interface ManagedAgentWorkspaceStores {
@@ -586,6 +600,7 @@ export interface ManagedAgentWorkspaceStores {
   listSessions(): AgentSessionSummary[]
   createNewSession(title?: string): Promise<string>
   selectSession(sessionId: string): Promise<string>
+  knownToolCallIds(): Promise<string[]>
 }
 
 export async function openProjectAgentStores(
@@ -665,6 +680,20 @@ export async function openProjectAgentStores(
       await persistIndex()
       return sessionId
     },
+    async knownToolCallIds() {
+      const ids = new Set<string>(await ledger.knownToolCallIds())
+      const activeSnap = await sessionStore.load(index.activeSessionId).catch(() => null)
+      for (const entry of activeSnap?.entries ?? []) {
+        if (entry.kind === 'assistant_message') {
+          for (const tc of entry.toolCalls ?? []) {
+            if (tc.id) ids.add(tc.id)
+          }
+        } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+          if (entry.toolCallId) ids.add(entry.toolCallId)
+        }
+      }
+      return [...ids]
+    },
   }
 }
 
@@ -719,6 +748,28 @@ export function createInMemoryWorkbenchStores(): ManagedAgentWorkspaceStores {
       }
       activeSessionId = sessionId
       return activeSessionId
+    },
+    async knownToolCallIds() {
+      const ids = new Set<string>()
+      for (const summary of sessions) {
+        const snap = await sessionStore.load(summary.sessionId).catch(() => null)
+        for (const entry of snap?.entries ?? []) {
+          if (entry.kind === 'assistant_message') {
+            for (const tc of entry.toolCalls ?? []) {
+              if (tc.id) ids.add(tc.id)
+            }
+          } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+            if (entry.toolCallId) ids.add(entry.toolCallId)
+          }
+          if (entry.kind === 'run_started') {
+            for (const rec of await ledger.query(entry.runId)) {
+              const ev = rec.event as { toolCallId?: unknown }
+              if (typeof ev?.toolCallId === 'string' && ev.toolCallId.length > 0) ids.add(ev.toolCallId)
+            }
+          }
+        }
+      }
+      return [...ids]
     },
   }
 }

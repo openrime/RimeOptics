@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  extractAgentErrorMessage,
   validateAgentRequest,
   type AgentProposalPayload,
   type AgentSessionView,
@@ -1321,5 +1322,809 @@ describe('review regression safeguards: incremental compaction, storage byte bou
     await store.travel('redo')
     expect(store.snapshot().text).toBe(nextText)
     expect((await readNotices(projPath))?.equals(validNotices)).toBe(true)
+  })
+})
+
+describe('interrupted session resume (继续运行), replay recovery, and tool-call ID deduplication', { timeout: 30_000 }, () => {
+  const noopTestCipher: SecretCipher = {
+    isAvailable: () => false,
+    encrypt: s => s,
+    decrypt: s => s,
+  }
+
+  it('extracts human-readable messages from plain NormalizedError objects and AggregateErrors instead of generic fallback', () => {
+    expect(
+      extractAgentErrorMessage({
+        category: 'tool_failure',
+        message: 'Tool call has an uncertain external effect',
+        retryable: false,
+      }),
+    ).toBe('Tool call has an uncertain external effect')
+
+    expect(
+      extractAgentErrorMessage(
+        new AggregateError(
+          [{ category: 'tool_failure', message: 'Duplicate tool call id in state history', retryable: false }],
+          'Failed to persist run failure',
+        ),
+      ),
+    ).toContain('Duplicate tool call id in state history')
+
+    expect(extractAgentErrorMessage(null, 'Agent request failed.')).toBe('Agent request failed.')
+  })
+
+  it('deduplicates missing or repeated "call_0" tool_call IDs across turns and app restarts and normalizes zero-arg Anthropic calls', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'dedup-calls.json')
+    await writeFile(
+      projPath,
+      JSON.stringify(
+        {
+          schema: 'opensci.project',
+          project_schema_version: '2.0',
+          components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+          optical_models: [],
+          observations: [],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    const projectStore = new ProjectStore()
+    await projectStore.load(projPath)
+
+    let simRuns = 0
+    const mockWorkspace: any = {
+      store: projectStore,
+      engine: {
+        activeEnvironment: async () => ({ envId: 'env-dedup' }),
+      },
+      history: async () => [],
+      run: async () => {
+        simRuns++
+        const sha = createHash('sha256').update(projectStore.bytes()).digest('hex')
+        return {
+          taskId: `11111111-2222-4333-8444-${String(simRuns).padStart(12, '0')}`,
+          inputSha256: sha,
+          command: { exitCode: 0, cancelled: false },
+          summary: { ok: true },
+          science: {},
+          scienceErrors: {},
+          artifacts: [],
+        }
+      },
+    }
+    const mockOperations: any = {
+      activeId: () => null,
+      cancel: async () => ({ id: '', state: 'cancelling' }),
+      current: async () => ({ list: () => [] }),
+      run: async (_type: string, fn: () => Promise<unknown>) => fn(),
+    }
+
+    // Gateway always emits colliding id="call_0" (or empty id="") and empty arguments="" across multiple turns AND across service restarts!
+    let turn = 0
+    const collidingFetch = async () => {
+      turn++
+      if (turn === 1) {
+        // Missing id + empty arguments string
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"inspect_project","arguments":""}}]},"finish_reason":"tool_calls"}]}',
+          'data: [DONE]',
+        ])
+      }
+      if (turn === 2) {
+        // Explicit "call_0"
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"run_simulation","arguments":""}}]},"finish_reason":"stop"}]}',
+          'data: [DONE]',
+        ])
+      }
+      if (turn === 3) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"content":"First run done."},"finish_reason":"stop"}]}',
+          'data: [DONE]',
+        ])
+      }
+      if (turn === 4) {
+        // Reuses "call_0" again in a second run (and after service restart sharing FileAgentLedger on disk)!
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"run_simulation","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}',
+          'data: [DONE]',
+        ])
+      }
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"Second run after restart done."},"finish_reason":"stop"}]}',
+        'data: [DONE]',
+      ])
+    }
+
+    let busy = false
+    const createSvc = () =>
+      new AgentService({
+        workspace: mockWorkspace,
+        operations: mockOperations,
+        interop: {} as any,
+        optimization: {} as any,
+        providerConfigPath: join(dir, 'providers.json'),
+        cipher: noopTestCipher,
+        fetchImpl: collidingFetch,
+        getLocale: () => 'zh-CN',
+        acquireBusy: () => {
+          if (busy) return false
+          busy = true
+          return true
+        },
+        releaseBusy: () => {
+          busy = false
+        },
+        emitPacket: () => {},
+        emitProjectChanged: () => {},
+        emitProgress: () => {},
+      })
+
+    const svc1 = createSvc()
+    await svc1.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+    const view1 = (await svc1.handle({ kind: 'send', message: '检查并仿真' })) as AgentSessionView
+    expect(view1.state).toBe('settled')
+    expect(simRuns).toBe(1)
+
+    // Restart service from persisted .rimeoptics/agent/ sidecar and send another prompt that emits "call_0" again
+    const svc2 = createSvc()
+    const view2 = (await svc2.handle({ kind: 'send', message: '再跑一次仿真' })) as AgentSessionView
+    expect(view2.state).toBe('settled')
+    expect(simRuns).toBe(2)
+    expect(view2.items.some(i => i.kind === 'assistant' && i.content.includes('Second run after restart done.'))).toBe(true)
+
+    // Also verify Anthropic zero-arg tool_use (no input_json_delta) & pre-populated content_block.input fallback
+    const anthropicBackend = new RimeOpticsLLMBackend(async () =>
+      sseResponse([
+        'event: content_block_start',
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_zero","name":"run_simulation","input":{}}}',
+        '',
+        'event: content_block_start',
+        'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"","name":"inspect_library_resource","input":{"action":"discover"}}}',
+        '',
+        'event: message_delta',
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":20,"output_tokens":10}}',
+        '',
+      ]),
+    )
+    const antCfg = anthropicBackend.bindKind(
+      {
+        baseUrl: 'https://api.anthropic.com',
+        apiKey: 'sk-ant',
+        model: 'claude-sonnet-4-20250514',
+        provider: 'anthropic',
+        directMode: true,
+      },
+      'anthropic',
+    )
+    const antChunks = []
+    for await (const chunk of anthropicBackend.streamChat(antCfg, [{ role: 'user', content: 'run' }])) {
+      antChunks.push(chunk)
+    }
+    const antToolChunk = antChunks.find(c => c.type === 'tool_calls_complete')
+    expect(antToolChunk?.type).toBe('tool_calls_complete')
+    if (antToolChunk?.type === 'tool_calls_complete') {
+      expect(antToolChunk.toolCalls[0]?.function.arguments).toBe('{}')
+      expect(antToolChunk.toolCalls[1]?.id).toMatch(/^call_/)
+      expect(JSON.parse(antToolChunk.toolCalls[1]!.function.arguments)).toEqual({ action: 'discover' })
+    }
+  })
+
+  it('natively resumes (继续运行) an interrupted run_simulation when uncommitted tool_intent is in ledger', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'resume-sim.json')
+    await writeFile(
+      projPath,
+      JSON.stringify(
+        {
+          schema: 'opensci.project',
+          project_schema_version: '2.0',
+          components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+          optical_models: [],
+          observations: [],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    const projectStore = new ProjectStore()
+    await projectStore.load(projPath)
+
+    let interruptFirstSimAttempt = true
+    let completedSimCount = 0
+
+    const mockWorkspace: any = {
+      store: projectStore,
+      engine: {
+        activeEnvironment: async () => ({ envId: 'env-resume-sim' }),
+      },
+      history: async () => [],
+      run: async () => {
+        if (interruptFirstSimAttempt) {
+          interruptFirstSimAttempt = false
+          // Simulate an unexpected engine/subprocess termination during run_simulation while user/timeout aborts the run
+          svc.abort()
+          throw new Error('Subprocess interrupted mid-simulation')
+        }
+        completedSimCount++
+        const sha = createHash('sha256').update(projectStore.bytes()).digest('hex')
+        return {
+          taskId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+          inputSha256: sha,
+          command: { exitCode: 0, cancelled: false },
+          summary: { rays: 1024 },
+          science: {},
+          scienceErrors: {},
+          artifacts: [],
+        }
+      },
+    }
+    const mockOperations: any = {
+      activeId: () => null,
+      cancel: async () => ({ id: '', state: 'cancelling' }),
+      current: async () => ({ list: () => [] }),
+      run: async (_type: string, fn: () => Promise<unknown>) => fn(),
+    }
+
+    let llmCalls = 0
+    const mockFetch = async () => {
+      llmCalls++
+      if (llmCalls === 1) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sim_interrupt","type":"function","function":{"name":"run_simulation","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}',
+          'data: [DONE]',
+        ])
+      }
+      // After resume: if previous attempt recorded cancelled failure or re-ran directly, ensure simulation finishes and summarize
+      if (completedSimCount === 0) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sim_retry","type":"function","function":{"name":"run_simulation","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}',
+          'data: [DONE]',
+        ])
+      }
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"恢复运行后仿真已完成（1024 条光线）。"},"finish_reason":"stop"}]}',
+        'data: [DONE]',
+      ])
+    }
+
+    let busy = false
+    const svc = new AgentService({
+      workspace: mockWorkspace,
+      operations: mockOperations,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopTestCipher,
+      fetchImpl: mockFetch,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => {
+        if (busy) return false
+        busy = true
+        return true
+      },
+      releaseBusy: () => {
+        busy = false
+      },
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    const interruptedView = (await svc.handle({ kind: 'send', message: '运行当前项目仿真' })) as AgentSessionView
+    expect(interruptedView.state).toBe('interrupted')
+    expect(interruptedView.staleBindingConflict).toBe(false)
+    expect(interruptedView.resumableRunId).toBeTruthy()
+    const originalSessionId = interruptedView.sessionId
+
+    // Also test the exact crash-before-tool_exec scenario by inspecting/resuming directly:
+    const resumedView = (await svc.handle({
+      kind: 'resume',
+      runId: interruptedView.resumableRunId!,
+    })) as AgentSessionView
+
+    expect(resumedView.sessionId).toBe(originalSessionId)
+    expect(resumedView.state).toBe('settled')
+    expect(completedSimCount).toBe(1)
+    expect(resumedView.items.some(i => i.kind === 'assistant' && i.content.includes('恢复运行后仿真已完成'))).toBe(true)
+  })
+
+  it('seamlessly falls back to a seeded continuation session on resume (继续运行) when strict replay is blocked by an uncommitted non-idempotent tool_intent or legacy duplicate tool_call IDs', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'fallback-resume.json')
+    await writeFile(
+      projPath,
+      JSON.stringify(
+        {
+          schema: 'opensci.project',
+          project_schema_version: '2.0',
+          components: [{ instance_id: 'L1', nominal_pose: { position_mm: [10, 0, 0] } }],
+          optical_models: [],
+          observations: [],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    const projectStore = new ProjectStore()
+    await projectStore.load(projPath)
+
+    const { computeContextDigest } = await import('rimeagent')
+    const stores = await openProjectAgentStores(projPath)
+    const brokenSessionId = stores.getActiveSessionId()
+    const sha = createHash('sha256').update(projectStore.bytes()).digest('hex')
+    const binding = { scopeId: stores.scopeId!, version: `${sha}@env-fb` }
+
+    // Seed a realistic crash state on disk:
+    // Turn 1 completed inspect_project, Turn 2 approved edit_component_pose and crashed right AFTER writing tool_intent to ledger
+    // (before tool_exec committed and before project bytes changed -> RimeAgent throws replayError("Tool call has an uncertain external effect")!)
+    const runId = 'run_uncertain_crash_1'
+    const tcRead = {
+      id: 'call_0',
+      type: 'function' as const,
+      function: { name: 'inspect_project', arguments: '{}' },
+    }
+    const tcMutate = {
+      id: 'call_mut_crash',
+      type: 'function' as const,
+      function: { name: 'edit_component_pose', arguments: '{"instanceId":"L1","position":[20,0,0]}' },
+    }
+    const readResult = { success: true, message: 'Inspected active project fallback-resume.json (1 component).' }
+
+    await stores.sessionStore.append(brokenSessionId, { id: 'e1', ts: 100, kind: 'run_started', runId })
+    await stores.sessionStore.append(brokenSessionId, {
+      id: 'e2',
+      ts: 101,
+      kind: 'user_message',
+      content: '先检查项目，然后汇报当前 L1 坐标',
+    })
+    await stores.sessionStore.append(brokenSessionId, {
+      id: 'e3',
+      ts: 102,
+      kind: 'assistant_message',
+      content: '正在检查项目结构…',
+      toolCalls: [tcRead],
+    })
+    await stores.artifactStore.put({
+      artifactId: 'art_read_1',
+      sessionId: brokenSessionId,
+      contentType: 'application/json',
+      value: readResult,
+    })
+    const readArgsDigest = computeContextDigest([
+      { id: 'digest', createdAt: 0, role: 'assistant', content: '', toolCalls: [tcRead] },
+    ])
+    const msgBytes = new TextEncoder().encode(JSON.stringify(readResult.message))
+    let fnv = 0x811c9dc5
+    for (const b of msgBytes) fnv = Math.imul(fnv ^ b, 0x01000193) >>> 0
+    const msgDigest = fnv.toString(16).padStart(8, '0')
+
+    await stores.ledger.append({
+      runId,
+      seq: 1,
+      ts: 103,
+      event: { kind: 'tool_intent', toolCallId: tcRead.id, tool: 'inspect_project', argsDigest: readArgsDigest },
+    })
+    await stores.ledger.append({
+      runId,
+      seq: 2,
+      ts: 104,
+      event: {
+        kind: 'tool_exec',
+        toolCallId: tcRead.id,
+        tool: 'inspect_project',
+        argsDigest: readArgsDigest,
+        outcome: 'success',
+        messageDigest: msgDigest,
+        artifactId: 'art_read_1',
+      },
+    })
+    await stores.sessionStore.append(brokenSessionId, {
+      id: 'e4',
+      ts: 105,
+      kind: 'tool_result',
+      toolCallId: tcRead.id,
+      result: readResult,
+      artifactId: 'art_read_1',
+    })
+    await stores.sessionStore.append(brokenSessionId, {
+      id: 'e5',
+      ts: 106,
+      kind: 'assistant_message',
+      content: '',
+      toolCalls: [tcMutate],
+    })
+    const mutArgsDigest = computeContextDigest([
+      { id: 'digest', createdAt: 0, role: 'assistant', content: '', toolCalls: [tcMutate] },
+    ])
+    await stores.sessionStore.append(brokenSessionId, {
+      id: 'e_req',
+      ts: 107,
+      kind: 'approval_requested',
+      runId,
+      toolCallId: tcMutate.id,
+      reason: 'Update L1 pose',
+      argsDigest: mutArgsDigest,
+      externalStateBinding: binding,
+    })
+    await stores.sessionStore.append(brokenSessionId, {
+      id: 'e_res',
+      ts: 108,
+      kind: 'approval_resolved',
+      runId,
+      toolCallId: tcMutate.id,
+      decision: 'allow',
+      by: 'user',
+    })
+    // Uncommitted non-idempotent tool_intent in ledger after user approval!
+    await stores.ledger.append({
+      runId,
+      seq: 3,
+      ts: 109,
+      event: {
+        kind: 'tool_intent',
+        toolCallId: tcMutate.id,
+        tool: 'edit_component_pose',
+        argsDigest: mutArgsDigest,
+      },
+    })
+    const projectedSoFar = [
+      { id: 'e2', createdAt: 101, role: 'user' as const, content: '先检查项目，然后汇报当前 L1 坐标' },
+      { id: 'e3', createdAt: 102, role: 'assistant' as const, content: '正在检查项目结构…', toolCalls: [tcRead] },
+      { id: 'e4', createdAt: 105, role: 'tool' as const, toolCallId: tcRead.id, content: JSON.stringify(readResult) },
+      { id: 'e5', createdAt: 106, role: 'assistant' as const, content: '', toolCalls: [tcMutate] },
+    ]
+    await stores.sessionStore.saveCheckpoint({
+      checkpointId: 'cp_crash_1',
+      sessionId: brokenSessionId,
+      createdAt: 110,
+      entrySeq: 7,
+      contextDigest: computeContextDigest(projectedSoFar),
+      runId,
+      seq: 4,
+      externalStateBinding: binding,
+    })
+    await stores.sessionStore.append(brokenSessionId, {
+      id: 'e6',
+      ts: 111,
+      kind: 'run_state',
+      runId,
+      seq: 4,
+      iteration: 1,
+      phase: 'tools',
+      activeRoleId: 'optics-engineer',
+      checkpointId: 'cp_crash_1',
+    })
+
+    let receivedHistoryMessages: any[] = []
+    const mockFetch = async (_url: unknown, init?: RequestInit) => {
+      const parsedBody = JSON.parse(String(init?.body ?? '{}'))
+      receivedHistoryMessages = parsedBody.messages ?? []
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"已从中断处无缝继续：当前 L1 位于 X=10 mm，未写入未确认的变更。"},"finish_reason":"stop"}]}',
+        'data: [DONE]',
+      ])
+    }
+
+    let busy = false
+    const svc = new AgentService({
+      workspace: {
+        store: projectStore,
+        engine: { activeEnvironment: async () => ({ envId: 'env-fb' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopTestCipher,
+      fetchImpl: mockFetch,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => {
+        if (busy) return false
+        busy = true
+        return true
+      },
+      releaseBusy: () => {
+        busy = false
+      },
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    const stateBeforeResume = await svc.getState()
+    expect(stateBeforeResume.state).toBe('interrupted')
+    expect(stateBeforeResume.staleBindingConflict).toBe(false)
+    expect(stateBeforeResume.resumableRunId).toBe(runId)
+
+    // Clicking "继续运行" triggers replayError("Tool call has an uncertain external effect") internally
+    // and seamlessly recovers via a continuation session seeded with prior completed turns!
+    const recoveredView = (await svc.handle({
+      kind: 'resume',
+      runId,
+    })) as AgentSessionView
+
+    expect(recoveredView.state).toBe('settled')
+    expect(recoveredView.sessionId).not.toBe(brokenSessionId)
+    // Prior completed user + inspect_project tool turn AND final assistant response are ALL preserved in the UI!
+    expect(recoveredView.items.some(i => i.kind === 'user' && i.content.includes('先检查项目'))).toBe(true)
+    expect(recoveredView.items.some(i => i.kind === 'tool_result' && i.message.includes('Inspected active project'))).toBe(true)
+    expect(recoveredView.items.some(i => i.kind === 'assistant' && i.content.includes('已从中断处无缝继续'))).toBe(true)
+    // LLM received the prior inspect_project result in messages so it didn't lose context!
+    expect(
+      receivedHistoryMessages.some(
+        m => m.role === 'tool' && typeof m.content === 'string' && m.content.includes('Inspected active project'),
+      ),
+    ).toBe(true)
+
+    // Sub-case B: Legacy persisted session on disk containing duplicate "call_0" tool_call IDs
+    // (loadResumeState throws rejectRecovery("Duplicate tool call id in state history") BEFORE validated=true)
+    const dupSessionId = await stores.createNewSession('Legacy duplicate call_0 session')
+    const dupRunId = 'run_legacy_dup_call0'
+    const dupCall1 = { id: 'call_0', type: 'function' as const, function: { name: 'inspect_project', arguments: '{}' } }
+    const dupCall2 = { id: 'call_0', type: 'function' as const, function: { name: 'list_project_tasks', arguments: '{}' } }
+    await stores.sessionStore.append(dupSessionId, { id: 'd1', ts: 200, kind: 'run_started', runId: dupRunId })
+    await stores.sessionStore.append(dupSessionId, { id: 'd2', ts: 201, kind: 'user_message', content: '查看项目与历史任务' })
+    await stores.sessionStore.append(dupSessionId, { id: 'd3', ts: 202, kind: 'assistant_message', content: '', toolCalls: [dupCall1] })
+    await stores.sessionStore.append(dupSessionId, { id: 'd4', ts: 203, kind: 'tool_result', toolCallId: 'call_0', result: readResult })
+    await stores.sessionStore.append(dupSessionId, { id: 'd5', ts: 204, kind: 'assistant_message', content: '', toolCalls: [dupCall2] })
+    const dupProjected = [
+      { id: 'd2', createdAt: 201, role: 'user' as const, content: '查看项目与历史任务' },
+      { id: 'd3', createdAt: 202, role: 'assistant' as const, content: '', toolCalls: [dupCall1] },
+      { id: 'd4', createdAt: 203, role: 'tool' as const, toolCallId: 'call_0', content: JSON.stringify(readResult) },
+      { id: 'd5', createdAt: 204, role: 'assistant' as const, content: '', toolCalls: [dupCall2] },
+    ]
+    await stores.sessionStore.saveCheckpoint({
+      checkpointId: 'cp_dup_1',
+      sessionId: dupSessionId,
+      createdAt: 205,
+      entrySeq: 5,
+      contextDigest: computeContextDigest(dupProjected),
+      runId: dupRunId,
+      seq: 1,
+      externalStateBinding: binding,
+    })
+    await stores.sessionStore.append(dupSessionId, {
+      id: 'd6',
+      ts: 206,
+      kind: 'run_state',
+      runId: dupRunId,
+      seq: 1,
+      iteration: 1,
+      phase: 'tools',
+      activeRoleId: 'optics-engineer',
+      checkpointId: 'cp_dup_1',
+    })
+
+    // Reload a fresh AgentService seeing dupSessionId as active
+    const svcDup = new AgentService({
+      workspace: {
+        store: projectStore,
+        engine: { activeEnvironment: async () => ({ envId: 'env-fb' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopTestCipher,
+      fetchImpl: mockFetch,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => {
+        if (busy) return false
+        busy = true
+        return true
+      },
+      releaseBusy: () => {
+        busy = false
+      },
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    const dupBefore = await svcDup.getState()
+    expect(dupBefore.sessionId).toBe(dupSessionId)
+    expect(dupBefore.state).toBe('interrupted')
+    expect(dupBefore.resumableRunId).toBe(dupRunId)
+
+    const dupRecovered = (await svcDup.handle({ kind: 'resume', runId: dupRunId })) as AgentSessionView
+    expect(dupRecovered.state).toBe('settled')
+    expect(dupRecovered.sessionId).not.toBe(dupSessionId)
+    expect(dupRecovered.items.some(i => i.kind === 'user' && i.content === '查看项目与历史任务')).toBe(true)
+    expect(dupRecovered.items.some(i => i.kind === 'assistant' && i.content.includes('已从中断处无缝继续'))).toBe(true)
+  })
+
+  it('tracks post-checkpoint committed stateChange receipts in projectEntriesToView and rejects external stale conflicts clearly', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'state-chain.json')
+    const v1Text = JSON.stringify(
+      {
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [10, 0, 0] } }],
+      },
+      null,
+      2,
+    )
+    const v2Text = JSON.stringify(
+      {
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [25, 0, 0] } }],
+      },
+      null,
+      2,
+    )
+    await writeFile(projPath, v1Text, 'utf8')
+    const projectStore = new ProjectStore()
+    await projectStore.load(projPath)
+
+    const { computeContextDigest } = await import('rimeagent')
+    const stores = await openProjectAgentStores(projPath)
+    const sid = stores.getActiveSessionId()
+    const v1Sha = createHash('sha256').update(Buffer.from(v1Text, 'utf8')).digest('hex')
+    const v2Sha = createHash('sha256').update(Buffer.from(v2Text, 'utf8')).digest('hex')
+    const b1 = { scopeId: stores.scopeId!, version: `${v1Sha}@env-sc` }
+    const b2 = { scopeId: stores.scopeId!, version: `${v2Sha}@env-sc` }
+
+    const runId = 'run_state_chain_1'
+    const tcMut = {
+      id: 'call_sc_1',
+      type: 'function' as const,
+      function: { name: 'edit_component_pose', arguments: '{"instanceId":"L1","position":[25,0,0]}' },
+    }
+    await stores.sessionStore.append(sid, { id: 'sc1', ts: 10, kind: 'run_started', runId })
+    await stores.sessionStore.append(sid, { id: 'sc2', ts: 11, kind: 'user_message', content: 'Move L1 to 25mm' })
+    await stores.sessionStore.append(sid, { id: 'sc3', ts: 12, kind: 'assistant_message', content: '', toolCalls: [tcMut] })
+    const projected = [
+      { id: 'sc2', createdAt: 11, role: 'user' as const, content: 'Move L1 to 25mm' },
+      { id: 'sc3', createdAt: 12, role: 'assistant' as const, content: '', toolCalls: [tcMut] },
+    ]
+    // Checkpoint saved at seq=2 BEFORE tool_exec committed stateChange to b2 at seq=4!
+    await stores.sessionStore.saveCheckpoint({
+      checkpointId: 'cp_sc_1',
+      sessionId: sid,
+      createdAt: 13,
+      entrySeq: 3,
+      contextDigest: computeContextDigest(projected),
+      runId,
+      seq: 2,
+      externalStateBinding: b1,
+    })
+    const argsDigest = computeContextDigest([{ id: 'digest', createdAt: 0, role: 'assistant', content: '', toolCalls: [tcMut] }])
+    const execResult = { success: true, message: 'Updated L1 to 25 mm.' }
+    await stores.artifactStore.put({
+      artifactId: 'art_sc_1',
+      sessionId: sid,
+      contentType: 'application/json',
+      value: execResult,
+    })
+    const msgBytes = new TextEncoder().encode(JSON.stringify(execResult.message))
+    let fnv = 0x811c9dc5
+    for (const b of msgBytes) fnv = Math.imul(fnv ^ b, 0x01000193) >>> 0
+    await stores.ledger.append({
+      runId,
+      seq: 3,
+      ts: 14,
+      event: { kind: 'tool_intent', toolCallId: tcMut.id, tool: 'edit_component_pose', argsDigest },
+    })
+    await stores.ledger.append({
+      runId,
+      seq: 4,
+      ts: 15,
+      event: {
+        kind: 'tool_exec',
+        toolCallId: tcMut.id,
+        tool: 'edit_component_pose',
+        argsDigest,
+        outcome: 'success',
+        messageDigest: fnv.toString(16).padStart(8, '0'),
+        artifactId: 'art_sc_1',
+        receipt: { stateChange: { before: b1, after: b2 } },
+      },
+    })
+    await stores.sessionStore.append(sid, {
+      id: 'sc4',
+      ts: 16,
+      kind: 'run_state',
+      runId,
+      seq: 2,
+      iteration: 0,
+      phase: 'tools',
+      activeRoleId: 'optics-engineer',
+      checkpointId: 'cp_sc_1',
+    })
+
+    // Advance ProjectStore to V2 (matching committed receipt.stateChange.after)
+    await projectStore.replaceFromEngine(v2Text)
+
+    let busy = false
+    const svc = new AgentService({
+      workspace: {
+        store: projectStore,
+        engine: { activeEnvironment: async () => ({ envId: 'env-sc' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopTestCipher,
+      fetchImpl: async () =>
+        sseResponse([
+          'data: {"choices":[{"delta":{"content":"Done after V2 state chain."},"finish_reason":"stop"}]}',
+          'data: [DONE]',
+        ]),
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => {
+        if (busy) return false
+        busy = true
+        return true
+      },
+      releaseBusy: () => {
+        busy = false
+      },
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    // Because ledger committed b1 -> b2 after cp_sc_1, V2 on disk is NOT a stale conflict!
+    const validChainView = await svc.getState()
+    expect(validChainView.staleBindingConflict).toBe(false)
+    expect(validChainView.resumableRunId).toBe(runId)
+
+    // Now manually modify project externally to V3 -> must detect staleBindingConflict and reject resume clearly!
+    const v3Text = JSON.stringify(
+      {
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [99, 0, 0] } }],
+      },
+      null,
+      2,
+    )
+    await projectStore.replaceFromEngine(v3Text)
+    const staleView = await svc.getState()
+    expect(staleView.staleBindingConflict).toBe(true)
+    expect(staleView.resumableRunId).toBeNull()
+    await expect(svc.handle({ kind: 'resume', runId })).rejects.toThrow(/外部修改|快照不一致/)
   })
 })

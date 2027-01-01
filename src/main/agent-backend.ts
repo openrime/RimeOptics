@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import {
@@ -392,6 +393,7 @@ export function convertToAnthropicPayload(messages: OpenAIMessage[], tools?: Too
 export class RimeOpticsLLMBackend implements LLMBackend {
   readonly type = 'rimeoptics-byok'
   private readonly kinds = new WeakMap<AgentLLMConfig, AgentProviderKind>()
+  private readonly issuedToolCallIds = new Set<string>()
   private readonly connectTimeoutMs: number
   private readonly idleTimeoutMs: number
   private readonly errorBodyTimeoutMs: number
@@ -418,6 +420,62 @@ export class RimeOpticsLLMBackend implements LLMBackend {
 
   handles(config: AgentLLMConfig): boolean {
     return this.kinds.has(config)
+  }
+
+  rememberToolCallIds(ids: Iterable<string>): void {
+    for (const id of ids) {
+      if (typeof id === 'string' && id.length > 0) {
+        this.issuedToolCallIds.add(id)
+      }
+    }
+  }
+
+  private finalizeToolCalls(
+    rawCalls: readonly ToolCall[],
+    messages: readonly OpenAIMessage[],
+    fallbackArgs?: ReadonlyMap<ToolCall, string>,
+  ): ToolCall[] {
+    const usedIds = new Set<string>(this.issuedToolCallIds)
+    for (const msg of messages) {
+      if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+        for (const tc of msg.tool_calls) {
+          if (typeof tc?.id === 'string' && tc.id.length > 0) usedIds.add(tc.id)
+        }
+      } else if (msg.role === 'tool' && typeof msg.tool_call_id === 'string' && msg.tool_call_id.length > 0) {
+        usedIds.add(msg.tool_call_id)
+      }
+    }
+
+    const nonce = randomUUID().replace(/-/g, '').slice(0, 12)
+    return rawCalls.map((tc, idx) => {
+      const candidate = typeof tc.id === 'string' ? tc.id.trim() : ''
+      let finalId: string
+      if (candidate.length > 0 && /^[A-Za-z0-9_-]{1,128}$/.test(candidate) && !usedIds.has(candidate)) {
+        finalId = candidate
+      } else {
+        const prefix = candidate.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'call'
+        finalId = `${prefix}_${nonce}_${idx}`
+        while (usedIds.has(finalId)) {
+          finalId = `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}_${idx}`
+        }
+      }
+      usedIds.add(finalId)
+      this.issuedToolCallIds.add(finalId)
+
+      let rawArgs = typeof tc.function?.arguments === 'string' ? tc.function.arguments : ''
+      if (rawArgs.trim().length === 0) {
+        rawArgs = fallbackArgs?.get(tc) ?? '{}'
+      }
+
+      return {
+        id: finalId,
+        type: 'function',
+        function: {
+          name: typeof tc.function?.name === 'string' ? tc.function.name.trim() : '',
+          arguments: rawArgs,
+        },
+      }
+    })
   }
 
   private async openSSEStream(
@@ -696,6 +754,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
     let buffer = ''
     const pendingToolCalls = new Map<number, ToolCall>()
     const callIdToIndex = new Map<string, number>()
+    const finalizeCalls = (calls: readonly ToolCall[]) => this.finalizeToolCalls(calls, sanitizedMessages)
 
     function* processLines(rawLines: string[]): Generator<StreamChunk, boolean, undefined> {
       for (const rawLine of rawLines) {
@@ -705,7 +764,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
         const data = line.slice(5).trim()
         if (data === '[DONE]') {
           if (pendingToolCalls.size > 0) {
-            yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+            yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
             pendingToolCalls.clear()
           }
           yield { type: 'done' }
@@ -750,7 +809,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
             const existing = pendingToolCalls.get(idx)
             if (!existing) {
               pendingToolCalls.set(idx, {
-                id: tc?.id ?? `call_${idx}`,
+                id: typeof tc?.id === 'string' ? tc.id : '',
                 type: 'function',
                 function: {
                   name: tc?.function?.name ?? '',
@@ -758,7 +817,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
                 },
               })
             } else {
-              if (tc?.id) existing.id = tc.id
+              if (typeof tc?.id === 'string' && tc.id.length > 0) existing.id = tc.id
               if (tc?.function?.name) existing.function.name += tc.function.name
               if (tc?.function?.arguments) existing.function.arguments += tc.function.arguments
             }
@@ -774,7 +833,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
         const finishReason = choice?.finish_reason
         if (typeof finishReason === 'string' && finishReason.length > 0) {
           if (pendingToolCalls.size > 0) {
-            yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+            yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
             pendingToolCalls.clear()
           }
           yield { type: 'done', usage }
@@ -803,7 +862,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
         if (finished) return
       }
       if (pendingToolCalls.size > 0) {
-        yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+        yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
       }
       yield { type: 'done' }
     } catch (err) {
@@ -854,6 +913,8 @@ export class RimeOpticsLLMBackend implements LLMBackend {
     let buffer = ''
     let currentEvent = ''
     const pendingToolCalls = new Map<number, ToolCall>()
+    const initialInputArgs = new Map<ToolCall, string>()
+    const finalizeCalls = (calls: readonly ToolCall[]) => this.finalizeToolCalls(calls, messages, initialInputArgs)
     let fallbackIndex = 0
 
     function* processLines(rawLines: string[]): Generator<StreamChunk, boolean, undefined> {
@@ -878,13 +939,17 @@ export class RimeOpticsLLMBackend implements LLMBackend {
         const eventKind = currentEvent || parsed?.type
         if (eventKind === 'content_block_start') {
           const cb = parsed?.content_block
-          if (cb?.type === 'tool_use' && cb.id && cb.name) {
+          if (cb?.type === 'tool_use' && typeof cb.name === 'string' && cb.name.length > 0) {
             const idx = typeof parsed.index === 'number' ? parsed.index : fallbackIndex++
-            pendingToolCalls.set(idx, {
-              id: cb.id,
+            const entry: ToolCall = {
+              id: typeof cb.id === 'string' ? cb.id : '',
               type: 'function',
               function: { name: cb.name, arguments: '' },
-            })
+            }
+            if (cb.input && typeof cb.input === 'object' && !Array.isArray(cb.input) && Object.keys(cb.input).length > 0) {
+              initialInputArgs.set(entry, JSON.stringify(cb.input))
+            }
+            pendingToolCalls.set(idx, entry)
           }
         } else if (eventKind === 'content_block_delta') {
           const delta = parsed?.delta
@@ -899,7 +964,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           const stopReason = parsed?.delta?.stop_reason
           if (stopReason === 'tool_use' || stopReason === 'end_turn' || stopReason === 'stop_sequence' || stopReason === 'max_tokens') {
             if (pendingToolCalls.size > 0) {
-              yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+              yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
               pendingToolCalls.clear()
             }
             const u = parsed?.usage
@@ -917,7 +982,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           }
         } else if (eventKind === 'message_stop') {
           if (pendingToolCalls.size > 0) {
-            yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+            yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
             pendingToolCalls.clear()
           }
           yield { type: 'done' }
@@ -950,7 +1015,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
         if (finished) return
       }
       if (pendingToolCalls.size > 0) {
-        yield { type: 'tool_calls_complete', toolCalls: Array.from(pendingToolCalls.values()) }
+        yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
       }
       yield { type: 'done' }
     } catch (err) {
