@@ -367,3 +367,17 @@ button.json-fold-copy{margin-left:auto}
 .tol-err-active{stroke:var(--tol-fail);stroke-dasharray:none}
 .tornado-bar-linear{fill:var(--tol-pass)}
 .tornado-bar-quad{fill:var(--plot-positive)}
+.diffraction-imaging-view,.ray-fans-view,.ghost-paths-view,.dfx-workbench,.sweep-optimize-workbench{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.wave-charts-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}
+.wave-chart-card,.generic-optimizer-card{background:var(--subtle);border:1px solid var(--line);border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:6px}
+.wave-chart-card h4,.generic-optimizer-card h3,.dfx-findings-section h3{margin:0;font-size:12px;font-weight:650}
+.wave-curve-tan{stroke:var(--accent);stroke-width:1.8}
+.wave-curve-sag{stroke:var(--plot-positive);stroke-width:1.7}
+.wave-curve-difflimit{stroke:var(--muted);stroke-width:1.35}
+.wave-curve-geom{stroke:var(--proto-sensor);stroke-width:1.35}
+circle.wave-curve-tan{fill:var(--accent);stroke:none}
+circle.wave-curve-sag{fill:var(--plot-positive);stroke:none}
+.ray-fan-fitted-dot{fill:var(--bg);stroke:var(--accent);stroke-width:1.4}
+.ghost-dot-hazard{fill:var(--tol-fail);stroke:var(--bg);stroke-width:1.2}
+.ghost-dot-normal{fill:var(--accent);fill-opacity:.82}
+.sweep-svg-host svg{width:100%;height:auto;border:1px solid var(--line);border-radius:6px}

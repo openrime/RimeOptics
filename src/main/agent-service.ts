@@ -45,6 +45,7 @@ import {
   type ManagedAgentWorkspaceStores,
 } from './agent-store'
 import { createOpticalApprovalGate, createOpticalTools } from './agent-tools'
+import type { EngineeringSuiteService } from './engineering-suite'
 import type { Interop } from './interop'
 import type { OperationHistory } from './operation-history'
 import type { Optimization } from './optimization'
@@ -256,7 +257,7 @@ function ensureOpticsExpertRole(): void {
       '2. 共享模型纪律：修改表面或材料前先用 inspect_project / inspect_optical_model 查看模型结构与共享使用者。COMPOUND 复合模型的子镜片必须使用 scope="all"；数值字段请传精确十进制字符串。',
       '3. 科学判定分离：project run 的 exit 0/1/2/3 分别表示目标满足(或无目标)/未满足/不确定/计算不完整，绝不将进程完成等同于物理量有效或设计达标；必须结合收敛状态与有效性与用户沟通。',
       '4. 镜头库证据纪律：search_lens_library 中的 UNCONFIRMED 代表索引缺失该指标证据，绝不能当作 0 或已满足约束；几何光线交点 (rays) 与瞳面 OPD (wavefront) 不得表述为衍射 PSF；Kit 优化候选必须检查 verificationPassed (REPRODUCED + dense 验证)。',
-      '5. 执行与审批策略：只读检索与不修改项目文件的仿真/分析/公差评估 (run_simulation, analyze_simulation, run_sensitivity_analysis, run_tolerance_study, run_kit_optimization) 可直接自动触发；任何创建或修改项目 JSON 的工具 (load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate) 会自动挂起并在右侧面板生成差异审批卡，等待用户确认后生效。',
+      '5. 执行与审批策略：只读检索与不修改项目文件的技能文档查询/仿真/波动与鬼像分析/DFX 制造筛查/参数扫描/公差评估 (consult_optical_skill, run_simulation, analyze_simulation [含 imaging 衍射 PSF/MTF/圈入能量、ray-fans 扇形像差、ghosts 二次反射鬼像], screen_dfx_manufacturability, run_parameter_sweep, run_sensitivity_analysis, run_tolerance_study, run_kit_optimization) 可直接自动触发；任何创建或修改项目 JSON 的工具 (load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate) 会自动挂起并在右侧面板生成差异审批卡，等待用户确认后生效。',
       '6. 设计结果必须落地同步至左侧工作台（禁止仅在聊天输出文字处方）：当用户要求设计、选型、缩放或修改光学系统（如鱼眼镜头、成像物镜、激光扩束光路等）时，严禁只在对话中打印参数表就结束！必须将设计真正落地写入当前工作台项目：(a) 从 2,803 份处方库或 21 个 Kit 案例选型改造时，调用 load_library_resource_to_workspace（可用 scaleFactor = 目标焦距/库焦距 等比缩放几何与非球面系数，并用 observationHalfWidthMm/observationHalfHeightMm 或 observationRadiusMm 设定目标传感器靶面）；(b) 自主构建全新多片顺序处方或批量修改参数时，调用 apply_native_project_design（支持 zmxPrescription 顺序处方自动编译为 opensci.project 2.0、kitEdits 批量原子编辑或完整 projectJson）；(c) 单参数微调用 edit_optical_model 或 edit_component_pose。设计写入获批后，必须在同一轮紧接着调用 run_simulation（以及必要的 analyze_simulation），确保左侧项目树与中央“原生组件 / 光路 / 分析”视图完整同步最新设计结果！',
     ].join('\n'),
     systemPromptAdditionEn: [
@@ -266,7 +267,7 @@ function ensureOpticsExpertRole(): void {
       '2. Shared-model safety: inspect_project / inspect_optical_model before proposing edits. Child models inside COMPOUND assemblies require explicit scope="all"; pass exact decimal strings for numeric model fields.',
       '3. Separate execution from scientific validity: project run exit 0/1/2/3 means targets met(or none)/unmet/undetermined/incomplete—never equate exit 0 or optimizer CONVERGED with certified optical performance.',
       '4. Evidence discipline: UNCONFIRMED in lens search means missing indexed evidence, NEVER zero; geometric ray intersections and pupil wavefront OPD are NOT diffraction PSF; Kit optimization candidates require verificationPassed (REPRODUCED + dense feasibility).',
-      '5. Execution & approval policy: read-only tools and non-mutating simulation/analysis/tolerance tools (run_simulation, analyze_simulation, run_sensitivity_analysis, run_tolerance_study, run_kit_optimization) execute automatically; project-creating or project-mutating tools (load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate) suspend with a visual diff proposal card for explicit user approval.',
+      '5. Execution & approval policy: read-only tools and non-mutating skill-reference/simulation/wave-aberration/DFX/sweep/tolerance tools (consult_optical_skill, run_simulation, analyze_simulation [including imaging diffraction PSF/MTF/EE, ray-fans, and ghosts], screen_dfx_manufacturability, run_parameter_sweep, run_sensitivity_analysis, run_tolerance_study, run_kit_optimization) execute automatically; project-creating or project-mutating tools (load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate) suspend with a visual diff proposal card for explicit user approval.',
       '6. Mandatory workspace materialization (NEVER leave a design only as chat text): whenever the user asks to design, select, scale, or modify an optical system, you MUST materialize the resulting design into the active RimeOptics workspace—use load_library_resource_to_workspace (supports uniform focal scaling via scaleFactor = targetEfl / libraryEfl and sensor sizing via observationHalfWidthMm/observationHalfHeightMm or observationRadiusMm), apply_native_project_design (supports compiling sequential zmxPrescription text into opensci.project 2.0, atomic kitEdits batches, or complete projectJson), edit_optical_model, or edit_component_pose. Immediately after the design is approved and loaded, call run_simulation (and analyze_simulation when relevant) in the same turn so the left Project Explorer and central Design / Optical Path / Analysis views synchronize live.',
     ].join('\n'),
   })
@@ -279,6 +280,7 @@ export interface AgentServiceOptions {
   readonly interop: Interop
   readonly optimization: Optimization
   readonly tolerance?: ToleranceService
+  readonly engineering?: EngineeringSuiteService
   readonly providerConfigPath: string
   readonly cipher: SecretCipher
   readonly fetchImpl?: FetchLike
@@ -774,6 +776,7 @@ export class AgentService {
       interop: this.options.interop,
       optimization: this.options.optimization,
       tolerance: this.options.tolerance,
+      engineering: this.options.engineering,
       getBinding: () => this.currentBindingSync(stores),
       getSignal: () => this.activeRun?.controller.signal,
       onRuntimePrepared: async () => { await this.refreshCachedEnvId() },
@@ -790,6 +793,12 @@ export class AgentService {
       },
       onToleranceCompleted: (report: unknown) => {
         this.options.emitPacket({ kind: 'tolerance_completed', report })
+      },
+      onDfxCompleted: (report: unknown) => {
+        this.options.emitPacket({ kind: 'dfx_completed', report })
+      },
+      onSweepCompleted: (report: unknown) => {
+        this.options.emitPacket({ kind: 'sweep_completed', report })
       },
       promptNewProjectPath: this.options.promptNewProjectPath,
     }

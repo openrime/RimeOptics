@@ -2,6 +2,8 @@ import { useI18n } from './i18n'
 import { useMemo, useState } from 'react'
 import { JsonFold, summarizeJsonMeta, tryParseJson } from './json-fold'
 import { ToleranceWorkbench } from './tolerance-view'
+import { GenericSweepAndOptimizeWorkbench, SolidsAndDfxWorkbench } from './dfx-sweep-view'
+import type { DfxNormalizedReport, SweepNormalizedReport } from '../shared/engineering-ledger'
 import type { ProjectBridge, ProjectResult } from '../shared/contracts'
 import type { OptimizeReport, OptimizeRequest } from '../shared/optimization'
 
@@ -9,6 +11,8 @@ export function OptimizationPanel({
   projectKey,
   projectName,
   projectText,
+  externalDfx,
+  externalSweep,
   bridge,
   theme = 'dark',
   busy,
@@ -19,6 +23,8 @@ export function OptimizationPanel({
   projectKey?: string
   projectName?: string
   projectText?: string
+  externalDfx?: DfxNormalizedReport | null
+  externalSweep?: SweepNormalizedReport | null
   bridge?: ProjectBridge
   theme?: 'light' | 'dark'
   busy: boolean
@@ -188,6 +194,28 @@ export function OptimizationPanel({
         projectText={projectText}
         bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
         theme={theme}
+        busy={busy}
+        onBusy={onBusy}
+        onLog={msg => { setMessage(msg); onLog?.(msg) }}
+      />
+      <hr />
+      <GenericSweepAndOptimizeWorkbench
+        projectKey={projectKey}
+        projectText={projectText}
+        externalSweep={externalSweep}
+        bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
+        theme={theme}
+        busy={busy}
+        onBusy={onBusy}
+        onProject={onProject}
+        onLog={msg => { setMessage(msg); onLog?.(msg) }}
+      />
+      <hr />
+      <SolidsAndDfxWorkbench
+        projectKey={projectKey}
+        projectText={projectText}
+        externalDfx={externalDfx}
+        bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
         busy={busy}
         onBusy={onBusy}
         onLog={msg => { setMessage(msg); onLog?.(msg) }}

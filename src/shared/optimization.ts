@@ -1,4 +1,10 @@
 import { TOLERANCE_TIERS, validateToleranceConfig, type ToleranceSpecConfig, type ToleranceTier } from './tolerance'
+import {
+  validateGenericOptimizeConfig,
+  validateSweepConfig,
+  type GenericOptimizeConfig,
+  type SweepSpecConfig,
+} from './engineering-ledger'
 
 export type StudyCandidate = { kind:'current' } | { kind:'adopted'; taskId:string }
 export type StudyRequest =
@@ -10,6 +16,12 @@ export type StudyRequest =
  | {kind:'sensitivityRun'; config:ToleranceSpecConfig}
  | {kind:'toleranceRun'; config:ToleranceSpecConfig}
  | {kind:'toleranceRead'; taskId:string}
+ | {kind:'dfxRun'; configuration?:string|null}
+ | {kind:'sweepRun'; config:SweepSpecConfig}
+ | {kind:'sweepRead'; taskId:string}
+ | {kind:'genericOptimizeRun'; config:GenericOptimizeConfig}
+ | {kind:'genericOptimizeRead'; taskId:string}
+ | {kind:'genericOptimizeAdopt'; taskId:string}
 export type OptimizeRequest = StudyRequest
 export interface OptimizeReport { taskId:string; inputSha256:string; execution:'completed'|'failed'; exitCode:number|null; verified:boolean; candidateAvailable:boolean; result:any; error:string|null; cancelled?:boolean }
 export interface StudyReport { studyId:string; execution:'planned'|'completed'|'failed'; exitCode:number|null; summary:any; error:string|null }
@@ -24,9 +36,22 @@ export function validateOptimizeRequest(v:any):OptimizeRequest {
   if(Object.keys(v).sort().join(',')!=='config,kind')throw new Error('Invalid optimization request.')
   return {kind:v.kind,config:validateToleranceConfig(v.config)}
  }
- if(v.kind==='toleranceRead'){
+ if(v.kind==='toleranceRead'||v.kind==='sweepRead'||v.kind==='genericOptimizeRead'||v.kind==='genericOptimizeAdopt'){
   if(Object.keys(v).sort().join(',')!=='kind,taskId'||typeof v.taskId!=='string'||!/^[a-f0-9-]{36}$/.test(v.taskId))throw new Error('Invalid optimization identity.')
-  return {kind:'toleranceRead',taskId:v.taskId}
+  return {kind:v.kind,taskId:v.taskId}
+ }
+ if(v.kind==='dfxRun'){
+  if(Object.keys(v).some(k=>k!=='kind'&&k!=='configuration'))throw new Error('Invalid optimization request.')
+  if(v.configuration!==undefined&&v.configuration!==null&&(typeof v.configuration!=='string'||!v.configuration.trim()||v.configuration.length>128||/[\x00-\x1f/\\]/.test(v.configuration)||v.configuration.startsWith('-')))throw new Error('Invalid configuration.')
+  return {kind:'dfxRun',...(v.configuration!==undefined?{configuration:v.configuration}:{})}
+ }
+ if(v.kind==='sweepRun'){
+  if(Object.keys(v).sort().join(',')!=='config,kind')throw new Error('Invalid optimization request.')
+  return {kind:'sweepRun',config:validateSweepConfig(v.config)}
+ }
+ if(v.kind==='genericOptimizeRun'){
+  if(Object.keys(v).sort().join(',')!=='config,kind')throw new Error('Invalid optimization request.')
+  return {kind:'genericOptimizeRun',config:validateGenericOptimizeConfig(v.config)}
  }
  const allowed=['load','run','read','adopt','studyCandidates','studyRun','studyStatus','studyAggregate']
  if(!allowed.includes(v.kind))throw new Error('Invalid optimization request.')

@@ -1,5 +1,6 @@
 import { Optimization } from './optimization'
 import { ToleranceService } from './tolerance'
+import { EngineeringSuiteService } from './engineering-suite'
 import { validateOptimizeRequest } from '../shared/optimization'
 import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
@@ -11,7 +12,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorag
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
-import { analysisSvg, prototypeLayoutSvg, toleranceStudySvg } from './science-export'
+import { analysisSvg, prototypeLayoutSvg, sweepStudySvg, toleranceStudySvg } from './science-export'
 import { join, dirname, basename, extname } from 'node:path'
 import { defaultTemplateFilename, validateTemplateId, type ProjectTemplateId } from '../shared/project'
 import { exportPortable, validatePortable, validateSaveAsManifest, saveAsWithResources } from './portable-project'
@@ -204,6 +205,7 @@ void app.whenReady().then(async () => {
   operations = new OperationHistory(store, workspace.engine)
   const optimization=new Optimization(workspace)
   const tolerance=new ToleranceService(workspace)
+  const engineering=new EngineeringSuiteService(workspace)
   ipcMain.handle(channels.optimize,async(event,...args:unknown[])=>{
     if(!window||!isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])||args.length!==1)return {status:'error',message:t('error.denied')}
     if(busy)return {status:'error',code:'BUSY',message:'Another operation is in progress.'}
@@ -213,15 +215,21 @@ void app.whenReady().then(async () => {
       const v=validateOptimizeRequest(args[0])
       if(v.kind==='toleranceDefault')return {status:'ok' as const,value:tolerance.defaultConfig(v.tier)}
       if(v.kind==='toleranceRead')return {status:'ok' as const,value:await tolerance.read(v.taskId)}
+      if(v.kind==='sweepRead')return {status:'ok' as const,value:await engineering.readSweep(v.taskId)}
+      if(v.kind==='genericOptimizeRead')return {status:'ok' as const,value:await engineering.readGenericOptimize(v.taskId)}
       return await operations.run(`optimization:${v.kind}`,async()=>{
         if(v.kind==='sensitivityRun')return {status:'ok' as const,value:await tolerance.runSensitivity(v.config,progress)}
         if(v.kind==='toleranceRun')return {status:'ok' as const,value:await tolerance.runTolerance(v.config,progress)}
+        if(v.kind==='dfxRun')return {status:'ok' as const,value:await engineering.runDfx(v.configuration,progress)}
+        if(v.kind==='sweepRun')return {status:'ok' as const,value:await engineering.runSweep(v.config,progress)}
+        if(v.kind==='genericOptimizeRun')return {status:'ok' as const,value:await engineering.runGenericOptimize(v.config,progress)}
+        if(v.kind==='genericOptimizeAdopt')return {status:'ok' as const,project:await engineering.adoptGenericOptimize(v.taskId),action:'saved' as const}
         if(v.kind==='adopt')return {status:'ok' as const,project:await optimization.adopt(v.taskId),action:'saved' as const}
         if(v.kind==='studyCandidates')return {status:'ok' as const,value:await optimization.studyCandidates(v.candidates,v.targets,v.planOnly)}
         if(v.kind==='studyRun')return {status:'ok' as const,value:await optimization.studyRun(v.studyId,v.workers,v.resume)}
         if(v.kind==='studyStatus'||v.kind==='studyAggregate')return {status:'ok' as const,value:await optimization.studyRead(v.studyId,v.kind==='studyStatus'?'status':'aggregate')}
         return {status:'ok' as const,value:v.kind==='load'?await optimization.load():v.kind==='run'?await optimization.run(v.spec):await optimization.read((v as {kind:'read';taskId:string}).taskId)}
-      },v.kind!=='adopt'&&v.kind!=='read'&&v.kind!=='studyStatus'&&v.kind!=='studyAggregate')
+      },v.kind!=='adopt'&&v.kind!=='genericOptimizeAdopt'&&v.kind!=='read'&&v.kind!=='studyStatus'&&v.kind!=='studyAggregate')
     }catch(e){return {status:'error',message:e instanceof Error?e.message:'Optimization failed.'}}finally{busy=false;notifyAgentState()}
   })
   const interop=new Interop(workspace.engine)
@@ -294,6 +302,7 @@ void app.whenReady().then(async () => {
     interop,
     optimization,
     tolerance,
+    engineering,
     providerConfigPath: join(app.getPath('userData'), 'agent-providers.json'),
     cipher: {
       isAvailable: () => safeStorage.isEncryptionAvailable(),
@@ -437,6 +446,19 @@ void app.whenReady().then(async () => {
             const rep=await tolerance.read(v.taskId)
             const content=toleranceStudySvg(rep,{theme:v.theme??'light',showCompensated:v.showCompensated!==false})
             const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportToleranceSvg'),defaultPath:suggestNewDestination(store.path?dirname(store.path):undefined,`${rep.kind}-${v.taskId.slice(0,8)}.svg`),filters:[{name:'SVG',extensions:['svg']}]})
+            if(!chosen.canceled&&chosen.filePath){
+              try{const stat=await lstat(chosen.filePath);if(stat.isSymbolicLink()||!stat.isFile())throw Error(t('dialog.destinationRegular'))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
+              await atomicWrite(chosen.filePath,Buffer.from(content,'utf8'))
+            }
+            return {status:'ok',value:{exported:!chosen.canceled}}
+          }
+          if(v.kind==='sweepSvg'){
+            const allowed=new Set(['kind','taskId','theme'])
+            if(Object.keys(v).some(k=>!allowed.has(k))||typeof v.taskId!=='string'||!/^[a-f0-9-]{36}$/.test(v.taskId)) throw new Error('Invalid sweep SVG export request.')
+            if(v.theme!==undefined&&v.theme!=='light'&&v.theme!=='dark') throw new Error('Invalid SVG theme.')
+            const rep=await engineering.readSweep(v.taskId)
+            const content=sweepStudySvg(rep,{theme:v.theme??'light'})
+            const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportSweepSvg'),defaultPath:suggestNewDestination(store.path?dirname(store.path):undefined,`sweep-${rep.dimensions}d-${v.taskId.slice(0,8)}.svg`),filters:[{name:'SVG',extensions:['svg']}]})
             if(!chosen.canceled&&chosen.filePath){
               try{const stat=await lstat(chosen.filePath);if(stat.isSymbolicLink()||!stat.isFile())throw Error(t('dialog.destinationRegular'))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
               await atomicWrite(chosen.filePath,Buffer.from(content,'utf8'))

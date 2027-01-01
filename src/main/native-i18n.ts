@@ -27,6 +27,7 @@ const dictionary = {
   'dialog.exportAnalysis': ['导出分析', 'Export analysis'], 'dialog.analysis': ['分析', 'Analysis'],
   'dialog.exportLayoutSvg': ['导出光学剖面 SVG', 'Export optical layout SVG'],
   'dialog.exportToleranceSvg': ['导出公差/灵敏度 SVG', 'Export tolerance/sensitivity SVG'],
+  'dialog.exportSweepSvg': ['导出参数扫描 SVG', 'Export parameter sweep SVG'],
   'dialog.exportTask': ['导出脱敏任务诊断', 'Export sanitized task diagnostic'], 'dialog.json': ['JSON', 'JSON'],
   'dialog.destinationRegular': ['目标必须是常规文件。', 'Destination must be a regular file.'],
   'error.busyFile': ['另一个文件操作正在进行。', 'Another file operation is in progress.'],

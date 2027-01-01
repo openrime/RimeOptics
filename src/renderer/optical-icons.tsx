@@ -1,13 +1,13 @@
 import type { AnalysisKind } from '../main/science'
 import type { MessageArgs, MessageKey } from '../shared/i18n'
 
-export type OpticalIconKind = 'mtf' | 'ca' | 'distortion' | 'illumination' | 'spot' | 'wavefront' | 'power' | 'targets' | 'tolerance'
+export type OpticalIconKind = 'mtf' | 'ca' | 'distortion' | 'illumination' | 'diffraction' | 'fans' | 'ghosts' | 'spot' | 'wavefront' | 'power' | 'targets' | 'tolerance' | 'dfx'
 export type SensorChartFocus = 'all' | 'mtf' | 'distortion' | 'illumination'
 export type PlainMessageKey = { [K in MessageKey]: MessageArgs<K> extends [] ? K : never }[MessageKey]
 
 export interface AnalysisQuickShortcut {
   id: OpticalIconKind
-  kind: AnalysisKind | 'tolerance'
+  kind: AnalysisKind | 'tolerance' | 'dfx'
   sensorFocus?: SensorChartFocus
   labelKey: PlainMessageKey
 }
@@ -17,7 +17,11 @@ export const ANALYSIS_QUICK_SHORTCUTS: readonly AnalysisQuickShortcut[] = [
   { id: 'ca', kind: 'chromatic-aberration', labelKey: 'science.quickCa' },
   { id: 'distortion', kind: 'sensor-imaging', sensorFocus: 'distortion', labelKey: 'science.quickDistortion' },
   { id: 'illumination', kind: 'sensor-imaging', sensorFocus: 'illumination', labelKey: 'science.quickIllumination' },
+  { id: 'diffraction', kind: 'imaging', labelKey: 'science.quickDiffraction' },
+  { id: 'fans', kind: 'ray-fans', labelKey: 'science.quickFans' },
+  { id: 'ghosts', kind: 'ghosts', labelKey: 'science.quickGhosts' },
   { id: 'tolerance', kind: 'tolerance', labelKey: 'science.quickTolerance' },
+  { id: 'dfx', kind: 'dfx', labelKey: 'science.quickDfx' },
   { id: 'spot', kind: 'rays', labelKey: 'science.quickSpot' },
   { id: 'wavefront', kind: 'wavefront', labelKey: 'science.quickWavefront' },
   { id: 'power', kind: 'power-budget', labelKey: 'science.quickPower' },
@@ -106,6 +110,37 @@ export function OpticalAnalysisIcon({ icon, size = 18 }: { icon: OpticalIconKind
           <rect x="7.5" y="9" width="2.5" height="7.5" rx="0.5" fill="currentColor" />
           <rect x="11" y="5.5" width="2.5" height="11" rx="0.5" fill="currentColor" />
           <rect x="14.5" y="8" width="2.5" height="8.5" rx="0.5" fill="currentColor" fillOpacity="0.8" />
+        </svg>
+      )
+    case 'diffraction':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="7.2" stroke="currentColor" strokeOpacity="0.32" strokeWidth="1.1" />
+          <circle cx="10" cy="10" r="4.6" stroke="var(--plot-positive)" strokeOpacity="0.7" strokeWidth="1.2" />
+          <circle cx="10" cy="10" r="2.1" fill="currentColor" />
+        </svg>
+      )
+    case 'fans':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M2.5 10H17.5M10 3V17" stroke="currentColor" strokeOpacity="0.38" strokeWidth="1.1" />
+          <path d="M3 15.2C6.2 14.8 7.8 10 10 10C12.2 10 13.8 5.2 17 4.8" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" />
+          <path d="M3 13C6.8 11.8 8.2 10 10 10C11.8 10 13.2 8.2 17 7" stroke="var(--plot-positive)" strokeWidth="1.25" strokeDasharray="2 1.5" strokeLinecap="round" />
+        </svg>
+      )
+    case 'ghosts':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M6.5 3.2C8.3 7.4 8.3 12.6 6.5 16.8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+          <path d="M12.5 3.2C14.3 7.4 14.3 12.6 12.5 16.8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+          <path d="M2.2 7.5H7.4L13.3 9.4L7.5 11.8L17.6 13.6" stroke="var(--plot-positive)" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      )
+    case 'dfx':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M5.5 4C7.8 7.6 7.8 12.4 5.5 16H12.5C10.5 12.4 10.5 7.6 12.5 4H5.5Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+          <path d="M13.2 12.4L14.8 14L17.6 10.8" stroke="var(--plot-positive)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       )
   }
