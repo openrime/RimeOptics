@@ -21,7 +21,48 @@ export async function readScientific(resources: string, directory: string, name:
   return scientificJson(await readFile(path, 'utf8'))
 }
 
-export type AnalysisKind = 'describe' | 'power-budget' | 'targets' | 'rays' | 'wavefront' | 'readings' | 'sensor-imaging' | 'chromatic-aberration' | 'imaging' | 'ray-fans' | 'ghosts'
+export type AnalysisKind =
+  | 'describe'
+  | 'power-budget'
+  | 'targets'
+  | 'rays'
+  | 'wavefront'
+  | 'readings'
+  | 'sensor-imaging'
+  | 'chromatic-aberration'
+  | 'imaging'
+  | 'ray-fans'
+  | 'ghosts'
+  | 'field-aberrations'
+  | 'through-focus-imaging'
+  | 'focal-field'
+  | 'image-simulate'
+  | 'handoff'
+  | 'glb-scene'
+
+export interface ThroughFocusRequest {
+  focus_offsets_mm: number[]
+  frequency_cyc_per_mm?: number
+}
+
+export interface FocalFieldRequest {
+  mode: 'handoff' | 'uniform'
+  wavelength_nm: number
+  numerical_aperture: number
+  focal_length_mm: number
+  power_w?: number
+  polarization?: 'UNPOLARIZED' | 'LINEAR_X' | 'CIRCULAR_RIGHT'
+}
+
+export interface ImageSimulateRequest {
+  preset: 'siemens_star' | 'usaf_bars' | 'point_grid'
+  field_width_deg: number
+  field_height_deg: number
+  resolution_px: number
+  pixel_pitch_mm: number
+  launch_grid: number
+  exposure: number
+}
 
 export interface AnalysisRequest {
   taskId: string
@@ -35,35 +76,92 @@ export interface AnalysisRequest {
   frequency?: number
   samples?: number
   stop?: string
+  eflMm?: number
+  element?: string
   sensor?: SensorRequest
   chromatic?: ChromaticRequest
+  throughFocus?: ThroughFocusRequest
+  focalField?: FocalFieldRequest
+  imageSim?: ImageSimulateRequest
 }
 
-const ANALYSIS_KINDS: readonly AnalysisKind[] = ['describe', 'power-budget', 'targets', 'rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts']
+const ANALYSIS_KINDS: readonly AnalysisKind[] = [
+  'describe',
+  'power-budget',
+  'targets',
+  'rays',
+  'wavefront',
+  'readings',
+  'sensor-imaging',
+  'chromatic-aberration',
+  'imaging',
+  'ray-fans',
+  'ghosts',
+  'field-aberrations',
+  'through-focus-imaging',
+  'focal-field',
+  'image-simulate',
+  'handoff',
+  'glb-scene',
+]
 
 export function validateAnalysis(value: unknown): AnalysisRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid analysis request.')
   const r = value as Record<string, unknown>
-  if (Object.keys(r).some(k => !['taskId', 'kind', 'configuration', 'monitor', 'path', 'crossing', 'wavelength', 'angle', 'frequency', 'samples', 'stop', 'sensor', 'chromatic'].includes(k))) throw new Error('Unknown analysis option.')
+  if (
+    Object.keys(r).some(
+      k =>
+        ![
+          'taskId',
+          'kind',
+          'configuration',
+          'monitor',
+          'path',
+          'crossing',
+          'wavelength',
+          'angle',
+          'frequency',
+          'samples',
+          'stop',
+          'eflMm',
+          'element',
+          'sensor',
+          'chromatic',
+          'throughFocus',
+          'focalField',
+          'imageSim',
+        ].includes(k),
+    )
+  ) {
+    throw new Error('Unknown analysis option.')
+  }
   if (typeof r.taskId !== 'string' || !/^[a-f0-9-]{36}$/.test(r.taskId) || !ANALYSIS_KINDS.includes(String(r.kind) as AnalysisKind)) throw new Error('Invalid task or analysis kind.')
-  for (const k of ['configuration', 'monitor', 'path', 'stop']) if (r[k] !== undefined && (typeof r[k] !== 'string' || !(r[k] as string).length || (r[k] as string).length > 128 || /[\x00-\x1f/\\]/.test(k === 'configuration' ? (r[k] as string) : '') || /[\x00-\x1f]/.test(r[k] as string))) throw new Error(`Invalid ${k}.`)
+  for (const k of ['configuration', 'monitor', 'path', 'stop', 'element']) if (r[k] !== undefined && (typeof r[k] !== 'string' || !(r[k] as string).length || (r[k] as string).length > 128 || /[\x00-\x1f/\\]/.test(k === 'configuration' ? (r[k] as string) : '') || /[\x00-\x1f]/.test(r[k] as string))) throw new Error(`Invalid ${k}.`)
   if (r.configuration === '.' || r.configuration === '..') throw new Error('Invalid configuration.')
-  for (const [k, min, max] of [['crossing', 0, 100], ['wavelength', 100, 20000], ['angle', 0, 30], ['frequency', 0.01, 1000], ['samples', 16, 65]] as const) if (r[k] !== undefined && (typeof r[k] !== 'number' || !Number.isFinite(r[k]) || (r[k] as number) < min || (r[k] as number) > max)) throw new Error(`Invalid ${k}.`)
+  for (const [k, min, max] of [['crossing', 0, 100], ['wavelength', 100, 20000], ['angle', 0, 30], ['frequency', 0.01, 1000], ['samples', 16, 65], ['eflMm', 0.01, 1e6]] as const) if (r[k] !== undefined && (typeof r[k] !== 'number' || !Number.isFinite(r[k]) || (r[k] as number) < min || (r[k] as number) > max)) throw new Error(`Invalid ${k}.`)
   if (r.crossing !== undefined && !Number.isInteger(r.crossing) || r.samples !== undefined && !Number.isInteger(r.samples)) throw new Error('Sampling and crossing must be integers.')
   const allowed = [
     'taskId',
     'kind',
     'configuration',
-    ...(['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(String(r.kind)) ? ['monitor'] : []),
-    ...(['rays', 'wavefront'].includes(String(r.kind)) ? ['path', 'crossing'] : []),
+    ...(['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts', 'field-aberrations', 'through-focus-imaging', 'focal-field', 'image-simulate', 'handoff'].includes(String(r.kind)) ? ['monitor'] : []),
+    ...(['rays', 'wavefront', 'handoff'].includes(String(r.kind)) ? ['path', 'crossing'] : []),
+    ...(r.kind === 'handoff' ? ['element'] : []),
     ...(r.kind === 'ray-fans' ? ['path'] : []),
+    ...(r.kind === 'field-aberrations' ? ['eflMm'] : []),
+    ...(r.kind === 'through-focus-imaging' ? ['throughFocus'] : []),
+    ...(r.kind === 'focal-field' ? ['focalField'] : []),
+    ...(r.kind === 'image-simulate' ? ['imageSim'] : []),
     ...(r.kind === 'sensor-imaging' ? ['wavelength', 'angle', 'frequency', 'samples', 'stop', 'sensor'] : []),
     ...(r.kind === 'chromatic-aberration' ? ['wavelength', 'stop', 'chromatic'] : []),
   ]
   if (Object.keys(r).some(k => !allowed.includes(k))) throw new Error('Option not supported for this analysis.')
-  if (['wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(String(r.kind)) && !r.monitor || r.kind === 'wavefront' && !r.path) throw new Error('Select a monitor and, for wavefront, a path.')
+  if (['wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts', 'field-aberrations', 'through-focus-imaging', 'image-simulate', 'handoff'].includes(String(r.kind)) && !r.monitor || r.kind === 'wavefront' && !r.path) throw new Error('Select a monitor and, for wavefront, a path.')
   if (r.sensor !== undefined) validateSensor(r.sensor)
   if (r.chromatic !== undefined) validateChromatic(r.chromatic)
+  if (r.throughFocus !== undefined) validateThroughFocus(r.throughFocus)
+  if (r.focalField !== undefined) validateFocalField(r.focalField, Boolean(r.monitor))
+  if (r.imageSim !== undefined) validateImageSim(r.imageSim)
   return r as unknown as AnalysisRequest
 }
 
@@ -131,6 +229,52 @@ export function validateChromatic(value: unknown): asserts value is ChromaticReq
     }
   }
   if (new Set(fields.map(f => f.field_id)).size !== fields.length) throw new Error('Duplicate field identity.')
+}
+
+export function validateThroughFocus(value: unknown): asserts value is ThroughFocusRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid through-focus settings.')
+  const v = value as Record<string, unknown>
+  if (Object.keys(v).some(k => k !== 'focus_offsets_mm' && k !== 'frequency_cyc_per_mm')) throw new Error('Unknown through-focus option.')
+  if (!Array.isArray(v.focus_offsets_mm) || v.focus_offsets_mm.length < 2 || v.focus_offsets_mm.length > 15) {
+    throw new Error('Through-focus requires 2..15 focus_offsets_mm values.')
+  }
+  for (let i = 0; i < v.focus_offsets_mm.length; i++) {
+    const z = v.focus_offsets_mm[i]
+    if (typeof z !== 'number' || !Number.isFinite(z) || Math.abs(z) > 50 || (i > 0 && z <= (v.focus_offsets_mm[i - 1] as number))) {
+      throw new Error('Through-focus offsets must strictly increase within -50..50 mm.')
+    }
+  }
+  if (v.frequency_cyc_per_mm !== undefined && (typeof v.frequency_cyc_per_mm !== 'number' || !Number.isFinite(v.frequency_cyc_per_mm) || v.frequency_cyc_per_mm <= 0 || v.frequency_cyc_per_mm > 1000)) {
+    throw new Error('Invalid through-focus frequency.')
+  }
+}
+
+export function validateFocalField(value: unknown, hasMonitor: boolean): asserts value is FocalFieldRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid focal-field settings.')
+  const v = value as Record<string, unknown>
+  const allowed = ['mode', 'wavelength_nm', 'numerical_aperture', 'focal_length_mm', 'power_w', 'polarization']
+  if (Object.keys(v).some(k => !allowed.includes(k))) throw new Error('Unknown focal-field option.')
+  if (v.mode !== 'handoff' && v.mode !== 'uniform') throw new Error('Invalid focal-field illumination mode.')
+  if (v.mode === 'handoff' && !hasMonitor) throw new Error('Handoff focal-field requires a monitor.')
+  if (typeof v.wavelength_nm !== 'number' || !Number.isFinite(v.wavelength_nm) || v.wavelength_nm < 100 || v.wavelength_nm > 20000) throw new Error('Invalid focal-field wavelength_nm.')
+  if (typeof v.numerical_aperture !== 'number' || !Number.isFinite(v.numerical_aperture) || v.numerical_aperture <= 0.01 || v.numerical_aperture >= 0.995) throw new Error('Focal-field numerical_aperture must be within (0.01, 0.995).')
+  if (typeof v.focal_length_mm !== 'number' || !Number.isFinite(v.focal_length_mm) || v.focal_length_mm <= 0.05 || v.focal_length_mm > 10000) throw new Error('Invalid focal-field focal_length_mm.')
+  if (v.power_w !== undefined && (typeof v.power_w !== 'number' || !Number.isFinite(v.power_w) || v.power_w <= 0 || v.power_w > 1e6)) throw new Error('Invalid focal-field power_w.')
+  if (v.polarization !== undefined && !['UNPOLARIZED', 'LINEAR_X', 'CIRCULAR_RIGHT'].includes(String(v.polarization))) throw new Error('Invalid focal-field polarization.')
+}
+
+export function validateImageSim(value: unknown): asserts value is ImageSimulateRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid image simulation settings.')
+  const v = value as Record<string, unknown>
+  const allowed = ['preset', 'field_width_deg', 'field_height_deg', 'resolution_px', 'pixel_pitch_mm', 'launch_grid', 'exposure']
+  if (Object.keys(v).some(k => !allowed.includes(k))) throw new Error('Unknown image simulation option.')
+  if (!['siemens_star', 'usaf_bars', 'point_grid'].includes(String(v.preset))) throw new Error('Invalid image simulation preset.')
+  if (typeof v.field_width_deg !== 'number' || !Number.isFinite(v.field_width_deg) || v.field_width_deg <= 0.05 || v.field_width_deg > 160) throw new Error('Invalid field_width_deg.')
+  if (typeof v.field_height_deg !== 'number' || !Number.isFinite(v.field_height_deg) || v.field_height_deg <= 0.05 || v.field_height_deg > 160) throw new Error('Invalid field_height_deg.')
+  if (typeof v.resolution_px !== 'number' || !Number.isInteger(v.resolution_px) || v.resolution_px < 32 || v.resolution_px > 192) throw new Error('Image simulation resolution_px must be 32..192.')
+  if (typeof v.pixel_pitch_mm !== 'number' || !Number.isFinite(v.pixel_pitch_mm) || v.pixel_pitch_mm <= 0.0005 || v.pixel_pitch_mm > 5) throw new Error('Invalid pixel_pitch_mm.')
+  if (typeof v.launch_grid !== 'number' || !Number.isInteger(v.launch_grid) || v.launch_grid < 8 || v.launch_grid > 128) throw new Error('Image simulation launch_grid must be 8..128.')
+  if (typeof v.exposure !== 'number' || !Number.isFinite(v.exposure) || v.exposure <= 0.05 || v.exposure > 20) throw new Error('Invalid exposure.')
 }
 
 export function sensorSettings(r: AnalysisRequest) {

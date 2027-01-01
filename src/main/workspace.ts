@@ -57,6 +57,316 @@ if isinstance(arrays, dict):
 
 sys.stdout.write(json.dumps(doc, ensure_ascii=True))
 `
+const THROUGH_FOCUS_PYTHON = `
+import json, subprocess, sys
+from pathlib import Path
+
+run_dir, monitor, req_file = sys.argv[1], sys.argv[2], sys.argv[3]
+p = subprocess.run(
+    [sys.executable, '-I', '-X', 'utf8', '-m', 'os_optics', 'results', 'through-focus-imaging', run_dir, '--monitor', monitor, '--request', req_file],
+    capture_output=True, text=True, encoding='utf-8',
+)
+if p.returncode not in (0, 2):
+    sys.stdout.write(p.stdout.strip() or json.dumps({'ok': False, 'error': {'code': f'EXIT_{p.returncode}', 'message': p.stderr.strip() or 'through-focus-imaging failed'}}, ensure_ascii=True))
+    sys.exit(p.returncode or 1)
+doc = json.loads(p.stdout)
+for pos in (doc.get('positions') or []):
+    arrs = (pos.get('analysis') or {}).get('arrays')
+    if isinstance(arrs, dict):
+        for k in list(arrs.keys()):
+            if k.endswith('.psf'):
+                arrs.pop(k, None)
+sys.stdout.write(json.dumps(doc, ensure_ascii=True))
+`
+const FOCAL_FIELD_PYTHON = `
+import json, subprocess, sys
+import os_optics.results as ores
+from pathlib import Path
+
+run_dir, monitor, cfg_file = sys.argv[1], sys.argv[2], sys.argv[3]
+cfg = json.loads(Path(cfg_file).read_text(encoding='utf-8'))
+
+def block_down(grid, m=64):
+    if not isinstance(grid, list) or not grid or not isinstance(grid[0], list):
+        return grid
+    ny, nx = len(grid), len(grid[0])
+    if ny <= m and nx <= m:
+        return grid
+    ty, tx = min(m, ny), min(m, nx)
+    out = []
+    for r in range(ty):
+        r0, r1 = (r * ny) // ty, max((r * ny) // ty + 1, ((r + 1) * ny) // ty)
+        row_out = []
+        for c in range(tx):
+            c0, c1 = (c * nx) // tx, max((c * nx) // tx + 1, ((c + 1) * nx) // tx)
+            tot, cnt = 0.0, 0
+            for ri in range(r0, r1):
+                for ci in range(c0, c1):
+                    tot += float(grid[ri][ci])
+                    cnt += 1
+            row_out.append(round(tot / max(1, cnt), 8))
+        out.append(row_out)
+    return out
+
+pol_mode = cfg.get('polarization') or 'UNPOLARIZED'
+pol_obj = (
+    {'kind': 'LINEAR', 'angle_deg': 0.0} if pol_mode == 'LINEAR_X'
+    else {'kind': 'CIRCULAR', 'handedness': 'RIGHT'} if pol_mode == 'CIRCULAR_RIGHT'
+    else {'kind': 'UNPOLARIZED'}
+)
+
+if cfg.get('mode') == 'handoff' and monitor:
+    req = {
+        'wavelength_nm': float(cfg['wavelength_nm']),
+        'objective': {
+            'model': 'IDEAL_APLANATIC',
+            'numerical_aperture': float(cfg['numerical_aperture']),
+            'focal_length_mm': float(cfg['focal_length_mm']),
+        },
+        'illumination': {'kind': 'HANDOFF_BEAMS', 'composition': 'INCOHERENT'},
+    }
+    req_path = Path(cfg_file).parent / 'ff_req.json'
+    req_path.write_text(json.dumps(req), encoding='utf-8')
+    p = subprocess.run(
+        [sys.executable, '-I', '-X', 'utf8', '-m', 'os_optics', 'results', 'focal-field', run_dir, '--monitor', monitor, '--request', str(req_path)],
+        capture_output=True, text=True, encoding='utf-8',
+    )
+    if p.returncode not in (0, 2):
+        sys.stdout.write(p.stdout.strip() or json.dumps({'ok': False, 'error': {'code': f'EXIT_{p.returncode}', 'message': p.stderr.strip() or 'focal-field failed'}}, ensure_ascii=True))
+        sys.exit(p.returncode or 1)
+    doc = json.loads(p.stdout)
+else:
+    req = {
+        'wavelength_nm': float(cfg['wavelength_nm']),
+        'objective': {
+            'model': 'IDEAL_APLANATIC',
+            'numerical_aperture': float(cfg['numerical_aperture']),
+            'focal_length_mm': float(cfg['focal_length_mm']),
+        },
+        'illumination': {'kind': 'UNIFORM', 'power_w': float(cfg.get('power_w') or 1.0)},
+        'polarization': pol_obj,
+    }
+    try:
+        doc = ores.focal_field(req).model_dump(mode='json', by_alias=True)
+    except Exception as exc:
+        code = getattr(exc, 'code', None) or exc.__class__.__name__
+        sys.stdout.write(json.dumps({'ok': False, 'error': {'code': str(code), 'message': str(exc)}}, ensure_ascii=True))
+        sys.exit(1)
+
+maps = (doc.get('arrays') or {}).get('maps')
+if isinstance(maps, dict):
+    for k in ('section_xz_electric_irradiance_W_per_um2', 'section_yz_electric_irradiance_W_per_um2'):
+        if k in maps:
+            maps[k] = block_down(maps[k], 64)
+    for pl in (maps.get('planes') or []):
+        if isinstance(pl, dict) and 'electric_irradiance_W_per_um2' in pl:
+            pl['electric_irradiance_W_per_um2'] = block_down(pl['electric_irradiance_W_per_um2'], 64)
+sys.stdout.write(json.dumps(doc, ensure_ascii=True))
+`
+const IMAGE_SIMULATE_PYTHON = `
+import base64, json, math, struct, subprocess, sys, zlib
+from pathlib import Path
+
+def write_rgb_png(path: Path, width: int, height: int, rows: list[bytes]) -> None:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+    raw = b''.join(b'\\x00' + row for row in rows)
+    ihdr = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)
+    path.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
+
+run_dir = Path(sys.argv[1])
+monitor = sys.argv[2]
+cfg = json.loads(Path(sys.argv[3]).read_text(encoding='utf-8'))
+work_dir = Path(sys.argv[4])
+
+proj = json.loads((run_dir / 'project.json').read_text(encoding='utf-8'))
+source_id = None
+wls = []
+for comp in (proj.get('components') or []):
+    sm = comp.get('source_model')
+    if isinstance(sm, dict) and comp.get('instance_id'):
+        if source_id is None:
+            source_id = comp['instance_id']
+        for sp in (sm.get('spectral_lines') or sm.get('spectrum') or []):
+            w = sp.get('wavelength_nm') if isinstance(sp, dict) else None
+            if isinstance(w, (int, float)):
+                wls.append(float(w))
+        if isinstance(sm.get('wavelength_nm'), (int, float)):
+            wls.append(float(sm['wavelength_nm']))
+
+if not source_id:
+    sc = json.loads((run_dir / 'optical_scene.json').read_text(encoding='utf-8'))
+    for bp in (sc.get('beam_paths') or []):
+        pid = str(bp.get('path_id') or '')
+        if '#' in pid:
+            source_id = pid.split('#', 1)[0]
+            break
+
+wls = sorted(list({round(w, 6): w for w in wls}.values()))
+if not wls:
+    wls = [587.56]
+if len(wls) >= 3:
+    mid = wls[len(wls) // 2]
+    if mid == wls[0] or mid == wls[-1]:
+        mid = round(0.5 * (wls[0] + wls[-1]), 4)
+    rgb = [wls[-1], mid, wls[0]]
+elif len(wls) == 2:
+    rgb = [wls[1], round(0.5 * (wls[0] + wls[1]), 4), wls[0]]
+else:
+    cw = wls[0]
+    rgb = [656.27, 587.56, 486.13] if 420.0 <= cw <= 700.0 else [round(cw * 1.04, 4), cw, round(cw * 0.96, 4)]
+
+n = int(cfg['resolution_px'])
+preset = cfg.get('preset') or 'siemens_star'
+rows: list[bytes] = []
+cx, cy = (n - 1) / 2.0, (n - 1) / 2.0
+for y in range(n):
+    row = bytearray(n * 3)
+    for x in range(n):
+        dx, dy = (x - cx) / max(1.0, cx), (y - cy) / max(1.0, cy)
+        r = math.hypot(dx, dy)
+        rc, gc, bc = 16, 20, 28
+        if preset == 'usaf_bars':
+            in_h = -0.75 <= dx <= -0.15 and -0.55 <= dy <= 0.55 and int((dy + 0.55) * 14) % 2 == 0
+            in_v = 0.15 <= dx <= 0.75 and -0.55 <= dy <= 0.55 and int((dx - 0.15) * 14) % 2 == 0
+            c = 242 if (in_h or in_v) else 20
+            rc, gc, bc = c, c, c
+        elif preset == 'point_grid':
+            gx = min(abs(dx - g) for g in (-0.65, 0.0, 0.65))
+            gy = min(abs(dy - g) for g in (-0.65, 0.0, 0.65))
+            d = math.hypot(gx, gy)
+            if d < 0.075:
+                rc, gc, bc = (255, 240, 190) if dx >= 0 else (180, 225, 255)
+            else:
+                rc, gc, bc = 14, 18, 26
+        else:
+            if r < 0.05:
+                rc, gc, bc = 250, 250, 250
+            elif r <= 0.92:
+                ang = math.atan2(dy, dx)
+                spoke = 0.5 + 0.5 * math.cos(16.0 * ang)
+                v = int(28 + 220 * spoke)
+                rc, gc, bc = v, int(v * 0.98), int(v * 0.94)
+        base = x * 3
+        row[base] = rc
+        row[base + 1] = gc
+        row[base + 2] = bc
+    rows.append(bytes(row))
+
+inp_png = work_dir / 'input.png'
+out_dir = work_dir / 'sim_out'
+write_rgb_png(inp_png, n, n, rows)
+
+import numpy as np
+import os_optics_kit.image_simulation as ims
+
+srgb_in = np.frombuffer(b''.join(rows), dtype=np.uint8).reshape((n, n, 3)).astype(np.float64) / 255.0
+linear_in = np.where(srgb_in <= 0.04045, srgb_in / 12.92, ((srgb_in + 0.055) / 1.055) ** 2.4)
+
+def _stdlib_write_preview(_mod, path: Path, linear_rgb: np.ndarray, gain: float) -> None:
+    displayed = np.clip(linear_rgb, 0.0, 1.0 / gain) * gain if gain >= 1.0 else np.clip(linear_rgb * gain, 0.0, 1.0)
+    srgb = np.where(displayed <= 0.0031308, 12.92 * displayed, 1.055 * np.maximum(displayed, 0.0) ** (1.0 / 2.4) - 0.055)
+    u8 = np.rint(np.clip(srgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    write_rgb_png(path, int(u8.shape[1]), int(u8.shape[0]), [u8[ry].tobytes() for ry in range(u8.shape[0])])
+
+try:
+    ims._pillow()
+except Exception:
+    ims._pillow = lambda: True
+    ims._read_png = lambda _data, _mod: (linear_in, [])
+    ims._write_preview = _stdlib_write_preview
+
+try:
+    if len(wls) >= 3 and len({wls[-1], wls[len(wls) // 2], wls[0]}) == 3:
+        rgb_lines = (float(wls[-1]), float(wls[len(wls) // 2]), float(wls[0]))
+        ims.simulate(
+            run_dir,
+            inp_png,
+            out_dir,
+            monitor=monitor,
+            source=source_id or 'SRC',
+            rgb_wavelengths_nm=rgb_lines,
+            field_extent_deg=(float(cfg['field_width_deg']), float(cfg['field_height_deg'])),
+            detector_shape=(n, n),
+            pixel_pitch_mm=float(cfg['pixel_pitch_mm']),
+            field_grid_shape=(3, 3),
+            launch_grid=int(cfg['launch_grid']),
+            exposure=float(cfg['exposure']),
+            overwrite=True,
+        )
+        manifest = json.loads((out_dir / ims.MANIFEST_FILE).read_text(encoding='utf-8'))
+        prev_bytes = (out_dir / ims.PREVIEW_FILE).read_bytes()
+    else:
+        load_run, trace_psf, render_img = ims._engine_api()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fw, fh = float(cfg['field_width_deg']), float(cfg['field_height_deg'])
+        results = load_run(run_dir, verify=True)
+        grid = trace_psf(
+            results,
+            monitor,
+            source_id=source_id or 'SRC',
+            field_x_deg=np.linspace(-fw / 2.0, fw / 2.0, 3),
+            field_y_deg=np.linspace(-fh / 2.0, fh / 2.0, 3),
+            launch_grid=int(cfg['launch_grid']),
+            wavelengths_nm=tuple(float(w) for w in wls),
+            weighting='transmitted',
+        )
+        bands = len(grid.wavelengths_nm)
+        lum = (0.2126 * linear_in[..., 0] + 0.7152 * linear_in[..., 1] + 0.0722 * linear_in[..., 2])
+        src_bands = lum[..., None] if bands == 1 else np.stack([linear_in[..., 2], linear_in[..., 0]], axis=-1)[..., :bands]
+        rendered = render_img(
+            grid,
+            src_bands,
+            field_extent_deg=(fw, fh),
+            detector_shape=(n, n),
+            pixel_pitch_mm=float(cfg['pixel_pitch_mm']),
+        )
+        px = rendered.pixels
+        if bands == 1:
+            rgb_linear = np.repeat(px, 3, axis=-1)
+        else:
+            rgb_linear = np.stack([px[..., -1], 0.5 * (px[..., 0] + px[..., -1]), px[..., 0]], axis=-1)
+        gain = (float(n * n) / max(1e-9, fw * fh)) * float(cfg['exposure'])
+        prev_path = out_dir / ims.PREVIEW_FILE
+        _stdlib_write_preview(None, prev_path, rgb_linear, gain)
+        prev_bytes = prev_path.read_bytes()
+        ledger = {k: getattr(rendered, k) for k in ims.WEIGHT_KEYS}
+        manifest = {
+            'schema': ims.SCHEMA,
+            'schema_version': 1,
+            'status': 'COMPLETED',
+            'model': 'direct_geometric',
+            'spectral_mode': 'monochromatic_source' if bands == 1 else 'dichromatic_source',
+            'configured_wavelengths_nm': [float(v) for v in grid.wavelengths_nm],
+            'geometry': {
+                'monitor': monitor,
+                'source': source_id or 'SRC',
+                'field_extent_deg': [fw, fh],
+                'detector_shape_vu': [n, n],
+                'pixel_pitch_mm': float(cfg['pixel_pitch_mm']),
+                'launch_grid': int(cfg['launch_grid']),
+            },
+            'energy': [
+                {'wavelength_nm': float(wl), **{k: float(val[idx]) for k, val in ledger.items()}}
+                for idx, wl in enumerate(grid.wavelengths_nm)
+            ],
+        }
+except Exception as exc:
+    code = getattr(exc, 'code', None) or exc.__class__.__name__
+    sys.stdout.write(json.dumps({'ok': False, 'error': {'code': str(code), 'message': str(exc)}}, ensure_ascii=True))
+    sys.exit(1)
+
+prev_b64 = base64.b64encode(prev_bytes).decode('ascii')
+inp_b64 = base64.b64encode(inp_png.read_bytes()).decode('ascii')
+sys.stdout.write(json.dumps({
+    'schema': 'rimeoptics.image_simulation',
+    'schema_version': '1.0',
+    'preset': preset,
+    'manifest': manifest,
+    'inputPngDataUrl': f'data:image/png;base64,{inp_b64}',
+    'previewPngDataUrl': f'data:image/png;base64,{prev_b64}',
+}, ensure_ascii=True))
+`
 const CHROMATIC_ANALYSIS_PYTHON = `
 import json, math, sys
 import os_optics.results as ores
@@ -700,11 +1010,117 @@ export class Workspace {
           command = { ...command, stdout: await readFile(outFile, 'utf8') }
         }
       }
+    } else if (request.kind === 'field-aberrations') {
+      const outFile = join(directory, 'field.json')
+      await assertSafeTaskWrite(run.resources, outFile)
+      const fieldArgs = [
+        '-X',
+        'utf8',
+        '-m',
+        'os_optics_kit',
+        'field',
+        targetDirectory,
+        '--monitor',
+        request.monitor!,
+        ...(request.eflMm !== undefined ? ['--efl', String(request.eflMm)] : []),
+        '--out',
+        outFile,
+      ]
+      command = await this.engine.inEnvironment(
+        { envId: run.envId, root: run.root },
+        () => this.engine.pythonCommand(fieldArgs, run.resources, progress, signal),
+      )
+      if (!command.cancelled && !command.truncated && command.exitCode === 0 && existsSync(outFile)) {
+        const stat = await lstat(outFile)
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 8 * 1024 * 1024) {
+          command = { ...command, stdout: await readFile(outFile, 'utf8') }
+        }
+      } else if (!command.stdout.trim() && command.stderr.trim().startsWith('{')) {
+        command = { ...command, stdout: command.stderr.trim() }
+      }
+    } else if (request.kind === 'through-focus-imaging') {
+      const reqFile = join(directory, 'through-focus-request.json')
+      const tfPayload = {
+        focus_offsets_mm: request.throughFocus?.focus_offsets_mm ?? [-0.15, -0.075, 0, 0.075, 0.15],
+      }
+      await assertSafeTaskWrite(run.resources, reqFile)
+      await writeFile(reqFile, JSON.stringify(tfPayload), 'utf8')
+      command = await this.engine.inEnvironment(
+        { envId: run.envId, root: run.root },
+        () => this.engine.pythonCommand(['-X', 'utf8', '-c', THROUGH_FOCUS_PYTHON, targetDirectory, request.monitor!, reqFile], run.resources, progress, signal),
+      )
+    } else if (request.kind === 'focal-field') {
+      const cfgFile = join(directory, 'focal-field-cfg.json')
+      const ffCfg = request.focalField ?? {
+        mode: 'uniform',
+        wavelength_nm: 550,
+        numerical_aperture: 0.7,
+        focal_length_mm: 5.0,
+        power_w: 1.0,
+        polarization: 'UNPOLARIZED',
+      }
+      await assertSafeTaskWrite(run.resources, cfgFile)
+      await writeFile(cfgFile, JSON.stringify(ffCfg), 'utf8')
+      command = await this.engine.inEnvironment(
+        { envId: run.envId, root: run.root },
+        () => this.engine.pythonCommand(['-X', 'utf8', '-c', FOCAL_FIELD_PYTHON, targetDirectory, request.monitor ?? '', cfgFile], run.resources, progress, signal),
+      )
+    } else if (request.kind === 'image-simulate') {
+      const cfgFile = join(directory, 'image-sim-cfg.json')
+      const simCfg = request.imageSim ?? {
+        preset: 'siemens_star',
+        field_width_deg: 12,
+        field_height_deg: 12,
+        resolution_px: 72,
+        pixel_pitch_mm: 0.05,
+        launch_grid: 24,
+        exposure: 1.0,
+      }
+      await assertSafeTaskWrite(run.resources, cfgFile)
+      await writeFile(cfgFile, JSON.stringify(simCfg), 'utf8')
+      command = await this.engine.inEnvironment(
+        { envId: run.envId, root: run.root },
+        () => this.engine.pythonCommand(['-X', 'utf8', '-c', IMAGE_SIMULATE_PYTHON, targetDirectory, request.monitor!, cfgFile, directory], run.resources, progress, signal),
+      )
+      if (!command.stdout.trim() && command.stderr.trim().startsWith('{')) {
+        command = { ...command, stdout: command.stderr.trim() }
+      }
+    } else if (request.kind === 'glb-scene') {
+      const glbPath = join(targetDirectory, 'optical_scene.glb')
+      await assertSafeTaskDirectory(run.resources, targetDirectory)
+      if (!existsSync(glbPath)) {
+        throw new Error('This run directory does not contain optical_scene.glb.')
+      }
+      const st = await lstat(glbPath)
+      if (!st.isFile() || st.isSymbolicLink() || st.size < 20 || st.size > 5 * 1024 * 1024) {
+        throw new Error('optical_scene.glb is missing or exceeds 5 MiB display limit.')
+      }
+      const glbBytes = await readFile(glbPath)
+      if (glbBytes.readUInt32LE(0) !== 0x46546c67) {
+        throw new Error('Invalid binary glTF 2.0 header in optical_scene.glb.')
+      }
+      const payload = JSON.stringify({
+        schema: 'rimeoptics.glb_scene',
+        schema_version: '1.0',
+        byteLength: glbBytes.length,
+        sha256: createHash('sha256').update(glbBytes).digest('hex'),
+        glbBase64: glbBytes.toString('base64'),
+      })
+      command = {
+        executable: 'internal:glb-reader',
+        args: ['optical_scene.glb'],
+        cwd: run.resources,
+        exitCode: 0,
+        stdout: payload,
+        stderr: '',
+        truncated: false,
+      }
     } else {
       const args = ['results', request.kind, targetDirectory]
       if (request.monitor && request.kind !== 'readings' && request.kind !== 'sensor-imaging') args.push('--monitor', request.monitor)
       if (request.path) args.push('--path', request.path)
       if (request.crossing !== undefined) args.push('--crossing-index', String(request.crossing))
+      if (request.element && request.kind === 'handoff') args.push('--element', request.element)
       if (request.kind === 'rays') args.push('--limit', '2000')
       if (request.kind === 'sensor-imaging' || request.kind === 'readings') {
         const file = join(directory, 'request.json')

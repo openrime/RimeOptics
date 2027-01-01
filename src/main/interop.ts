@@ -350,6 +350,33 @@ export class Interop {
   return value
  }
  async discover(signal?:AbortSignal){return {info:await this.command('os_optics_lens',['info'],this.engine.root,false,signal),facets:await this.command('os_optics_lens',['facets'],this.engine.root,false,signal),fields:await this.command('os_optics_lens',['fields','--limit','100'],this.engine.root,false,signal),cases:await this.command('os_optics_kit',['cases','list'],this.engine.root,false,signal)}}
+ async compareLenses(refs:string[],fields?:string[],signal?:AbortSignal){
+  validateInterop({kind:'compareLenses',refs,...(fields?{fields}:{})})
+  const args=['compare',...refs,...(fields&&fields.length?['--fields',fields.join(',')]:[]),'--max-output-bytes','262144']
+  return this.command('os_optics_lens',args,this.engine.root,false,signal)
+ }
+ async interopCatalog(entryId?:string,signal?:AbortSignal){
+  validateInterop({kind:'interopCatalog',...(entryId?{entryId}:{})})
+  const args=entryId?['interop','show',entryId,'--json']:['interop','list','--json']
+  const r=await this.engine.command(args,this.engine.root,undefined,signal)
+  if(r.cancelled)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
+  if(r.truncated)throw new Error('Upstream interop catalog output exceeded bounds.')
+  if(r.exitCode!==0)throw new Error((r.stderr.trim()||r.stdout.trim()||'os-optics interop query failed.').slice(0,1500))
+  return JSON.parse(r.stdout)
+ }
+ async modulatorCatalog(profileName?:string,wavelengthNm?:number,signal?:AbortSignal){
+  validateInterop({kind:'modulatorCatalog',...(profileName?{profileName}:{}),...(wavelengthNm!==undefined?{wavelengthNm}:{})})
+  const args=profileName
+   ?['-X','utf8','-I','-m','os_optics_kit','modulator','profile',profileName]
+   :['-X','utf8','-I','-m','os_optics_kit','modulator','profiles',...(wavelengthNm!==undefined?['--wavelength-nm',String(wavelengthNm)]:[])]
+  const r=await execute(this.engine.python,args,this.engine.root,runtimeEnvironment(this.engine.root),undefined,signal)
+  if(r.cancelled)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
+  if(r.truncated)throw new Error('Upstream modulator profile output exceeded bounds.')
+  let parsed:any
+  try{parsed=JSON.parse(r.stdout)}catch{throw new Error((r.stderr.trim()||'os-optics-kit modulator returned no JSON.').slice(0,1500))}
+  if(r.exitCode!==0||parsed?.ok===false)throw new Error(formatUpstreamError(parsed))
+  return parsed
+ }
  async search(input:unknown,signal?:AbortSignal){
   const v=validateInterop(input)
   if(v.kind!=='search')throw new Error('Expected search.')
@@ -413,11 +440,122 @@ export class Interop {
   if(!kitPkg.license)throw new Error('Installed Kit license metadata unavailable.')
   return this.remember(directory,project,'case',{entry,description:shown.stdout,parameters:JSON.parse(await readFile(project,'utf8'))},{package:'os-optics-kit',version:kitPkg.version,entry,license:kitPkg.license,files,warning:'Scripts are not executed or published. Missing FILE resources require separate explicit import.'})
  }
+ async compileCsvPrescriptionToDirectory(csvBytes:Buffer,sourceLabel:string,directory:string,signal?:AbortSignal):Promise<{projectPath:string;audit:any}>{
+  const input=join(directory,'source.csv')
+  const project=join(directory,'project.json')
+  await writeFile(input,csvBytes,{flag:'wx'})
+  const fragRes=await this.engine.command(['project','import-prescription',input,'--format','csv-surface-table/1','--glass-source','catalog','--model-id','imported_lens'],directory,undefined,signal)
+  if(fragRes.cancelled)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
+  if(fragRes.truncated)throw new Error('CSV prescription import output exceeded bounds.')
+  let frag:any=null
+  try{frag=JSON.parse(fragRes.stdout)}catch{throw new Error((fragRes.stderr.trim()||fragRes.stdout.trim()||'CSV prescription import failed.').slice(0,1800))}
+  if(fragRes.exitCode!==0||frag?.ok===false)throw new Error(formatUpstreamError(frag))
+
+  // Estimate axial track & aperture from imported compound envelope + CSV trailing thickness
+  const topModel=(Array.isArray(frag.optical_models)?frag.optical_models:[]).find((m:any)=>m?.model_id==='imported_lens')
+  const envZMax=Number(topModel?.model?.envelope?.z_max_mm)
+  const envDiam=Number(topModel?.model?.envelope?.diameter_mm)
+  let csvTrackSum=0
+  const csvLines=csvBytes.toString('utf8').split(/\r?\n/).filter(l=>l.trim()&&!l.trim().startsWith('#'))
+  if(csvLines.length>=2){
+   const hdr=csvLines[0]!.split(',').map(s=>s.trim().toLowerCase())
+   const tIdx=hdr.indexOf('thickness')
+   if(tIdx>=0){
+    for(const row of csvLines.slice(1)){
+     const v=Number(row.split(',')[tIdx]?.trim())
+     if(Number.isFinite(v)&&v>0&&v<1e5)csvTrackSum+=v
+    }
+   }
+  }
+  const sensorZ=Number(Math.max(Number.isFinite(envZMax)?envZMax+5:10,csvTrackSum>0?csvTrackSum:50).toFixed(6))
+  const halfWidth=Number(Math.max(6,Number.isFinite(envDiam)&&envDiam>0?envDiam*0.6:12).toFixed(4))
+  const importedModels=Array.isArray(frag.optical_models)?frag.optical_models:[]
+  if(importedModels.length===0)throw new Error('CSV prescription import produced zero optical models.')
+  const importedMaterials=Array.isArray(frag.model_materials)&&frag.model_materials.length>0
+   ?frag.model_materials
+   :[{material_id:'air-ref',dispersion:{kind:'CONSTANT',n:'1.0'}}]
+  const assembledProject={
+   schema:'opensci.project',
+   project_schema_version:'2.0',
+   components:[
+    {
+     instance_id:'SRC',
+     optical_role:'source',
+     custom_part:{custom_part_key:'csv-alignment-beam',description:`Axial alignment beam for ${sourceLabel}.`},
+     nominal_pose:{position_mm:[0,0,-20],quaternion_wxyz:[1,0,0,0]},
+     selected_parameters:[],
+     retained_dofs:[],
+     source_model:{
+      model_kind:'GAUSSIAN_BEAM',
+      wavelength_nm:587.56,
+      power_w:0.001,
+      waist_radius_mm:1.0,
+      waist_position_mm:0.0,
+      m2:1.0,
+      polarization:{kind:'LINEAR',angle_deg:0.0},
+     },
+    },
+    {
+     instance_id:'LENS',
+     optical_role:'lens',
+     custom_part:{custom_part_key:'imported-lens',description:`Imported prescription: csv-surface-table/1 (${sourceLabel})`},
+     nominal_pose:{position_mm:[0,0,0],quaternion_wxyz:[1,0,0,0]},
+     selected_parameters:[],
+     retained_dofs:[],
+     optical_model_id:'imported_lens',
+    },
+   ],
+   observations:[
+    {
+     observation_id:'sensor',
+     pose:{position_mm:[0,0,sensorZ],quaternion_wxyz:[1,0,0,0]},
+     aperture:{shape:'rectangle',half_width_mm:halfWidth,half_height_mm:halfWidth},
+     absorbing:false,
+     medium:'air',
+    },
+   ],
+   targets:[],
+   materials:[],
+   optical_models:importedModels,
+   model_materials:importedMaterials,
+  }
+  await writeFile(project,JSON.stringify(assembledProject,null,2),'utf8')
+  const chkRes=await this.engine.command(['project','check',project],directory,undefined,signal)
+  if(chkRes.cancelled)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
+  if(chkRes.exitCode!==0||chkRes.truncated){
+   throw new Error(`Imported CSV project failed os-optics project check: ${(chkRes.stderr||chkRes.stdout).slice(0,1500)}`)
+  }
+  const chkJson=JSON.parse(chkRes.stdout)
+  const audit={
+   status:'IMPORTED',
+   format:'csv-surface-table/1',
+   model_id:'imported_lens',
+   instance_id:'LENS',
+   project_hash:chkJson.project_hash,
+   audit:{
+    reader:'os-optics.project.import-prescription (csv-surface-table/1)',
+    glass_source:'catalog',
+    sensor_z_mm:sensorZ,
+    report:frag.report,
+   },
+  }
+  await writeFile(join(directory,'import-audit.json'),JSON.stringify(audit,null,2),'utf8')
+  return {projectPath:project,audit}
+ }
  async importPrescription(source:string){
-  if(!['.zmx','.seq','.len'].includes(extname(source).toLowerCase()))throw new Error('Select a ZMX, SEQ or LEN prescription.')
-  const directory=await this.stage(),project=join(directory,'project.json'),input=join(directory,`source${extname(source).toLowerCase()}`)
+  const ext=extname(source).toLowerCase()
+  if(!['.zmx','.seq','.len','.csv'].includes(ext))throw new Error('Select a ZMX, SEQ, LEN or CSV (csv-surface-table/1) prescription.')
+  const directory=await this.stage(),project=join(directory,'project.json')
   const st=await lstat(source);if(!st.isFile()||st.isSymbolicLink()||st.size>8*1024*1024)throw new Error('Prescription must be a regular file below 8 MiB.')
-  const bytes=await readFile(source);await writeFile(input,bytes,{flag:'wx'})
+  const bytes=await readFile(source)
+  if(ext==='.csv'){
+   let compiled:{projectPath:string;audit:any}
+   try{compiled=await this.compileCsvPrescriptionToDirectory(bytes,basename(source),directory)}
+   catch(e){await writeFile(join(directory,'import-refusal.json'),JSON.stringify({sourceName:basename(source),sourceSha256:sha256(bytes),format:'csv-surface-table/1',error:e instanceof Error?e.message:'Refused'},null,2));throw e}
+   return this.remember(directory,compiled.projectPath,'import',compiled.audit,{sourceName:basename(source),sourceSha256:sha256(bytes),format:'csv-surface-table/1',audit:compiled.audit,notice:'Imported via Engine csv-surface-table/1 with catalog glass lookup. Review sensor axial placement, aperture stop, and wavelength band before sign-off.'})
+  }
+  const input=join(directory,`source${ext}`)
+  await writeFile(input,bytes,{flag:'wx'})
   let audit:any
   try {audit=await this.command('os_optics_kit',['import-prescription',input,'--out',project,'--audit','--unknown-glass','refuse'])}
   catch(e){await writeFile(join(directory,'import-refusal.json'),JSON.stringify({sourceName:basename(source),sourceSha256:sha256(bytes),error:e instanceof Error?e.message:'Refused'},null,2));throw e}

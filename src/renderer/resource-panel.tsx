@@ -1,5 +1,6 @@
 import { ResourcePreview, type ResourcePreviewTab } from './resource-preview'
 import { JsonFold } from './json-fold'
+import { LensCompareMatrix, ScientificInteropAndAssemblyWorkbench } from './interop-modulator-view'
 import { useI18n } from './i18n'
 import type { MessageKey } from '../shared/i18n'
 import { useEffect, useRef, useState } from 'react'
@@ -248,6 +249,8 @@ export function ResourcePanel({
   const [localStatus, setLocalStatus] = useState<string | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
   const [configuration, setConfiguration] = useState('')
+  const [compareRefs, setCompareRefs] = useState<string[]>([])
+  const [comparisonData, setComparisonData] = useState<any>(null)
   const [autoDiscovering, setAutoDiscovering] = useState(false)
   const autoDiscoverSchedulerRef = useRef<AutoDiscoverScheduler | null>(null)
   const casesSectionRef = useRef<HTMLHeadingElement>(null)
@@ -309,6 +312,9 @@ export function ResourcePanel({
         } else if (v.kind === 'export') {
           updateState(prev => ({ ...prev, answer: r.value }))
           setLocalStatus(t('resources.exported'))
+        } else if (v.kind === 'compareLenses') {
+          setComparisonData(r.value)
+          setLocalStatus(t('resources.loaded'))
         } else {
           updateState(prev => ({ ...prev, answer: r.value }))
         }
@@ -666,6 +672,8 @@ export function ResourcePanel({
             const wl = formatFactNumber(c.facts?.['spectrum.primary_wavelength_nm'], 1)
             const sourceText = c.source_summary || c.original_reference?.reference || ''
             const isSelected = selectedCandidate?.record_id === c.record_id && selectedCandidate?.configuration_id === c.configuration_id
+            const compareRef = c.configuration_id ? `${c.record_id}@${c.configuration_id}` : String(c.record_id)
+            const checkedForCompare = compareRefs.includes(compareRef)
             return (
               <article className={isSelected ? 'selected-resource' : ''} key={`${c.record_id}:${c.configuration_id}`}>
                 <div className="candidate-top">
@@ -691,6 +699,18 @@ export function ResourcePanel({
                 />
                 <div className="candidate-actions">
                   <button className="primary" disabled={panelBusy} onClick={() => void openPreview(c)}>{t('resources.inspect')}</button>
+                  <button
+                    type="button"
+                    aria-pressed={checkedForCompare}
+                    disabled={panelBusy || (!checkedForCompare && compareRefs.length >= 10)}
+                    onClick={() => {
+                      setCompareRefs(prev =>
+                        prev.includes(compareRef) ? prev.filter(x => x !== compareRef) : [...prev, compareRef],
+                      )
+                    }}
+                  >
+                    {checkedForCompare ? t('p2.removeFromCompare') : t('p2.addToCompare')}
+                  </button>
                   {onPinResource && (
                     <button
                       type="button"
@@ -710,6 +730,19 @@ export function ResourcePanel({
           })
         )}
       </div>
+
+      <LensCompareMatrix
+        selectedRefs={compareRefs}
+        comparisonData={comparisonData}
+        busy={panelBusy}
+        onClear={() => {
+          setCompareRefs([])
+          setComparisonData(null)
+        }}
+        onRunCompare={() => {
+          if (compareRefs.length >= 2) void call({ kind: 'compareLenses', refs: compareRefs })
+        }}
+      />
 
       {preview && (
         <ResourcePreview
@@ -823,6 +856,16 @@ export function ResourcePanel({
             </button>
           ))}
         </div>
+      </div>
+
+      <div className="export-section">
+        <ScientificInteropAndAssemblyWorkbench
+          bridge={bridge}
+          hasProject={Boolean(text)}
+          busy={panelBusy}
+          onBusy={onBusy}
+          onLog={onLog}
+        />
       </div>
 
       <JsonFold label={t('resources.response')} value={answer} />

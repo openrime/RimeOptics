@@ -381,3 +381,11 @@ circle.wave-curve-sag{fill:var(--plot-positive);stroke:none}
 .ghost-dot-hazard{fill:var(--tol-fail);stroke:var(--bg);stroke-width:1.2}
 .ghost-dot-normal{fill:var(--accent);fill-opacity:.82}
 .sweep-svg-host svg{width:100%;height:auto;border:1px solid var(--line);border-radius:6px}
+.glb-solid-viewer{display:flex;flex-direction:column;gap:8px}
+.glb-canvas-stage{position:relative;width:100%;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--panel)}
+.glb-solid-canvas{display:block;width:100%;height:auto;max-height:380px;cursor:grab;touch-action:none}
+.glb-solid-canvas:active{cursor:grabbing}
+.glb-element-chips{flex-wrap:wrap;gap:6px}
+.image-sim-preview-img{display:block;width:100%;max-width:260px;height:auto;margin:6px auto;border-radius:6px;border:1px solid var(--line);image-rendering:pixelated}
+.lens-compare-box,.design-tree-workbench,.scientific-interop-workbench{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.link-inline-btn{background:transparent;border:none;padding:0 2px;color:var(--accent);cursor:pointer;font-size:inherit;text-decoration:underline}

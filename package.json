@@ -15,8 +15,10 @@
     "test:dev-style": "npm run build && tsx --test scripts/dev-style.desktop.ts",
     "test:desktop": "npm run build && tsx --test scripts/desktop-smoke.desktop.ts",
     "runtime:bootstrap": "node scripts/bootstrap-runtime.mjs",
+    "runtime:bundle-offline": "node scripts/bundle-offline-runtime.mjs",
     "runtime:validate": "tsx scripts/validate-runtime.ts",
-    "dist:win": "node scripts/bootstrap-runtime.mjs && npm run build && electron-builder --win nsis portable --x64"
+    "dist:win": "node scripts/bootstrap-runtime.mjs && npm run build && electron-builder --win nsis portable --x64",
+    "dist:win:offline": "node scripts/bootstrap-runtime.mjs && node scripts/bundle-offline-runtime.mjs && npm run build && electron-builder --config build/electron-builder.offline.json --win nsis portable --x64"
   },
   "dependencies": {
     "react": "19.3.1",

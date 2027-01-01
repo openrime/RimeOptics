@@ -17,6 +17,15 @@ covers:
   - src/shared/wave-aberration.ts
   - src/renderer/wave-aberration-view.tsx
   - src/renderer/dfx-sweep-view.tsx
+  - src/shared/p2-wave-field.ts
+  - src/renderer/p2-wave-field-view.tsx
+  - src/shared/design-tree.ts
+  - src/main/design-tree.ts
+  - src/renderer/design-tree-view.tsx
+  - src/shared/glb-solid-scene.ts
+  - src/renderer/glb-solid-viewer.tsx
+  - src/renderer/interop-modulator-view.tsx
+  - scripts/bundle-offline-runtime.mjs
 ---
 
 # OpenSci (opensci-optics.com) 对标审计与 Prototype Layout / 公差分析借鉴方案
@@ -188,14 +197,20 @@ flowchart TD
 3. **核心波动衍射像质、扇形像差与二次反射鬼像分析补齐**（`src/shared/wave-aberration.ts`、`src/renderer/wave-aberration-view.tsx`、`src/main/workspace.ts`、`src/main/science-export.ts`）：
    - 已在 `ScienceAnalysis` 快捷图标栏、`Workspace.analyze`、`analysisSvg` 导出与 `RimeAgent` `analyze_simulation` 中接入 Engine `results imaging`（Strehl 比、像方 NA、2D 衍射 PSF 热力图、衍射 vs 衍射极限 MTF、圈入能量 $R_{50}/D_{80}$ 曲线，严格省略非 `KNOWN` 量并分块均值降采样 PSF 核防止超节点上限）、`os-optics-kit fans`（子午与弧矢横向光线像差与波前 OPD 扇形图）以及 `results ghosts`（二次反射鬼像焦点偏移与辐照度风险分布图及反射对台账）；并为 `RimeAgent` 挂载只读 `consult_optical_skill` 工具以实时查阅 `.runtime` 内置 `os-optics-kit skills list/show` 手册。
 
-### Phase P2：升级「设计树（Design Tree）、高阶公差分组与并行多方案对比」
+### Phase P2：升级「设计树（Design Tree）、高阶公差分组、扩展物理场与并行多方案对比」（已落地交付 ✅）
 
-1. **高阶公差分组、CSV 处方表导入与多处方并排对比**：开放 `physical_groups`（同炉玻璃折射率 `shared`、二维径向偏心 `radial`、面形 `surface_pv`）与 `sensitivity --intervene` 干预归因；补齐 CSV 处方表导入、`through-focus-imaging` / `focal-field` / `os-optics-kit field & image` 实景卷积成像以及 `os-optics-lens compare` 多处方对比表。
-2. **接入 `os-optics-kit node` 设计树与沙箱自主迭代模式**：
-   - 引入「用户主导（逐步审批）」与「分支自主探索（在 `.rimeoptics/` 沙箱设计树分支上自动连续完成检索 → 缩放 → 局部优化 → DFX/公差自检，仅在检出 `checkout` 合并回主项目文件时触发最终 Diff 审批卡）」双模式，可视化展示多方案分支（如宇瞳杯方案 A / B / C）指标对比表。
+1. **高阶物理耦合公差分组与干预归因**（`src/shared/tolerance.ts`、`src/main/tolerance.ts`、`src/renderer/tolerance-view.tsx`）：
+   - 已开放完备划分的 `physical_groups`（同炉玻璃批次折射率 `shared`、`(dx, dy)` 与 `(tx, ty)` 二维圆盘径向联合偏心/倾斜 `radial`、单表面 `surface_pv`），同时在 `os-optics-kit tolerance` 与 `sensor-mtf` 双模式统一生效；新增 `ToleranceService.runIntervention`（`os-optics-kit sensitivity --intervene` / `sensor-mtf` 固定误差组重放归因）与 `RimeAgent` `run_tolerance_intervention` 工具；并加固非跨零亚微米后焦垫片边界精确钳制与全补偿失败样本零良率如实披露。
+2. **扩展波动/焦场/实景卷积分析、CSV 处方导入与多处方并排对比**（`src/shared/p2-wave-field.ts`、`src/renderer/p2-wave-field-view.tsx`、`src/main/workspace.ts`、`src/main/interop.ts`、`src/renderer/interop-modulator-view.tsx`、`src/renderer/resource-panel.tsx`）：
+   - 分析工作台与 SVG 导出已接入 `field-aberrations`（`os-optics-kit field` 场曲/像散/畸变）、`through-focus-imaging`（离焦衍射 MTF 曲线）、`focal-field`（Richards-Wolf 高 NA 矢量衍射焦场 XY/XZ 截面与纵向 $|E_z|^2$ 能量占比）、`image-simulate`（2D 几何 PSF 靶标卷积成像，兼容多谱线 RGB 与单/双谱线激光源并内置纯标准库 PNG 编码）及 `handoff`（外部物理光学交接包）；资源与互操作页已接入 `csv-surface-table/1`（`.csv` 目录玻璃查表 + `os-optics project check` 验证）处方导入及 `os-optics-lens compare`（`2..10` 份处方并排对比矩阵，完整保留 `comparable` 与 `differs_by`）。
+3. **`os-optics-kit node` 多方案分支设计树**（`src/shared/design-tree.ts`、`src/main/design-tree.ts`、`src/renderer/design-tree-view.tsx`、`src/main/agent-tools.ts`）：
+   - 在 `<projectDir>/.rimeoptics/design-tree/<slug-hash>/` 隔离沙箱内接入完整 `os-optics-kit node` 工作流（`commit` 自动挂载匹配的运行目录、`solution start/status` 多分支管理、`mark` 里程碑/交付标记、`diff` 节点对比、`reproduce` 独立复现、零副作用副本 `previewCheckout` 以及经 `os-optics project check` 验证并保留 `Ctrl+Z` 撤销栈的 `checkoutToActiveProject`），配套 `RimeAgent` 免审批沙箱分支管理 `manage_design_tree` 与需 Proposal Diff 审批卡确认的 `checkout_design_tree_node`。
 
-### Phase P3：三维实体光机预览、跨学科交接与全离线安装包
+### Phase P3：三维实体光机预览、跨学科交接、可选 `os-optics-lc` 与全离线安装包（已落地交付 ✅）
 
-1. **3D `optical_scene.glb` 半透明实体查看器与 `assembly plan` 光机装配预览**：在沙箱内加载本地 `optical_scene.glb`，并面向自由空间目录元件开放本地免联网的 `os-optics assembly plan`（镜架/支杆/面包板布排、17,000+ 包围盒碰撞高亮、装配 SVG 图纸与 BOM 导出）。
-2. **科学计算生态交接面板（`interop`）与 SLM/LCOS 职责理顺**：暴露 `os-optics interop list/show`、`results handoff` 与 `project network` 导出向导；将 `os-optics-lc` 在 `Engine.doctor()` 中调整为可选扩展，并接入原生 `os-optics-kit modulator`（LCOS LUT 与 DMD 衍射级次）。
-3. **全离线一体式发行包变体（Full-Offline Bundle）**：参考 `OS Optics 1.2` 分发体验，在现有轻量在线引导安装包之外，提供预置受管 Python 3.12、锁定四包 wheels 与基准离线 `catalog` 的完整离线安装包，满足无外网科研院所与企业内网开箱即用需求。
+1. **3D `optical_scene.glb` 半透明实体查看器与 `assembly plan` 光机装配规划**（`src/shared/glb-solid-scene.ts`、`src/renderer/glb-solid-viewer.tsx`、`src/renderer/science-view.tsx`、`src/main/engineering-suite.ts`、`src/renderer/interop-modulator-view.tsx`）：
+   - 光路面板新增 `3D GLB Solid` 投影模式，采用零第三方重型引擎依赖的纯 TypeScript 二进制 glTF 2.0 解析器读取 `optical_scene.glb`（完整还原节点层级矩阵、XYZW 四元数、`extras` 元件身份与 PBR 半透明材质），支持交互式轨道旋转、平移、滚轮缩放、深度排序半透明透镜着色与真实三维光束叠绘；实体/DFX 与互操作工作台接入 `os-optics assembly plan`（支持传入自定义 `opensci.public_mechanical_catalog` 1.0 JSON 并汇总设计/采购 BOM；当上游机械件目录处于 `NOT_OFFERED` 状态时清晰提示前置要求）。
+2. **科学计算生态交接面板（`interop`）、线性光学网络与 SLM/LCOS 职责理顺**（`src/main/interop.ts`、`src/main/engineering-suite.ts`、`src/main/engine.ts`、`src/main/runtime-state.ts`、`src/renderer/interop-modulator-view.tsx`）：
+   - 开放 `os-optics interop list/show --json` 科学计算库交接指南、`os-optics-kit modulator profiles/profile`（LCOS 相位调制与 DMD 衍射级次档案）以及 `os-optics project network`（`opensci-linear-optical-network/v1` 散射/琼斯线性光学网络导出）；在 `Engine.doctor()` 与 `RuntimeState` 中将 `os-optics-lc` 降级为可选液晶物理扩展包，核心三包就绪即放行全部几何/波动与 SLM/DMD 工作流。
+3. **全离线一体式发行包变体（Full-Offline Bundle）**（`src/main/engine.ts`、`scripts/bundle-offline-runtime.mjs`、`build/electron-builder.offline.json`、`package.json`）：
+   - 新增 `npm run runtime:bundle-offline` 离线资产归档脚本（校验打包 `manifest.json`、离线 wheelhouse、受管 Python 3.12 与种子 `catalog`）及 `npm run dist:win:offline` 打包配置；`Engine.setup()` 自动探测 `resources/offline-runtime/` 并以 `uv pip install --no-index --find-links` 与本地离线目录复制完成零外网环境初始化。

@@ -325,6 +325,123 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     assert.equal(await resultsJsonFold.locator('pre').isVisible(), true)
     assert.equal(JSON.parse(await resultsJsonFold.locator('pre').innerText()).taskId, bgTaskId)
 
+    // Prototype 2D section view regression: delayed pointer capture preserves element single-click selection while drag-panning suppresses accidental click
+    const protoDocText = JSON.stringify({
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      project_id: 'proto-smoke',
+      components: [
+        {
+          instance_id: 'SRC_PROTO',
+          optical_role: 'source',
+          source_model: { model_kind: 'GAUSSIAN_BEAM', wavelength_nm: 550, waist_radius_mm: 2 },
+          nominal_pose: { position_mm: [0, 0, -20], quaternion_wxyz: [1, 0, 0, 0] },
+        },
+        {
+          instance_id: 'L1_PROTO',
+          optical_role: 'lens',
+          optical_model_id: 'm_l1',
+          nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] },
+        },
+        {
+          instance_id: 'L2_PROTO',
+          optical_role: 'lens',
+          optical_model_id: 'm_l2',
+          nominal_pose: { position_mm: [0, 0, 12], quaternion_wxyz: [1, 0, 0, 0] },
+        },
+      ],
+      optical_models: [
+        {
+          model_id: 'm_l1',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', radius_mm: 32, vertex_z_mm: 0, clear_radius_mm: 8 },
+              { surface_id: 'S2', radius_mm: -48, vertex_z_mm: 4, clear_radius_mm: 8 },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+        {
+          model_id: 'm_l2',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S3', radius_mm: -36, vertex_z_mm: 0, clear_radius_mm: 7 },
+              { surface_id: 'S4', radius_mm: 60, vertex_z_mm: 3, clear_radius_mm: 7 },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+      ],
+      model_materials: [
+        {
+          material_id: 'N-BK7',
+          dispersion: { kind: 'SELLMEIER', b: ['1.03961212', '0.231792344', '1.01046945'], c_um2: ['0.00600069867', '0.0200179144', '103.560653'] },
+        },
+      ],
+      observations: [
+        {
+          observation_id: 'OBS_PROTO',
+          pose: { position_mm: [0, 0, 34], quaternion_wxyz: [1, 0, 0, 0] },
+          aperture: { shape: 'rectangle', half_width_mm: 4, half_height_mm: 3 },
+        },
+      ],
+    })
+    await leftSwitcher.getByRole('button', { name: '属性', exact: true }).click()
+    await app.evaluate(({ BrowserWindow }, text) => {
+      const win = BrowserWindow.getAllWindows()[0]!
+      win.webContents.send('project:changed', {
+        status: 'ok',
+        action: 'opened',
+        project: {
+          sessionId: 'proto-smoke-session',
+          name: 'proto-smoke.json',
+          text,
+          byteLength: Buffer.byteLength(text, 'utf8'),
+          canUndo: false,
+          canRedo: false,
+        },
+      })
+    }, protoDocText)
+    await page.getByRole('heading', { name: '原生组件', exact: true }).waitFor()
+    await workspaceTabs.nth(1).click()
+    await page.locator('#workspace-panel-opticalPath').getByLabel('光路投影', { exact: true }).selectOption('prototype')
+    const protoSvg = page.locator('#workspace-panel-opticalPath .prototype-layout-svg')
+    await protoSvg.waitFor()
+    const protoLenses = protoSvg.locator('path.prototype-lens')
+    assert.equal(await protoLenses.count(), 2)
+
+    // 1. Plain single-click on L1_PROTO selects it in Prototype 2D and updates left-panel Inspector
+    await protoLenses.nth(0).click()
+    assert.ok(((await protoLenses.nth(0).getAttribute('class')) ?? '').includes('prototype-selected'), 'Expected L1_PROTO to receive prototype-selected on single click')
+    assert.equal(await page.locator('.project-panel .inspector-hint').innerText(), '已选择')
+    await page.locator('.project-panel .inspector-content').getByText('L1_PROTO', { exact: false }).waitFor()
+
+    // 2. Plain single-click on L2_PROTO switches selection cleanly
+    await protoLenses.nth(1).click()
+    assert.ok(!((await protoLenses.nth(0).getAttribute('class')) ?? '').includes('prototype-selected'))
+    assert.ok(((await protoLenses.nth(1).getAttribute('class')) ?? '').includes('prototype-selected'), 'Expected L2_PROTO to receive prototype-selected on single click')
+    await page.locator('.project-panel .inspector-content').getByText('L2_PROTO', { exact: false }).waitFor()
+
+    // 3. Dragging >= 3px starting directly over L1_PROTO pans the 2D section and suppresses synthetic click so L2_PROTO stays selected
+    const readProtoGroupTransform = async () => (await protoSvg.locator('> g').first().getAttribute('transform')) ?? ''
+    const transformBeforePan = await readProtoGroupTransform()
+    const l1Box = await protoLenses.nth(0).boundingBox()
+    assert.ok(l1Box)
+    const l1Cx = l1Box.x + l1Box.width / 2
+    const l1Cy = l1Box.y + l1Box.height / 2
+    await page.mouse.move(l1Cx, l1Cy)
+    await page.mouse.down({ button: 'left' })
+    await page.mouse.move(l1Cx + 52, l1Cy + 24, { steps: 5 })
+    await page.mouse.up({ button: 'left' })
+    const transformAfterPan = await readProtoGroupTransform()
+    assert.notEqual(transformAfterPan, transformBeforePan, 'Expected dragging on PrototypeSectionCanvas to update pan transform')
+    assert.ok(!((await protoLenses.nth(0).getAttribute('class')) ?? '').includes('prototype-selected'), 'Expected drag release over L1_PROTO not to trigger click selection')
+    assert.ok(((await protoLenses.nth(1).getAttribute('class')) ?? '').includes('prototype-selected'), 'Expected L2_PROTO selection to remain intact after drag pan')
+
+    await leftSwitcher.getByRole('button', { name: '项目资源管理器', exact: true }).click()
+
     await page.screenshot({ path: join(profile, 'initial.png') })
     await page.getByRole('button', { name: '环境', exact: true }).click()
     await page.getByRole('heading', { name: '私有 Python 环境', exact: true }).waitFor()

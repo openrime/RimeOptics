@@ -47,6 +47,7 @@ import {
   type ManagedAgentWorkspaceStores,
 } from './agent-store'
 import { createOpticalApprovalGate, createOpticalTools } from './agent-tools'
+import type { DesignTreeService } from './design-tree'
 import type { EngineeringSuiteService } from './engineering-suite'
 import type { Interop } from './interop'
 import type { OperationHistory } from './operation-history'
@@ -290,6 +291,7 @@ export interface AgentServiceOptions {
   readonly optimization: Optimization
   readonly tolerance?: ToleranceService
   readonly engineering?: EngineeringSuiteService
+  readonly designTree?: DesignTreeService
   readonly providerConfigPath: string
   readonly cipher: SecretCipher
   readonly fetchImpl?: FetchLike
@@ -804,6 +806,7 @@ export class AgentService {
       optimization: this.options.optimization,
       tolerance: this.options.tolerance,
       engineering: this.options.engineering,
+      designTree: this.options.designTree,
       getBinding: () => this.currentBindingSync(stores),
       getSignal: () => this.activeRun?.controller.signal,
       isAutoApproveEnabled: () => this.providerStore.isAutoApproveEnabled(),

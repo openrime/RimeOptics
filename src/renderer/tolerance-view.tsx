@@ -3,9 +3,11 @@ import { useI18n } from './i18n'
 import { JsonFold } from './json-fold'
 import type { ProjectBridge } from '../shared/contracts'
 import {
+  buildDefaultPhysicalGroups,
   buildDefaultToleranceConfig,
   computeHistogramBins,
   isValueWithinBounds,
+  type ToleranceInterventionReport,
   type ToleranceNormalizedReport,
   type ToleranceParameterSpec,
   type ToleranceSpecConfig,
@@ -27,7 +29,7 @@ export function ToleranceHistogramPlot({
   const asBuilt = report.asBuilt
   if (!asBuilt) return null
 
-  const hasComp = showCompensated && !!report.compensated && report.compensated.values.length > 0
+  const hasComp = showCompensated && !!report.compensated
   const activeStage = hasComp ? report.compensated! : asBuilt
   const combinedValues = [
     ...asBuilt.values,
@@ -341,6 +343,10 @@ export function ToleranceWorkbench({
     scopeId,
     report: externalReport?.kind === 'tolerance' ? externalReport : null,
   }))
+  const [interveneState, setInterveneState] = useState<{ scopeId: string; report: ToleranceInterventionReport | null }>({
+    scopeId,
+    report: null,
+  })
   const [showCompensated, setShowCompensated] = useState(true)
   const [running, setRunning] = useState(false)
   const prevExternal = useRef(externalReport)
@@ -354,6 +360,7 @@ export function ToleranceWorkbench({
   const toleranceReport = toleranceState.scopeId === scopeId
     ? toleranceState.report
     : (externalReport?.kind === 'tolerance' ? externalReport : null)
+  const interveneReport = interveneState.scopeId === scopeId ? interveneState.report : null
 
   const setConfig = (next: ToleranceSpecConfig | ((prev: ToleranceSpecConfig) => ToleranceSpecConfig)) => {
     setConfigState(prev => {
@@ -435,6 +442,29 @@ export function ToleranceWorkbench({
       }
     } catch (e) {
       onLog(e instanceof Error ? e.message : 'Tolerance study failed.')
+    } finally {
+      setRunning(false)
+      onBusy(false)
+    }
+  }
+
+  const runIntervention = async () => {
+    if (!bridge || busy || !toleranceReport) return
+    onBusy(true)
+    setRunning(true)
+    try {
+      const res = await bridge.optimize({ kind: 'toleranceIntervene', toleranceTaskId: toleranceReport.taskId })
+      if (res.status === 'error') {
+        onLog(res.message)
+        return
+      }
+      if (res.status === 'ok' && 'value' in res) {
+        const rep = res.value as ToleranceInterventionReport
+        if (rep.execution === 'failed' || rep.error) onLog(rep.error ?? 'Intervention attribution failed.')
+        else setInterveneState({ scopeId, report: rep })
+      }
+    } catch (e) {
+      onLog(e instanceof Error ? e.message : 'Intervention attribution failed.')
     } finally {
       setRunning(false)
       onBusy(false)
@@ -583,6 +613,21 @@ export function ToleranceWorkbench({
         <label className="plot-toggle">
           <input
             type="checkbox"
+            checked={config.usePhysicalGroups === true}
+            onChange={e =>
+              setConfig(prev => ({
+                ...prev,
+                usePhysicalGroups: e.target.checked,
+                ...(e.target.checked ? { physicalGroups: buildDefaultPhysicalGroups(prev.parameters) } : { physicalGroups: undefined }),
+              }))
+            }
+          />
+          {t('p2.physicalGroupsToggle')}
+        </label>
+
+        <label className="plot-toggle">
+          <input
+            type="checkbox"
             checked={config.compensation.enabled}
             onChange={e => setConfig(prev => ({ ...prev, compensation: { ...prev.compensation, enabled: e.target.checked } }))}
           />
@@ -614,6 +659,11 @@ export function ToleranceWorkbench({
         <button type="button" className="primary" disabled={busy || enabledCount === 0} onClick={() => void runStudy('toleranceRun')}>
           {t('tolerance.runMonteCarlo')}
         </button>
+        {toleranceReport && (
+          <button type="button" disabled={busy} onClick={() => void runIntervention()}>
+            {t('p2.runIntervention')}
+          </button>
+        )}
         <button type="button" disabled={busy} onClick={() => applyTierPreset(config.tier)}>
           {t('tolerance.rebuildPreset')}
         </button>
@@ -772,6 +822,43 @@ export function ToleranceWorkbench({
                 </table>
               </div>
             </details>
+          )}
+
+          {interveneReport && interveneReport.rows.length > 0 && (
+            <div className="chart-block tolerance-chart-block">
+              <h3>{t('p2.interveneTitle')}</h3>
+              <p className="source-note">{t('p2.interveneHelp')}</p>
+              <div className="pose-scroll">
+                <table className="science-table">
+                  <thead>
+                    <tr>
+                      <th>{t('p2.colErrorGroup')}</th>
+                      <th>{t('p2.colMembers')}</th>
+                      <th>{t('p2.colYieldBeforeAfter')}</th>
+                      <th>{t('p2.colYieldGain')}</th>
+                      <th>{t('p2.colMeanDelta')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {interveneReport.rows.map(row => (
+                      <tr key={row.groupId}>
+                        <td><strong>{row.label}</strong></td>
+                        <td><code>{row.members.slice(0, 4).join(', ')}{row.members.length > 4 ? ` +${row.members.length - 4}` : ''}</code></td>
+                        <td>
+                          {`${row.baselinePassFraction !== null ? `${(row.baselinePassFraction * 100).toFixed(1)}%` : '—'} → ${row.intervenedPassFraction !== null ? `${(row.intervenedPassFraction * 100).toFixed(1)}%` : '—'}`}
+                        </td>
+                        <td>
+                          <strong className={(row.yieldGain ?? 0) > 0 ? 'badge-match' : ''}>
+                            {row.yieldGain !== null ? `${row.yieldGain >= 0 ? '+' : ''}${(row.yieldGain * 100).toFixed(1)}%` : '—'}
+                          </strong>
+                        </td>
+                        <td>{row.meanImprovement !== null ? `${row.meanImprovement >= 0 ? '+' : ''}${fmtVal(row.meanImprovement, 4)} ${interveneReport.unit}` : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           )}
 
           <JsonFold label={t('tolerance.title')} value={toleranceReport} resetKey={toleranceReport.taskId} />

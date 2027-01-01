@@ -297,12 +297,31 @@ export function parseGhostPaths(data: any): ParsedGhostAnalysis {
 
   return {
     executionOutcome: String(data.execution?.outcome ?? 'COMPLETED'),
-    complete: Boolean(data.execution?.complete),
+    complete: typeof data.completeness?.complete === 'boolean' ? data.completeness.complete : Boolean(data.execution?.complete),
     primaryPowerShare,
     primarySpotRmsUm,
     ghosts,
     notFollowed,
   }
+}
+
+export function splitContiguousFanSegments<T>(
+  pts: readonly T[],
+  pick: (pt: T) => number | null,
+): T[][] {
+  const segments: T[][] = []
+  let current: T[] = []
+  for (const pt of pts) {
+    const val = pick(pt)
+    if (val !== null && Number.isFinite(val)) {
+      current.push(pt)
+    } else if (current.length > 0) {
+      segments.push(current)
+      current = []
+    }
+  }
+  if (current.length > 0) segments.push(current)
+  return segments
 }
 
 export function parseRayFans(data: any): ParsedRayFanPath[] {
@@ -387,12 +406,15 @@ export function renderRayFansSvg(answer: any): string {
   const maxUm = Math.max(0.5, ...allUm.map(Math.abs)) * 1.15
 
   const fanLine = (pts: FanSamplePoint[], x0: number, x1: number, col: string) => {
-    const valid = pts.filter(s => s.transverseUm !== null)
-    if (valid.length < 2) return ''
     const sx = (rho: number) => x0 + ((rho + rhoMax) / (2 * rhoMax)) * (x1 - x0)
     const sy = (um: number) => yMid - (um / maxUm) * halfH
-    const polyPts = valid.map(s => `${sx(s.rho).toFixed(2)},${sy(s.transverseUm!).toFixed(2)}`).join(' ')
-    return `<polyline points="${polyPts}" fill="none" stroke="${col}" stroke-width="1.9"/>`
+    return splitContiguousFanSegments(pts, s => s.transverseUm)
+      .filter(seg => seg.length >= 2)
+      .map(seg => {
+        const polyPts = seg.map(s => `${sx(s.rho).toFixed(2)},${sy(s.transverseUm!).toFixed(2)}`).join(' ')
+        return `<polyline points="${polyPts}" fill="none" stroke="${col}" stroke-width="1.9"/>`
+      })
+      .join('')
   }
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="#ffffff"/><g font-family="sans-serif" fill="#1e293b" font-size="11"><text x="20" y="24" font-size="12.5" font-weight="600">${escapeXml(`Transverse Ray Aberration Fans (${p.pathId}${p.wavelengthNm ? ` · ${p.wavelengthNm} nm` : ''}) · ±${maxUm.toFixed(2)} µm · Spot RMS ${p.spotRmsUm?.toFixed(2) ?? '—'} µm`)}</text><line x1="${tanX0}" y1="${yMid}" x2="${tanX1}" y2="${yMid}" stroke="#64748b"/><line x1="${(tanX0 + tanX1) / 2}" y1="${yMid - halfH}" x2="${(tanX0 + tanX1) / 2}" y2="${yMid + halfH}" stroke="#64748b" stroke-dasharray="3 3"/><text x="${(tanX0 + tanX1) / 2}" y="52" text-anchor="middle" font-weight="600">Tangential ΔT (µm vs ρ)</text>${fanLine(p.tangential, tanX0, tanX1, '#2563eb')}<line x1="${sagX0}" y1="${yMid}" x2="${sagX1}" y2="${yMid}" stroke="#64748b"/><line x1="${(sagX0 + sagX1) / 2}" y1="${yMid - halfH}" x2="${(sagX0 + sagX1) / 2}" y2="${yMid + halfH}" stroke="#64748b" stroke-dasharray="3 3"/><text x="${(sagX0 + sagX1) / 2}" y="52" text-anchor="middle" font-weight="600">Sagittal ΔS (µm vs ρ)</text>${fanLine(p.sagittal, sagX0, sagX1, '#059669')}<text x="20" y="${H - 12}" fill="#64748b" font-size="10">${escapeXml(answer?.analysisId ?? '')} · input ${escapeXml(answer?.inputSha256 ?? '')}</text></g></svg>`

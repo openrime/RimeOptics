@@ -8,16 +8,23 @@ async function noLinks(path: string): Promise<void> {
   const stat = await lstat(path)
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw denied()
 }
-export async function assertSafeTaskDirectory(project: string, directory: string): Promise<void> {
+export async function assertSafeRimeopticsSubdirectory(
+  project: string,
+  bucket: 'tasks' | 'design-tree',
+  directory: string,
+): Promise<void> {
   const base = resolve(project), target = resolve(directory)
-  const expected = relative(join(base, '.rimeoptics', 'tasks'), target)
+  const expected = relative(join(base, '.rimeoptics', bucket), target)
   if (expected === '..' || expected.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(expected)) throw denied()
   await noLinks(target)
   const actualBase = await realpath(base), actual = await realpath(target)
-  const inside = relative(join(actualBase, '.rimeoptics', 'tasks'), actual)
+  const inside = relative(join(actualBase, '.rimeoptics', bucket), actual)
   if (inside === '..' || inside.startsWith('..\\') || inside.startsWith('../') || isAbsolute(inside)) throw denied()
   // All ancestors were checked; require realpath to agree with the intended layout too.
   if (resolve(actual) !== resolve(join(actualBase, relative(base, target)))) throw denied()
+}
+export async function assertSafeTaskDirectory(project: string, directory: string): Promise<void> {
+  return assertSafeRimeopticsSubdirectory(project, 'tasks', directory)
 }
 export async function createTaskDirectory(project: string, id: string): Promise<string> {
   const base = resolve(project)
@@ -33,11 +40,19 @@ export async function createTaskDirectory(project: string, id: string): Promise<
   return current
 }
 
-export async function assertSafeTaskWrite(project: string, file: string): Promise<void> {
-  await assertSafeTaskDirectory(project, dirname(file))
+export async function assertSafeRimeopticsWrite(
+  project: string,
+  bucket: 'tasks' | 'design-tree',
+  file: string,
+): Promise<void> {
+  await assertSafeRimeopticsSubdirectory(project, bucket, dirname(file))
   try {
     // Existing symlink files are just as unsafe as linked parent directories.
     const stat = await lstat(file)
     if (stat.isSymbolicLink() || !stat.isFile()) throw denied()
   } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+}
+
+export async function assertSafeTaskWrite(project: string, file: string): Promise<void> {
+  return assertSafeRimeopticsWrite(project, 'tasks', file)
 }

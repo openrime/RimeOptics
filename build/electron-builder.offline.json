@@ -1,0 +1,31 @@
+{
+  "extends": "../package.json",
+  "extraResources": [
+    {
+      "from": "resources/tools",
+      "to": "tools"
+    },
+    {
+      "from": "resources/runtime",
+      "to": "runtime"
+    },
+    {
+      "from": "resources/examples",
+      "to": "examples"
+    },
+    {
+      "from": "resources/offline-runtime",
+      "to": "offline-runtime"
+    }
+  ],
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "artifactName": "RimeOptics-${version}-win-x64-offline-setup.exe",
+    "include": "build/installer.nsh"
+  },
+  "portable": {
+    "artifactName": "RimeOptics-${version}-win-x64-offline-portable.exe"
+  }
+}

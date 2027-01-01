@@ -42,6 +42,10 @@ export interface PrototypeStopBaffle {
   openingRadiusMm: number
   outerRadiusMm: number
   tiltRad: number
+  upperInner: [number, number]
+  upperOuter: [number, number]
+  lowerInner: [number, number]
+  lowerOuter: [number, number]
 }
 
 export interface PrototypeObservationBar {
@@ -528,6 +532,31 @@ function detectMeridionalBasis(
   if (firstQuat) {
     zAxis = normVec(rotateVec(firstQuat, [0, 0, 1]))
   }
+  // Do not let a single tilted front stop/window hijack a straight optical bench axis shared by downstream elements
+  const benchItems = [...opticalComps, ...(doc?.observations ?? [])]
+  if (benchItems.length >= 2) {
+    const pFirst = parseVec3(benchItems[0]?.nominal_pose?.position_mm ?? benchItems[0]?.pose?.position_mm)
+    const pLast = parseVec3(benchItems[benchItems.length - 1]?.nominal_pose?.position_mm ?? benchItems[benchItems.length - 1]?.pose?.position_mm)
+    if (pFirst && pLast) {
+      const span = subVec(pLast, pFirst)
+      const spanLen = Math.hypot(...span)
+      if (spanLen > 1) {
+        const benchDir = scaleVec(span, 1 / spanLen)
+        if (dotVec(benchDir, zAxis) > 0.85) {
+          let benchAligned = 0
+          let firstAligned = 0
+          for (const item of benchItems) {
+            const q = parseQuat(item?.nominal_pose?.quaternion_wxyz ?? item?.pose?.quaternion_wxyz)
+            if (!q) continue
+            const iz = normVec(rotateVec(q, [0, 0, 1]))
+            if (Math.abs(dotVec(iz, benchDir)) > 0.9999) benchAligned++
+            if (Math.abs(dotVec(iz, zAxis)) > 0.9999) firstAligned++
+          }
+          if (benchAligned > firstAligned) zAxis = benchDir
+        }
+      }
+    }
+  }
 
   // Check if any component or observation has off-axis displacement or tilt perpendicular to zAxis so tAxis captures it!
   let bestOffAxis: Vec3 | null = null
@@ -861,21 +890,34 @@ function traceSnellPreviewRays(
       pts.push([pz + zShiftMm, pt])
     }
 
-    if (sensorPlane && sensorZMm !== null && sensorZMm > lastZ + 0.05) {
+    let terminatedOnSensor = false
+    if (sensorPlane) {
       const denom = dotVec(rayDir, sensorPlane.worldNormal)
       if (Math.abs(denom) > 1e-6) {
         const sEnd = dotVec(subVec(sensorPlane.worldPos, rayPos), sensorPlane.worldNormal) / denom
-        if (sEnd > 0) {
+        if (sEnd > 1e-4) {
           const endWorld = addVec(rayPos, scaleVec(rayDir, sEnd))
           const [ez, et] = projectWorld(endWorld)
           pts.push([ez + zShiftMm, et])
+          terminatedOnSensor = true
         }
       }
-    } else {
+    }
+    if (!terminatedOnSensor) {
       const [curZProj] = projectWorld(rayPos)
       const dzProj = dotVec(rayDir, basis.zAxis)
-      if (Math.abs(dzProj) > 1e-6 && targetZ > curZProj) {
-        const sEnd = (targetZ - curZProj) / dzProj
+      const fallbackAdvance = Math.max(5, (lastZ - firstZ) * 0.25, Math.abs(curZProj - zLaunch))
+      let sEnd = 0
+      if (dzProj > 1e-6) {
+        const forwardZ = Math.max(targetZ, curZProj + fallbackAdvance)
+        sEnd = (forwardZ - curZProj) / dzProj
+      } else if (dzProj < -1e-6) {
+        const backwardZ = Math.min(zLaunch, curZProj - fallbackAdvance)
+        sEnd = (backwardZ - curZProj) / dzProj
+      } else {
+        sEnd = fallbackAdvance
+      }
+      if (sEnd > 1e-6) {
         const endWorld = addVec(rayPos, scaleVec(rayDir, sEnd))
         const [ez, et] = projectWorld(endWorld)
         pts.push([ez + zShiftMm, et])
@@ -1119,6 +1161,10 @@ export function buildPrototypeLayout(
       const edgeR = rawEdge !== null && rawEdge > openR ? rawEdge : openR * 1.2
       const planeZ = parseNum(inst.model.plane_z_mm) ?? 0
       const [zMm, tMm] = localToMeridional(0, planeZ)
+      const upperInner = localToMeridional(openR, planeZ)
+      const upperOuter = localToMeridional(edgeR, planeZ)
+      const lowerInner = localToMeridional(-openR, planeZ)
+      const lowerOuter = localToMeridional(-edgeR, planeZ)
       const signedTilt = Math.atan2(
         dotVec(localZWorld, basis.tAxis),
         dotVec(localZWorld, basis.zAxis),
@@ -1132,14 +1178,18 @@ export function buildPrototypeLayout(
         openingRadiusMm: openR,
         outerRadiusMm: edgeR,
         tiltRad: signedTilt,
+        upperInner,
+        upperOuter,
+        lowerInner,
+        lowerOuter,
       })
       callouts.push({
         id: `callout-${inst.componentId}-${inst.memberId ?? 'STOP'}`,
         componentId: inst.componentId,
         shortLabel: inst.shortLabel,
         fullLabel: inst.fullLabel,
-        anchorZMm: zMm,
-        anchorTMm: tMm + edgeR,
+        anchorZMm: upperOuter[0],
+        anchorTMm: Math.max(upperOuter[1], lowerOuter[1]),
       })
       coaxialTraceItems.push({
         kind: 'stop',
@@ -1602,7 +1652,13 @@ export function buildPrototypeLayout(
       if (surf.lowerRim) surf.lowerRim = [[surf.lowerRim[0][0] + zShift, surf.lowerRim[0][1]], [surf.lowerRim[1][0] + zShift, surf.lowerRim[1][1]]]
       surf.ticks = surf.ticks.map(([a, b]) => [[a[0] + zShift, a[1]], [b[0] + zShift, b[1]]])
     }
-    for (const st of stops) st.zMm += zShift
+    for (const st of stops) {
+      st.zMm += zShift
+      st.upperInner = [st.upperInner[0] + zShift, st.upperInner[1]]
+      st.upperOuter = [st.upperOuter[0] + zShift, st.upperOuter[1]]
+      st.lowerInner = [st.lowerInner[0] + zShift, st.lowerInner[1]]
+      st.lowerOuter = [st.lowerOuter[0] + zShift, st.lowerOuter[1]]
+    }
     for (const ob of observations) ob.zMm += zShift
     for (const ca of callouts) ca.anchorZMm += zShift
     if (firstVertexZ !== null) firstVertexZ += zShift
@@ -1731,7 +1787,7 @@ export function buildPrototypeLayout(
 
   const allPts: [number, number][] = [
     ...polygons.flatMap(p => p.points),
-    ...stops.flatMap(s => [[s.zMm, s.centerTMm - s.outerRadiusMm], [s.zMm, s.centerTMm + s.outerRadiusMm]] as [number, number][]),
+    ...stops.flatMap(s => [s.upperOuter, s.upperInner, s.lowerInner, s.lowerOuter]),
     ...observations.flatMap(o => [[o.zMm, o.tMinMm], [o.zMm, o.tMaxMm]] as [number, number][]),
     ...rays.flatMap(r => r.points),
   ]
@@ -2018,13 +2074,22 @@ export function renderPrototypeLayoutSvg(
   }).join('')
 
   const stopsXml = model.stops.map(s => {
-    const x = sx(s.zMm)
-    const yTopIn = sy(s.centerTMm + s.openingRadiusMm)
-    const yTopOut = sy(s.centerTMm + s.outerRadiusMm) - 4
-    const yBotIn = sy(s.centerTMm - s.openingRadiusMm)
-    const yBotOut = sy(s.centerTMm - s.outerRadiusMm) + 4
+    const uIn: [number, number] = [sx(s.upperInner[0]), sy(s.upperInner[1])]
+    const uOutBase: [number, number] = [sx(s.upperOuter[0]), sy(s.upperOuter[1])]
+    const lIn: [number, number] = [sx(s.lowerInner[0]), sy(s.lowerInner[1])]
+    const lOutBase: [number, number] = [sx(s.lowerOuter[0]), sy(s.lowerOuter[1])]
+    const uVec = [uOutBase[0] - uIn[0], uOutBase[1] - uIn[1]]
+    const uLen = Math.hypot(uVec[0], uVec[1]) || 1
+    const ux = uVec[0] / uLen, uy = uVec[1] / uLen
+    const uOut: [number, number] = [uOutBase[0] + ux * 4, uOutBase[1] + uy * 4]
+    const lVec = [lOutBase[0] - lIn[0], lOutBase[1] - lIn[1]]
+    const lLen = Math.hypot(lVec[0], lVec[1]) || 1
+    const lx = lVec[0] / lLen, ly = lVec[1] / lLen
+    const lOut: [number, number] = [lOutBase[0] + lx * 4, lOutBase[1] + ly * 4]
+    // T-jaw inner end-cap perpendicular to the stop plane in screen coordinates
     const cap = 4.5
-    return `<g stroke="${pal.stopStroke}" stroke-width="2" stroke-linecap="round"><line x1="${x.toFixed(2)}" y1="${yTopOut.toFixed(2)}" x2="${x.toFixed(2)}" y2="${yTopIn.toFixed(2)}"/><line x1="${(x - cap).toFixed(2)}" y1="${yTopIn.toFixed(2)}" x2="${(x + cap).toFixed(2)}" y2="${yTopIn.toFixed(2)}"/><line x1="${x.toFixed(2)}" y1="${yBotIn.toFixed(2)}" x2="${x.toFixed(2)}" y2="${yBotOut.toFixed(2)}"/><line x1="${(x - cap).toFixed(2)}" y1="${yBotIn.toFixed(2)}" x2="${(x + cap).toFixed(2)}" y2="${yBotIn.toFixed(2)}"/></g>`
+    const nx = -uy * cap, ny = ux * cap
+    return `<g stroke="${pal.stopStroke}" stroke-width="2" stroke-linecap="round"><line x1="${uOut[0].toFixed(2)}" y1="${uOut[1].toFixed(2)}" x2="${uIn[0].toFixed(2)}" y2="${uIn[1].toFixed(2)}"/><line x1="${(uIn[0] - nx).toFixed(2)}" y1="${(uIn[1] - ny).toFixed(2)}" x2="${(uIn[0] + nx).toFixed(2)}" y2="${(uIn[1] + ny).toFixed(2)}"/><line x1="${lIn[0].toFixed(2)}" y1="${lIn[1].toFixed(2)}" x2="${lOut[0].toFixed(2)}" y2="${lOut[1].toFixed(2)}"/><line x1="${(lIn[0] - nx).toFixed(2)}" y1="${(lIn[1] - ny).toFixed(2)}" x2="${(lIn[0] + nx).toFixed(2)}" y2="${(lIn[1] + ny).toFixed(2)}"/></g>`
   }).join('')
 
   const obsXml = model.observations.map(o => {

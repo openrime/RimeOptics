@@ -3,6 +3,8 @@ import { useMemo, useState } from 'react'
 import { JsonFold, summarizeJsonMeta, tryParseJson } from './json-fold'
 import { ToleranceWorkbench } from './tolerance-view'
 import { GenericSweepAndOptimizeWorkbench, SolidsAndDfxWorkbench } from './dfx-sweep-view'
+import { DesignTreeWorkbench } from './design-tree-view'
+import { ScientificInteropAndAssemblyWorkbench } from './interop-modulator-view'
 import type { DfxNormalizedReport, SweepNormalizedReport } from '../shared/engineering-ledger'
 import type { ProjectBridge, ProjectResult } from '../shared/contracts'
 import type { OptimizeReport, OptimizeRequest } from '../shared/optimization'
@@ -216,6 +218,24 @@ export function OptimizationPanel({
         projectText={projectText}
         externalDfx={externalDfx}
         bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
+        busy={busy}
+        onBusy={onBusy}
+        onLog={msg => { setMessage(msg); onLog?.(msg) }}
+      />
+      <hr />
+      <DesignTreeWorkbench
+        projectKey={projectKey}
+        projectText={projectText}
+        bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
+        busy={busy}
+        onBusy={onBusy}
+        onProject={onProject}
+        onLog={msg => { setMessage(msg); onLog?.(msg) }}
+      />
+      <hr />
+      <ScientificInteropAndAssemblyWorkbench
+        bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
+        hasProject={Boolean(projectText)}
         busy={busy}
         onBusy={onBusy}
         onLog={msg => { setMessage(msg); onLog?.(msg) }}

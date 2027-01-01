@@ -1,7 +1,7 @@
 import type { AnalysisKind } from '../main/science'
 import type { MessageArgs, MessageKey } from '../shared/i18n'
 
-export type OpticalIconKind = 'mtf' | 'ca' | 'distortion' | 'illumination' | 'diffraction' | 'fans' | 'ghosts' | 'spot' | 'wavefront' | 'power' | 'targets' | 'tolerance' | 'dfx'
+export type OpticalIconKind = 'mtf' | 'ca' | 'distortion' | 'illumination' | 'diffraction' | 'throughFocus' | 'focalField' | 'field' | 'imageSim' | 'fans' | 'ghosts' | 'spot' | 'wavefront' | 'power' | 'targets' | 'tolerance' | 'dfx'
 export type SensorChartFocus = 'all' | 'mtf' | 'distortion' | 'illumination'
 export type PlainMessageKey = { [K in MessageKey]: MessageArgs<K> extends [] ? K : never }[MessageKey]
 
@@ -18,6 +18,10 @@ export const ANALYSIS_QUICK_SHORTCUTS: readonly AnalysisQuickShortcut[] = [
   { id: 'distortion', kind: 'sensor-imaging', sensorFocus: 'distortion', labelKey: 'science.quickDistortion' },
   { id: 'illumination', kind: 'sensor-imaging', sensorFocus: 'illumination', labelKey: 'science.quickIllumination' },
   { id: 'diffraction', kind: 'imaging', labelKey: 'science.quickDiffraction' },
+  { id: 'throughFocus', kind: 'through-focus-imaging', labelKey: 'science.quickThroughFocus' },
+  { id: 'field', kind: 'field-aberrations', labelKey: 'science.quickField' },
+  { id: 'focalField', kind: 'focal-field', labelKey: 'science.quickFocalField' },
+  { id: 'imageSim', kind: 'image-simulate', labelKey: 'science.quickImageSim' },
   { id: 'fans', kind: 'ray-fans', labelKey: 'science.quickFans' },
   { id: 'ghosts', kind: 'ghosts', labelKey: 'science.quickGhosts' },
   { id: 'tolerance', kind: 'tolerance', labelKey: 'science.quickTolerance' },
@@ -141,6 +145,37 @@ export function OpticalAnalysisIcon({ icon, size = 18 }: { icon: OpticalIconKind
         <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
           <path d="M5.5 4C7.8 7.6 7.8 12.4 5.5 16H12.5C10.5 12.4 10.5 7.6 12.5 4H5.5Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
           <path d="M13.2 12.4L14.8 14L17.6 10.8" stroke="var(--plot-positive)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      )
+    case 'throughFocus':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M2.5 16H17.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+          <line x1="10" y1="3.5" x2="10" y2="16" stroke="currentColor" strokeOpacity="0.4" strokeDasharray="1.8 1.5" />
+          <path d="M3 15C6.2 14.5 8 5.2 10 5.2C12 5.2 13.8 14.5 17 15" stroke="var(--plot-positive)" strokeWidth="1.55" strokeLinecap="round" />
+        </svg>
+      )
+    case 'field':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <line x1="10" y1="3" x2="10" y2="17" stroke="currentColor" strokeOpacity="0.38" strokeWidth="1.1" />
+          <path d="M10 16.5C10 12 12.4 7.4 15.2 3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+          <path d="M10 16.5C10 12.4 8.2 7.6 6.2 3.5" stroke="var(--plot-positive)" strokeWidth="1.35" strokeDasharray="2 1.5" strokeLinecap="round" />
+        </svg>
+      )
+    case 'focalField':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M3.5 3.5L9.2 9.5L3.5 16.5M16.5 3.5L10.8 9.5L16.5 16.5" stroke="currentColor" strokeOpacity="0.55" strokeWidth="1.2" strokeLinecap="round" />
+          <ellipse cx="10" cy="10" rx="2.3" ry="3.8" fill="var(--plot-positive)" fillOpacity="0.8" />
+        </svg>
+      )
+    case 'imageSim':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="3" y="3.5" width="14" height="13" rx="1.6" stroke="currentColor" strokeWidth="1.3" />
+          <path d="M6 7H9.5M6 9.5H9.5M6 12H9.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+          <path d="M12 7V12.5M14.2 7V12.5" stroke="var(--plot-positive)" strokeWidth="1.25" strokeLinecap="round" />
         </svg>
       )
   }

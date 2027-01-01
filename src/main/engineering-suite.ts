@@ -7,7 +7,8 @@ import type { Workspace } from './workspace'
 import { assertSafeTaskDirectory, assertSafeTaskWrite, createTaskDirectory } from './task-path'
 import { sha256 } from './resource-notices'
 import { preserveNativeOmissions } from './model-editor'
-import { verificationPassed, type OptimizeReport } from '../shared/optimization'
+import { assertEquivalent } from './native-edit'
+import { verificationPassed, type AssemblyPlanOptions, type LinearNetworkOptions, type OptimizeReport } from '../shared/optimization'
 import {
   buildFirstPrinciplesLedger,
   compileGenericOptimizeSpec,
@@ -38,6 +39,20 @@ from os_optics.local.json_api import call_method
 doc = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
 sol, _ = call_method('inspect_optical_solids', {'document': doc})
 sys.stdout.write(json.dumps(sol if isinstance(sol, dict) else {}, ensure_ascii=True))
+`
+
+const RECONSTRUCT_GENERIC_CANDIDATE_PYTHON = `
+import json, sys
+from pathlib import Path
+import os_optics_kit.optimize as kopt
+from os_optics_kit.study import evaluation_adapter as ea
+
+req_path = Path(sys.argv[1])
+cand_vec = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
+loaded = kopt.load_spec(req_path, spec_dir=req_path.parent)
+adapter = ea.Adapter(loaded['problem'], session=None)
+project = adapter.candidate(cand_vec)
+sys.stdout.write(json.dumps(project, ensure_ascii=True))
 `
 
 const SENSOR_MTF_SWEEP_PYTHON = `
@@ -320,6 +335,19 @@ export class EngineeringSuiteService {
       }
     }
     const { projectPath, resourcesDir, bytes, doc } = this.requireOpenProject()
+    const configs = Array.isArray(doc?.configurations) ? doc.configurations : []
+    if (configuration !== undefined && configuration !== null) {
+      if (!configs.some((c: any) => c?.configuration_id === configuration)) {
+        throw new Error(`Unknown native configuration '${configuration}'.`)
+      }
+    }
+    const effectiveCfg =
+      configuration !== undefined && configuration !== null
+        ? configuration
+        : configs.length > 0
+          ? String(configs[0]?.configuration_id ?? '')
+          : null
+
     await this.workspace.engine.doctor()
     const environment = await this.workspace.engine.activeEnvironment()
     const python = join(environment.root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
@@ -332,14 +360,6 @@ export class EngineeringSuiteService {
       await assertSafeTaskWrite(resourcesDir, f)
       await writeFile(f, typeof val === 'string' ? val : JSON.stringify(val, null, 2), 'utf8')
     }
-
-    const configs = Array.isArray(doc?.configurations) ? doc.configurations : []
-    const effectiveCfg =
-      configuration && configs.some((c: any) => c?.configuration_id === configuration)
-        ? configuration
-        : configs.length > 0
-          ? String(configs[0]?.configuration_id ?? '')
-          : null
 
     await put('input.json', bytes.toString('utf8'))
     await put('metadata.json', {
@@ -717,6 +737,17 @@ export class EngineeringSuiteService {
       if (result.schema !== 'os-optics-kit.optimize' || result.schema_version !== 1 || ![0, 1, 2].includes(command.exitCode!)) {
         throw new Error('Kit optimization did not complete its result contract.')
       }
+      if (result?.best) {
+        const bestBytes = await this.safeReadBytes(resourcesDir, join(directory, 'optimize', 'best-project.json'))
+        await put('metadata.json', {
+          kind: 'generic-optimization',
+          project: projectPath,
+          inputSha256: inputHash,
+          bestCandidateSha256: sha256(bestBytes),
+          environmentId: environment.envId,
+          environmentRoot: environment.root,
+        })
+      }
     } catch (e) {
       if ((e as { name?: string })?.name === 'AbortError') wasCancelled = true
       error = wasCancelled ? 'Optimization was cancelled.' : (e instanceof Error ? e.message : 'Optimization failed.')
@@ -752,6 +783,10 @@ export class EngineeringSuiteService {
     if (report.taskId !== taskId || report.inputSha256 !== meta.inputSha256 || sha256(inputBytes) !== meta.inputSha256) {
       throw new Error('Optimization input identity mismatch.')
     }
+    if (report.result !== null) {
+      const diskResult = JSON.parse((await this.safeReadBytes(resourcesDir, join(directory, 'optimize', 'result.json'))).toString('utf8'))
+      assertEquivalent(JSON.stringify(report.result), JSON.stringify(diskResult))
+    }
     report.verified = report.execution === 'completed' && verificationPassed(report.result)
     return report
   }
@@ -763,13 +798,40 @@ export class EngineeringSuiteService {
       throw new Error('Adoption requires both REPRODUCED and dense verification gates on unchanged project input.')
     }
     const directory = join(resourcesDir, '.rimeoptics/tasks', taskId)
+    const meta = JSON.parse((await this.safeReadBytes(resourcesDir, join(directory, 'metadata.json'))).toString('utf8'))
     const candidateBytes = await this.safeReadBytes(resourcesDir, join(directory, 'optimize', 'best-project.json'))
-    const afterText = preserveNativeOmissions(text, candidateBytes.toString('utf8'))
+    if (typeof meta.bestCandidateSha256 === 'string' && sha256(candidateBytes) !== meta.bestCandidateSha256) {
+      throw new Error('Candidate project bytes do not match the hash recorded during optimization verification.')
+    }
+    const candidateVector = report.result?.best?.candidate
+    if (!candidateVector || typeof candidateVector !== 'object' || Array.isArray(candidateVector)) {
+      throw new Error('Verified optimization report is missing recorded best.candidate parameters.')
+    }
 
-    // Verify candidate passes real os-optics project check with active project resources before replacing store
+    // Reconstruct the expected candidate directly from verified input.json + request.json + best.candidate
+    // and assert semantic equivalence with best-project.json before running os-optics project check.
     await this.workspace.engine.doctor()
     const environment = await this.workspace.engine.activeEnvironment()
     const python = join(environment.root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+    const recordedVecPath = join(directory, 'adopt-candidate-vector.json')
+    await assertSafeTaskWrite(resourcesDir, recordedVecPath)
+    await writeFile(recordedVecPath, JSON.stringify(candidateVector), 'utf8')
+    const replayCmd = await execute(
+      python,
+      ['-X', 'utf8', '-I', '-c', RECONSTRUCT_GENERIC_CANDIDATE_PYTHON, join(directory, 'request.json'), recordedVecPath],
+      directory,
+      runtimeEnvironment(environment.root),
+    )
+    if (replayCmd.cancelled || replayCmd.truncated || replayCmd.exitCode !== 0 || !replayCmd.stdout.trim()) {
+      throw new Error(`Unable to replay verified optimization candidate parameters: ${(replayCmd.stderr || replayCmd.stdout).slice(0, 800)}`)
+    }
+    try {
+      assertEquivalent(replayCmd.stdout, candidateBytes.toString('utf8'))
+    } catch {
+      throw new Error('Candidate project does not match the recorded verified optimization solution.')
+    }
+
+    const afterText = preserveNativeOmissions(text, candidateBytes.toString('utf8'))
     const stagedCheck = join(directory, 'adopt-check.json')
     await assertSafeTaskWrite(resourcesDir, stagedCheck)
     await writeFile(stagedCheck, afterText, 'utf8')
@@ -798,5 +860,193 @@ export class EngineeringSuiteService {
       'utf8',
     )
     return adopted
+  }
+
+  async runAssemblyPlan(
+    options: AssemblyPlanOptions = {},
+    progress?: (text: string) => void,
+    signal?: AbortSignal,
+  ): Promise<{
+    taskId: string
+    inputSha256: string
+    execution: 'completed' | 'failed'
+    exitCode: number | null
+    error: string | null
+    planSummary: unknown
+    planDocument: unknown
+    designBom: unknown
+    purchaseBom: unknown
+  }> {
+    const { projectPath, resourcesDir, bytes } = this.requireOpenProject()
+    await this.workspace.engine.doctor()
+    const environment = await this.workspace.engine.activeEnvironment()
+    const inputHash = sha256(bytes)
+    const taskId = randomUUID()
+    const taskDir = await createTaskDirectory(resourcesDir, taskId)
+    const planDir = join(taskDir, 'assembly-plan')
+    const put = async (name: string, val: unknown) => {
+      const f = join(taskDir, name)
+      await assertSafeTaskWrite(resourcesDir, f)
+      await writeFile(f, typeof val === 'string' ? val : JSON.stringify(val, null, 2), 'utf8')
+    }
+
+    const inputPath = join(taskDir, 'input.json')
+    await put('input.json', bytes.toString('utf8'))
+    await put('metadata.json', {
+      kind: 'assembly-plan',
+      project: projectPath,
+      inputSha256: inputHash,
+      environmentId: environment.envId,
+      hasCustomMechanicalCatalog: Boolean(options.mechanicalCatalog),
+    })
+
+    let mechArgs: string[] = []
+    if (options.mechanicalCatalog && typeof options.mechanicalCatalog === 'object') {
+      const mechPath = join(taskDir, 'user-mechanical-catalog.json')
+      await put('user-mechanical-catalog.json', options.mechanicalCatalog)
+      mechArgs = ['--mechanical', mechPath]
+    }
+
+    const deriveArgs = [
+      'assembly',
+      'plan',
+      'derive',
+      inputPath,
+      '--out',
+      planDir,
+      ...mechArgs,
+      ...(typeof options.beamHeightMm === 'number' ? ['--beam-height-mm', String(options.beamHeightMm)] : []),
+      ...(Array.isArray(options.maxBoardSizeMm) ? ['--max-board-size-mm', String(options.maxBoardSizeMm[0]), String(options.maxBoardSizeMm[1])] : []),
+    ]
+    const deriveCmd = await this.workspace.engine.command(deriveArgs, resourcesDir, progress, signal)
+    const commands = [deriveCmd]
+    if (deriveCmd.cancelled) throw Object.assign(new Error('Assembly plan derivation was aborted.'), { name: 'AbortError' })
+    if (deriveCmd.truncated || ![0, 1, 2].includes(deriveCmd.exitCode ?? -1)) {
+      await put('commands.json', commands)
+      let structuredErr = deriveCmd.stderr.trim() || deriveCmd.stdout.trim() || 'os-optics assembly plan derive refused this project.'
+      try {
+        const parsed = JSON.parse(deriveCmd.stdout.trim() || deriveCmd.stderr.trim())
+        if (parsed?.error?.code) {
+          structuredErr = `${parsed.error.code}: ${parsed.error.message ?? structuredErr}`
+        }
+      } catch {}
+      return {
+        taskId,
+        inputSha256: inputHash,
+        execution: 'failed',
+        exitCode: deriveCmd.exitCode,
+        error: structuredErr.slice(0, 1800),
+        planSummary: null,
+        planDocument: null,
+        designBom: null,
+        purchaseBom: null,
+      }
+    }
+
+    let planSummary: unknown = null
+    try { planSummary = JSON.parse(deriveCmd.stdout) } catch { planSummary = { text: deriveCmd.stdout.slice(0, 4000) } }
+
+    let planDocument: unknown = null
+    try {
+      planDocument = JSON.parse((await this.safeReadBytes(resourcesDir, join(planDir, 'plan.json'))).toString('utf8'))
+    } catch {
+      planDocument = null
+    }
+
+    let designBom: unknown = null
+    const designBomPath = join(taskDir, 'design-bom.json')
+    await assertSafeTaskWrite(resourcesDir, designBomPath)
+    const dBomCmd = await this.workspace.engine.command(['assembly', 'plan', 'bom', '--design', '--out', designBomPath, ...mechArgs, planDir], resourcesDir, progress, signal)
+    commands.push(dBomCmd)
+    if (!dBomCmd.cancelled && !dBomCmd.truncated && dBomCmd.exitCode === 0) {
+      try { designBom = JSON.parse((await this.safeReadBytes(resourcesDir, designBomPath)).toString('utf8')) } catch {}
+    }
+
+    let purchaseBom: unknown = null
+    if (options.includePurchaseBom !== false) {
+      const purchaseBomPath = join(taskDir, 'purchase-bom.json')
+      await assertSafeTaskWrite(resourcesDir, purchaseBomPath)
+      const pBomCmd = await this.workspace.engine.command(['assembly', 'plan', 'bom', '--purchase', '--out', purchaseBomPath, ...mechArgs, planDir], resourcesDir, progress, signal)
+      commands.push(pBomCmd)
+      if (!pBomCmd.cancelled && !pBomCmd.truncated && pBomCmd.exitCode === 0) {
+        try { purchaseBom = JSON.parse((await this.safeReadBytes(resourcesDir, purchaseBomPath)).toString('utf8')) } catch {}
+      }
+    }
+
+    await put('commands.json', commands)
+    const report = {
+      taskId,
+      inputSha256: inputHash,
+      execution: 'completed' as const,
+      exitCode: deriveCmd.exitCode,
+      error: null,
+      planSummary,
+      planDocument,
+      designBom,
+      purchaseBom,
+    }
+    await put('assembly-report.json', report)
+    return report
+  }
+
+  async exportLinearNetwork(
+    options: LinearNetworkOptions = {},
+    progress?: (text: string) => void,
+    signal?: AbortSignal,
+  ): Promise<{
+    taskId: string
+    inputSha256: string
+    execution: 'completed' | 'failed'
+    exitCode: number | null
+    error: string | null
+    network: unknown
+  }> {
+    const { projectPath, resourcesDir, bytes } = this.requireOpenProject()
+    await this.workspace.engine.doctor()
+    const inputHash = sha256(bytes)
+    const taskId = randomUUID()
+    const taskDir = await createTaskDirectory(resourcesDir, taskId)
+    const inputPath = join(taskDir, 'input.json')
+    const outPath = join(taskDir, 'linear-network.json')
+    await assertSafeTaskWrite(resourcesDir, inputPath)
+    await assertSafeTaskWrite(resourcesDir, outPath)
+    await writeFile(inputPath, bytes)
+    await writeFile(join(taskDir, 'metadata.json'), JSON.stringify({ kind: 'linear-network', project: projectPath, inputSha256: inputHash, options }, null, 2))
+
+    const args = [
+      'project',
+      'network',
+      inputPath,
+      '--pattern-dir',
+      resourcesDir,
+      '--out',
+      outPath,
+      ...(typeof options.wavelengthNm === 'number' ? ['--wavelength-nm', String(options.wavelengthNm)] : []),
+      ...(options.observationId ? ['--observation', options.observationId] : []),
+      ...(options.sourceId ? ['--source', options.sourceId] : []),
+      ...(options.configuration ? ['--configuration', options.configuration] : []),
+    ]
+    const cmd = await this.workspace.engine.command(args, resourcesDir, progress, signal)
+    await writeFile(join(taskDir, 'commands.json'), JSON.stringify([cmd], null, 2))
+    if (cmd.cancelled) throw Object.assign(new Error('Linear network export was aborted.'), { name: 'AbortError' })
+    if (cmd.truncated || cmd.exitCode !== 0) {
+      return {
+        taskId,
+        inputSha256: inputHash,
+        execution: 'failed',
+        exitCode: cmd.exitCode,
+        error: (cmd.stderr.trim() || cmd.stdout.trim() || 'os-optics project network refused this project.').slice(0, 1800),
+        network: null,
+      }
+    }
+    const network = JSON.parse((await this.safeReadBytes(resourcesDir, outPath)).toString('utf8'))
+    return {
+      taskId,
+      inputSha256: inputHash,
+      execution: 'completed',
+      exitCode: 0,
+      error: null,
+      network,
+    }
   }
 }

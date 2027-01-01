@@ -34,11 +34,32 @@ export type InteropRequest =
  | {kind:'saveNative'; token:string}
  | {kind:'import'}
  | {kind:'export'; format:'zmx'|'manufacturing'|'tolerance-report'; configuration:string|null; toleranceTaskId?:string; sensitivityTaskId?:string}
+ | {kind:'compareLenses'; refs:string[]; fields?:string[]}
+ | {kind:'interopCatalog'; entryId?:string}
+ | {kind:'modulatorCatalog'; profileName?:string; wavelengthNm?:number}
 
 export function validateInterop(v:any):InteropRequest {
  if(!v||typeof v!=='object'||Array.isArray(v))throw new Error('Invalid interop request.')
- const keys:Record<string,string[]>={discover:['kind'],search:['kind','filters','where'],inspect:['kind','id','configuration'],case:['kind','id'],copy:['kind','token'],saveNative:['kind','token'],import:['kind'],export:['kind','format','configuration']}
- const optionalKeys:Record<string,string[]>={search:['query','ranges','targetEfl','sort','includeUnconfirmed','cursor'],export:['toleranceTaskId','sensitivityTaskId']}
+ const keys:Record<string,string[]>={
+  discover:['kind'],
+  search:['kind','filters','where'],
+  inspect:['kind','id','configuration'],
+  case:['kind','id'],
+  copy:['kind','token'],
+  saveNative:['kind','token'],
+  import:['kind'],
+  export:['kind','format','configuration'],
+  compareLenses:['kind','refs'],
+  interopCatalog:['kind'],
+  modulatorCatalog:['kind'],
+ }
+ const optionalKeys:Record<string,string[]>={
+  search:['query','ranges','targetEfl','sort','includeUnconfirmed','cursor'],
+  export:['toleranceTaskId','sensitivityTaskId'],
+  compareLenses:['fields'],
+  interopCatalog:['entryId'],
+  modulatorCatalog:['profileName','wavelengthNm'],
+ }
  if(!keys[v.kind])throw new Error('Invalid interop schema.')
  const required=keys[v.kind],allowed=new Set([...required,...(optionalKeys[v.kind]??[])])
  if(required.some(k=>!(k in v))||Object.keys(v).some(k=>!allowed.has(k)))throw new Error('Invalid interop schema.')
@@ -46,6 +67,29 @@ export function validateInterop(v:any):InteropRequest {
  if('configuration'in v&&v.configuration!==null&&(!text(v.configuration)||v.configuration.startsWith('-')))throw new Error('Invalid configuration.')
  if('id'in v&&(!text(v.id)||! /^[a-z0-9][a-z0-9-]{0,100}$/.test(v.id)))throw new Error('Invalid resource ID.')
  if((v.kind==='copy'||v.kind==='saveNative')&&(!text(v.token)||! /^[a-f0-9-]{36}$/.test(v.token)))throw new Error('Invalid preview token.')
+ if(v.kind==='compareLenses'){
+  if(!Array.isArray(v.refs)||v.refs.length<2||v.refs.length>10||v.refs.some((r:any)=>typeof r!=='string'||!/^[a-z0-9][a-z0-9-]{0,100}(?:@[A-Za-z0-9_.-]{1,64})?$/.test(r))){
+   throw new Error('compareLenses requires 2..10 valid lens record references.')
+  }
+  if(v.fields!==undefined){
+   if(!Array.isArray(v.fields)||v.fields.length<1||v.fields.length>24||v.fields.some((f:any)=>typeof f!=='string'||!/^[a-z][a-z0-9_.-]{1,80}$/.test(f))){
+    throw new Error('Invalid compareLenses field list.')
+   }
+  }
+ }
+ if(v.kind==='interopCatalog'){
+  if(v.entryId!==undefined&&(typeof v.entryId!=='string'||!/^[a-z0-9][a-z0-9-]{0,80}$/.test(v.entryId))){
+   throw new Error('Invalid interop catalog entryId.')
+  }
+ }
+ if(v.kind==='modulatorCatalog'){
+  if(v.profileName!==undefined&&(typeof v.profileName!=='string'||!/^[a-z0-9][a-z0-9_.-]{0,80}$/i.test(v.profileName))){
+   throw new Error('Invalid modulator profile name.')
+  }
+  if(v.wavelengthNm!==undefined&&(typeof v.wavelengthNm!=='number'||!Number.isFinite(v.wavelengthNm)||v.wavelengthNm<100||v.wavelengthNm>20000)){
+   throw new Error('Invalid modulator wavelengthNm.')
+  }
+ }
  if(v.kind==='export'){
   if(!['zmx','manufacturing','tolerance-report'].includes(v.format))throw new Error('Invalid export format.')
   for(const tk of ['toleranceTaskId','sensitivityTaskId'] as const){

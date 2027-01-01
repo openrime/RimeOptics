@@ -1,6 +1,7 @@
 import { Optimization } from './optimization'
 import { ToleranceService } from './tolerance'
 import { EngineeringSuiteService } from './engineering-suite'
+import { DesignTreeService } from './design-tree'
 import { validateOptimizeRequest } from '../shared/optimization'
 import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
@@ -207,6 +208,7 @@ void app.whenReady().then(async () => {
   const optimization=new Optimization(workspace)
   const tolerance=new ToleranceService(workspace)
   const engineering=new EngineeringSuiteService(workspace)
+  const designTree=new DesignTreeService(workspace)
   ipcMain.handle(channels.optimize,async(event,...args:unknown[])=>{
     if(!window||!isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])||args.length!==1)return {status:'error',message:t('error.denied')}
     if(busy)return {status:'error',code:'BUSY',message:'Another operation is in progress.'}
@@ -218,19 +220,29 @@ void app.whenReady().then(async () => {
       if(v.kind==='toleranceRead')return {status:'ok' as const,value:await tolerance.read(v.taskId)}
       if(v.kind==='sweepRead')return {status:'ok' as const,value:await engineering.readSweep(v.taskId)}
       if(v.kind==='genericOptimizeRead')return {status:'ok' as const,value:await engineering.readGenericOptimize(v.taskId)}
+      if(v.kind==='nodeTree'&&v.request.action==='status')return {status:'ok' as const,value:await designTree.status()}
       return await operations.run(`optimization:${v.kind}`,async()=>{
         if(v.kind==='sensitivityRun')return {status:'ok' as const,value:await tolerance.runSensitivity(v.config,progress)}
         if(v.kind==='toleranceRun')return {status:'ok' as const,value:await tolerance.runTolerance(v.config,progress)}
+        if(v.kind==='toleranceIntervene')return {status:'ok' as const,value:await tolerance.runIntervention(v.toleranceTaskId,progress)}
         if(v.kind==='dfxRun')return {status:'ok' as const,value:await engineering.runDfx(v.configuration,progress)}
         if(v.kind==='sweepRun')return {status:'ok' as const,value:await engineering.runSweep(v.config,progress)}
         if(v.kind==='genericOptimizeRun')return {status:'ok' as const,value:await engineering.runGenericOptimize(v.config,progress)}
         if(v.kind==='genericOptimizeAdopt')return {status:'ok' as const,project:await engineering.adoptGenericOptimize(v.taskId),action:'saved' as const}
+        if(v.kind==='assemblyPlanRun')return {status:'ok' as const,value:await engineering.runAssemblyPlan(v.options,progress)}
+        if(v.kind==='linearNetworkRun')return {status:'ok' as const,value:await engineering.exportLinearNetwork(v.options,progress)}
+        if(v.kind==='nodeTree'){
+          if(v.request.action==='checkout'){
+            return {status:'ok' as const,project:await designTree.checkoutToActiveProject(v.request.ref,progress),action:'saved' as const}
+          }
+          return {status:'ok' as const,value:await designTree.handle(v.request,progress)}
+        }
         if(v.kind==='adopt')return {status:'ok' as const,project:await optimization.adopt(v.taskId),action:'saved' as const}
         if(v.kind==='studyCandidates')return {status:'ok' as const,value:await optimization.studyCandidates(v.candidates,v.targets,v.planOnly)}
         if(v.kind==='studyRun')return {status:'ok' as const,value:await optimization.studyRun(v.studyId,v.workers,v.resume)}
         if(v.kind==='studyStatus'||v.kind==='studyAggregate')return {status:'ok' as const,value:await optimization.studyRead(v.studyId,v.kind==='studyStatus'?'status':'aggregate')}
         return {status:'ok' as const,value:v.kind==='load'?await optimization.load():v.kind==='run'?await optimization.run(v.spec):await optimization.read((v as {kind:'read';taskId:string}).taskId)}
-      },v.kind!=='adopt'&&v.kind!=='genericOptimizeAdopt'&&v.kind!=='read'&&v.kind!=='studyStatus'&&v.kind!=='studyAggregate')
+      },v.kind!=='adopt'&&v.kind!=='genericOptimizeAdopt'&&!(v.kind==='nodeTree'&&v.request.action==='checkout')&&v.kind!=='read'&&v.kind!=='studyStatus'&&v.kind!=='studyAggregate')
     }catch(e){return {status:'error',message:e instanceof Error?e.message:'Optimization failed.'}}finally{busy=false;notifyAgentState()}
   })
   const interop=new Interop(workspace.engine)
@@ -242,10 +254,13 @@ void app.whenReady().then(async () => {
       const v=validateInterop(args[0])
       if(v.kind==='discover')return {status:'ok',value:await interop.discover()}
       if(v.kind==='search')return {status:'ok',value:await interop.search(v)}
+      if(v.kind==='compareLenses')return {status:'ok',value:await interop.compareLenses(v.refs,v.fields)}
+      if(v.kind==='interopCatalog')return {status:'ok',value:await interop.interopCatalog(v.entryId)}
+      if(v.kind==='modulatorCatalog')return {status:'ok',value:await interop.modulatorCatalog(v.profileName,v.wavelengthNm)}
       if(v.kind==='inspect')return {status:'ok',value:await interop.lens(v.id,v.configuration)}
       if(v.kind==='case')return {status:'ok',value:await interop.case(v.id)}
       if(v.kind==='import'){
-        const chosen=await dialog.showOpenDialog(window,{title:t('dialog.audit'),properties:['openFile'],filters:[{name:'Sequential prescription subset',extensions:['zmx','seq','len']}]})
+        const chosen=await dialog.showOpenDialog(window,{title:t('dialog.audit'),properties:['openFile'],filters:[{name:'Sequential prescription subset (ZMX / SEQ / LEN / CSV)',extensions:['zmx','seq','len','csv']}]})
         if(chosen.canceled||!chosen.filePaths[0])return {status:'cancelled'}
         return {status:'ok',value:await interop.importPrescription(chosen.filePaths[0])}
       }
@@ -304,6 +319,7 @@ void app.whenReady().then(async () => {
     optimization,
     tolerance,
     engineering,
+    designTree,
     providerConfigPath: join(app.getPath('userData'), 'agent-providers.json'),
     cipher: {
       isAvailable: () => typeof safeStorage.isAsyncEncryptionAvailable === 'function'
