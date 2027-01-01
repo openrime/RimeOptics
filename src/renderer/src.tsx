@@ -8,6 +8,7 @@ import { createRoot } from 'react-dom/client'
 import type { AgentSessionView, AgentStreamPacket, AgentUiContextInput } from '../shared/agent'
 import type { ProjectBridge, ProjectResult, ProjectSnapshot, ProjectTemplateId } from '../shared/contracts'
 import './style.css'
+import brandIconUrl from '../../docs/images/rimeoptics-icon.png'
 import { I18nProvider, useI18n } from './i18n'
 import type { Locale } from '../shared/i18n'
 import { OpticalLayout, ScienceAnalysis } from './science-view'
@@ -384,7 +385,7 @@ export function WorkspaceApp() {
   return (
     <div className={`app ${panels ? 'show-panels' : ''}`}>
       <header className="header">
-        <div className="brand"><span className="mark">R</span><div>RimeOptics</div></div>
+        <div className="brand"><img className="mark" src={brandIconUrl} alt="" width={27} height={27} draggable={false} /><div>RimeOptics</div></div>
         <div className="header-project">{project?.name ?? t('app.noProject')} <span>{project ? t('app.nativeSuffix') : t('app.localSuffix')}</span></div>
         <nav aria-label={t('app.navigation')}>
           {navigation.map(([id, label]) => (

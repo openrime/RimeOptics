@@ -7,10 +7,11 @@ const iconRelativePath = 'docs/images/rimeoptics-icon.png'
 
 describe('application icon configuration', () => {
   it('ships a high-resolution PNG icon wired to Electron window, Windows build, and README', async () => {
-    const [iconBytes, pkgRaw, mainSource, readme] = await Promise.all([
+    const [iconBytes, pkgRaw, mainSource, rendererSource, readme] = await Promise.all([
       readFile(resolve(root, iconRelativePath)),
       readFile(resolve(root, 'package.json'), 'utf8'),
       readFile(resolve(root, 'src/main/index.ts'), 'utf8'),
+      readFile(resolve(root, 'src/renderer/src.tsx'), 'utf8'),
       readFile(resolve(root, 'README.md'), 'utf8'),
     ])
 
@@ -29,6 +30,7 @@ describe('application icon configuration', () => {
 
     expect(mainSource).toContain('../../docs/images/rimeoptics-icon.png')
     expect(mainSource).toContain('nativeImage.createFromPath')
+    expect(rendererSource).toContain('../../docs/images/rimeoptics-icon.png')
     expect(readme).toContain(iconRelativePath)
   })
 })

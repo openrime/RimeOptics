@@ -1,6 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import brandIconUrl from '../../docs/images/rimeoptics-icon.png'
 import { I18nProvider } from './i18n'
 import { WorkspaceApp } from './src'
 
@@ -12,6 +13,8 @@ describe('workspace shell layout', () => {
     for (const html of [zh, en]) {
       expect(html).not.toContain('workbench-notice')
       expect(html.indexOf('<header class="header">')).toBeGreaterThan(0)
+      expect(html).not.toContain('<span class="mark">R</span>')
+      expect(html).toContain(`<div class="brand"><img class="mark" src="${brandIconUrl}" alt="" width="27" height="27" draggable="false"/><div>RimeOptics</div></div>`)
       expect(html.indexOf('<footer class="status">')).toBeGreaterThan(html.indexOf('</main>'))
       expect(html.endsWith('</footer></div>')).toBe(true)
       expect(html).toContain('id="workspace-tab-components"')
