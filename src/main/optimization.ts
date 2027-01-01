@@ -10,7 +10,20 @@ import { assertEquivalent, assertOnlyPoseChanged } from './native-edit'
 import { preserveNativeOmissions } from './model-editor'
 import { verificationPassed, type OptimizeReport, type StudyCandidate, type StudyReport } from '../shared/optimization'
 
-function sameProjectPath(a:string,b:string){ return resolve(a)===resolve(b) }
+function sameProjectPath(a:string,b:string){
+ if (typeof a !== 'string' || typeof b !== 'string') return false
+ return process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b)
+}
+
+function parseStudyOutput(stdout: string): { summary: any; parseError: string | null } {
+ const trimmed = stdout.trim()
+ if (!trimmed) return { summary: null, parseError: null }
+ try {
+  return { summary: JSON.parse(trimmed), parseError: null }
+ } catch (e) {
+  return { summary: null, parseError: e instanceof Error ? e.message : 'Invalid study JSON output.' }
+ }
+}
 
 /** Deliberately supports the installed ideal-lens expander case only. No renderer paths or generic ops. */
 export class Optimization {
@@ -93,16 +106,20 @@ export class Optimization {
   await put('metadata.json',{kind:'optimization',project:w.store.path,inputSha256:sha256(input),environmentId:environment.envId,environmentRoot:environment.root})
   await put('request.json',spec)
   await put('state.json',{state:'running'})
-  let result:any=null,error:string|null=null,command
+  let result:any=null,error:string|null=null,command,wasCancelled=false
   try{
    command=await execute(join(environment.root,'venv',process.platform==='win32'?'Scripts/python.exe':'bin/python'),['-I','-m','os_optics_kit','optimize',join(directory,'request.json'),'--out',join(directory,'optimize')],directory,runtimeEnvironment(environment.root))
    await put('commands.json',[command])
+   if(command.cancelled){wasCancelled=true;throw new Error('Optimization was cancelled.')}
    if(command.truncated)throw new Error('Kit output exceeded bounds.')
    result=JSON.parse(await this.file(join(directory,'optimize'),'result.json'))
    if(result.schema!=='os-optics-kit.optimize'||result.schema_version!==1||![0,1,2].includes(command.exitCode!))throw new Error('Kit optimization did not complete its result contract.')
-  }catch(e){error=e instanceof Error?e.message:'Optimization failed.'}
-  const report:OptimizeReport={taskId,inputSha256:sha256(input),execution:error?'failed':'completed',exitCode:command?.exitCode??null,verified:!error&&verificationPassed(result),candidateAvailable:!!result?.best,result,error}
-  await put('optimization.json',report);await put('state.json',{state:report.execution})
+  }catch(e){
+   if((e as {name?:string})?.name==='AbortError')wasCancelled=true
+   error=wasCancelled?'Optimization was cancelled.':(e instanceof Error?e.message:'Optimization failed.')
+  }
+  const report:OptimizeReport={taskId,inputSha256:sha256(input),execution:error?'failed':'completed',exitCode:command?.exitCode??null,verified:!error&&verificationPassed(result),candidateAvailable:!!result?.best,result,error,...(wasCancelled?{cancelled:true}:{})}
+  await put('optimization.json',report);await put('state.json',{state:wasCancelled?'cancelled':report.execution})
   return report
  }
  private async studyDir(studyId:string){
@@ -119,7 +136,7 @@ export class Optimization {
    const root=join(dirname(this.workspace.store.path!),'.rimeoptics/tasks',c.taskId)
    await assertSafeTaskDirectory(dirname(this.workspace.store.path!),root)
    const marker=JSON.parse(await this.file(root,'adoption.json'))
-   if(marker.kind!=='adoption'||marker.project!==this.workspace.store.path||marker.taskId!==c.taskId||marker.inputSha256!==r.inputSha256) throw new Error('Optimization candidate has not been adopted in this project.')
+   if(marker.kind!=='adoption'||!sameProjectPath(marker.project,this.workspace.store.path!)||marker.taskId!==c.taskId||marker.inputSha256!==r.inputSha256) throw new Error('Optimization candidate has not been adopted in this project.')
   }
   const taskRoot=await createTaskDirectory(dirname(this.workspace.store.path!),studyId)
   const directory=join(taskRoot,'study'), inputDir=join(directory,'inputs'); await mkdir(directory,{recursive:true}); await mkdir(inputDir,{recursive:true})
@@ -138,7 +155,7 @@ export class Optimization {
     // Read the marker after the bounded candidate read: this is the final
     // adoption/hash check immediately before copying bytes into the study.
     const marker=JSON.parse(await this.file(root,'adoption.json'))
-    if(marker.kind!=='adoption'||marker.project!==this.workspace.store.path||marker.taskId!==c.taskId||marker.inputSha256!==report.inputSha256||marker.candidateSha256!==sha256(bytes)) throw new Error('Optimization candidate has not been adopted in this project.')
+    if(marker.kind!=='adoption'||!sameProjectPath(marker.project,this.workspace.store.path!)||marker.taskId!==c.taskId||marker.inputSha256!==report.inputSha256||marker.candidateSha256!==sha256(bytes)) throw new Error('Optimization candidate has not been adopted in this project.')
    }
    await writeFile(out,bytes); files.push(out)
   }
@@ -148,26 +165,31 @@ export class Optimization {
  async studyCandidates(candidates:StudyCandidate[],targets?:string[],planOnly=false):Promise<StudyReport>{
   const studyId=randomUUID(), {directory,files}=await this.stagedCandidates(studyId,candidates), e=this.workspace.engine
   await e.doctor(); const environment=await e.activeEnvironment(), python=join(environment.root,'venv',process.platform==='win32'?'Scripts/python.exe':'bin/python'); const command=await execute(python,['-I','-m','os_optics_kit','study','candidates',...files,'--out',directory,...(targets?['--targets',...targets]:[]),...(planOnly?['--plan-only']:[])],directory,runtimeEnvironment(environment.root))
-  await writeFile(join(directory,'commands.json'),JSON.stringify([command],null,2)); const summary=command.stdout.trim()?JSON.parse(command.stdout):null
-  return {studyId,execution:command.exitCode===0?'planned':'failed',exitCode:command.exitCode,summary,error:command.exitCode===0?null:(command.stderr||'Study planning failed.')}
+  await writeFile(join(directory,'commands.json'),JSON.stringify([command],null,2))
+  const {summary,parseError}=parseStudyOutput(command.stdout)
+  const ok=!command.cancelled&&command.exitCode===0&&!parseError
+  return {studyId,execution:ok?'planned':'failed',exitCode:command.exitCode,summary,error:ok?null:(command.cancelled?'Study planning was cancelled.':command.stderr.trim()||parseError||'Study planning failed.')}
  }
  async studyRun(studyId:string,workers:number,resume=false):Promise<StudyReport>{
   const directory=await this.studyDir(studyId),e=this.workspace.engine; await e.doctor(); const environment=await e.activeEnvironment(),python=join(environment.root,'venv',process.platform==='win32'?'Scripts/python.exe':'bin/python')
   const command=await execute(python,['-I','-m','os_optics_kit','study','run',directory,'--workers',String(workers),...(resume?['--resume']:[])],directory,runtimeEnvironment(environment.root))
-  await writeFile(join(directory,'commands.json'),JSON.stringify([command],null,2)); const summary=command.stdout.trim()?JSON.parse(command.stdout):null
-  return {studyId,execution:command.exitCode===0?'completed':'failed',exitCode:command.exitCode,summary,error:command.exitCode===0?null:(command.stderr||'Study run failed.')}
+  await writeFile(join(directory,'commands.json'),JSON.stringify([command],null,2))
+  const {summary,parseError}=parseStudyOutput(command.stdout)
+  const ok=!command.cancelled&&command.exitCode===0&&!parseError
+  return {studyId,execution:ok?'completed':'failed',exitCode:command.exitCode,summary,error:ok?null:(command.cancelled?'Study run was cancelled.':command.stderr.trim()||parseError||'Study run failed.')}
  }
  async studyRead(studyId:string,kind:'status'|'aggregate'):Promise<StudyReport>{
   const directory=await this.studyDir(studyId),e=this.workspace.engine; await e.doctor(); const environment=await e.activeEnvironment(),python=join(environment.root,'venv',process.platform==='win32'?'Scripts/python.exe':'bin/python')
   const command=await execute(python,['-I','-m','os_optics_kit','study',kind,directory],directory,runtimeEnvironment(environment.root))
-  const summary=command.stdout.trim()?JSON.parse(command.stdout):null
-  return {studyId,execution:command.exitCode===0?'completed':'failed',exitCode:command.exitCode,summary,error:command.exitCode===0?null:(command.stderr||`Study ${kind} failed.`)}
+  const {summary,parseError}=parseStudyOutput(command.stdout)
+  const ok=!command.cancelled&&command.exitCode===0&&!parseError
+  return {studyId,execution:ok?'completed':'failed',exitCode:command.exitCode,summary,error:ok?null:(command.cancelled?`Study ${kind} was cancelled.`:command.stderr.trim()||parseError||`Study ${kind} failed.`)}
  }
  async read(taskId:string){
   if(!/^[a-f0-9-]{36}$/.test(taskId))throw new Error('Invalid optimization identity.')
   const directory=join(dirname(this.workspace.store.path!),'.rimeoptics/tasks',taskId)
   const meta=JSON.parse(await this.file(directory,'metadata.json'))
-  if(meta.kind!=='optimization'||meta.project!==this.workspace.store.path)throw new Error('Optimization belongs to another project.')
+  if(meta.kind!=='optimization'||!sameProjectPath(meta.project,this.workspace.store.path!))throw new Error('Optimization belongs to another project.')
   const report=JSON.parse(await this.file(directory,'optimization.json')) as OptimizeReport
   if(report.taskId!==taskId||report.inputSha256!==meta.inputSha256||sha256(Buffer.from(await this.file(directory,'input.json')))!==meta.inputSha256)throw new Error('Optimization input identity mismatch.')
   const result=JSON.parse(await this.file(join(directory,'optimize'),'result.json'))

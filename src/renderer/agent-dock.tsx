@@ -10,12 +10,32 @@ import type { AgentWorkbenchContext, PinnedResourceRef } from '../shared/agent-c
 import type { ProjectBridge } from '../shared/contracts'
 import { useI18n } from './i18n'
 
+export interface AgentLiveDockState {
+  view: AgentSessionView | null
+  streamingText: string
+  streamingCalls: { id: string; name: string; arguments: string }[]
+  agentError: string | null
+}
+
+export function createInitialAgentLiveDockState(): AgentLiveDockState {
+  return {
+    view: null,
+    streamingText: '',
+    streamingCalls: [],
+    agentError: null,
+  }
+}
+
 export interface AgentDockPanelProps {
   bridge: ProjectBridge | undefined
   busy: boolean
   projectName: string | null
   agentContext: AgentWorkbenchContext
   agentPromptText: string
+  persistedState?: AgentLiveDockState
+  onStateChange?: (updater: (prev: AgentLiveDockState) => AgentLiveDockState) => void
+  contextSyncedByHost?: boolean
+  streamManagedByHost?: boolean
   onUnpinResource: () => void
   onOpenBriefWizard: () => void
   onMatchBrief: () => void
@@ -32,6 +52,10 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
     projectName,
     agentContext,
     agentPromptText,
+    persistedState,
+    onStateChange,
+    contextSyncedByHost = false,
+    streamManagedByHost = false,
     onUnpinResource,
     onOpenBriefWizard,
     onMatchBrief,
@@ -42,7 +66,20 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
   } = props
   const { t } = useI18n()
 
-  const [view, setView] = useState<AgentSessionView | null>(null)
+  const [fallbackLiveState, setFallbackLiveState] = useState<AgentLiveDockState>(createInitialAgentLiveDockState)
+  const liveState = persistedState ?? fallbackLiveState
+  const updateLiveState = (updater: (prev: AgentLiveDockState) => AgentLiveDockState) => {
+    if (onStateChange) onStateChange(updater)
+    else setFallbackLiveState(updater)
+  }
+  const { view, streamingText, streamingCalls, agentError } = liveState
+  const setView = (next: AgentSessionView | null) => updateLiveState(prev => ({
+    ...prev,
+    view: next,
+    ...(next && prev.view && next.sessionId !== prev.view.sessionId ? { agentError: null } : {}),
+  }))
+  const setAgentError = (next: string | null) => updateLiveState(prev => ({ ...prev, agentError: next }))
+
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [providerKind, setProviderKind] = useState<AgentProviderKind>('openai_compatible')
   const [baseUrl, setBaseUrl] = useState(DEFAULT_AGENT_PROVIDERS.openai_compatible.baseUrl)
@@ -50,11 +87,9 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
   const [apiKeyDraft, setApiKeyDraft] = useState('')
 
   const [draft, setDraft] = useState('')
-  const [streamingText, setStreamingText] = useState('')
-  const [streamingCalls, setStreamingCalls] = useState<{ id: string; name: string; arguments: string }[]>([])
-  const [agentError, setAgentError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const streamEndRef = useRef<HTMLDivElement | null>(null)
+  const syncedInitialSettings = useRef(false)
 
   const uiContextPayload: AgentUiContextInput = {
     selectedEntityId: agentContext.activeProject?.selectedEntityId ?? null,
@@ -69,48 +104,59 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
   }
 
   useEffect(() => {
+    if (!view || syncedInitialSettings.current) return
+    syncedInitialSettings.current = true
+    syncSettingsFromView(view)
+    if (!view.provider.ready) setSettingsOpen(true)
+  }, [view])
+
+  useEffect(() => {
     if (!bridge?.agent) return
+    if (streamManagedByHost && view) return
     let mounted = true
     void bridge.agent({ kind: 'getState' }).then(res => {
       if (!mounted || res.status !== 'ok') return
       const next = res.value as AgentSessionView
       setView(next)
-      syncSettingsFromView(next)
-      if (!next.provider.ready) setSettingsOpen(true)
+      if (!syncedInitialSettings.current) {
+        syncedInitialSettings.current = true
+        syncSettingsFromView(next)
+        if (!next.provider.ready) setSettingsOpen(true)
+      }
     }).catch(() => {})
     return () => { mounted = false }
-  }, [bridge])
+  }, [bridge, streamManagedByHost])
 
   useEffect(() => {
-    if (!bridge?.onAgentEvent) return
+    if (!bridge?.onAgentEvent || streamManagedByHost) return
     return bridge.onAgentEvent((packet: AgentStreamPacket) => {
       if (packet.kind === 'run_started') {
-        setStreamingText('')
-        setStreamingCalls([])
-        setAgentError(null)
+        updateLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [], agentError: null }))
       } else if (packet.kind === 'text_delta') {
-        setStreamingText(prev => prev + packet.delta)
+        updateLiveState(prev => ({ ...prev, streamingText: prev.streamingText + packet.delta }))
       } else if (packet.kind === 'tool_calls') {
-        setStreamingCalls(packet.calls)
+        updateLiveState(prev => ({ ...prev, streamingCalls: packet.calls }))
       } else if (packet.kind === 'calculation_completed') {
         onCalculationReport?.(packet.report)
       } else if (packet.kind === 'analysis_completed') {
         onAnalysisReport?.(packet.analysis)
       } else if (packet.kind === 'state') {
-        setView(packet.view)
-        if (packet.view.state !== 'running') {
-          setStreamingText('')
-          setStreamingCalls([])
-        }
+        updateLiveState(prev => ({
+          ...prev,
+          view: packet.view,
+          ...(prev.view && packet.view.sessionId !== prev.view.sessionId ? { agentError: null } : {}),
+          ...(packet.view.state !== 'running' ? { streamingText: '', streamingCalls: [] } : {}),
+        }))
       }
     })
-  }, [bridge, onCalculationReport, onAnalysisReport])
+  }, [bridge, streamManagedByHost, onCalculationReport, onAnalysisReport])
 
   useEffect(() => {
-    if (!bridge?.agent) return
+    if (!bridge?.agent || contextSyncedByHost) return
     void bridge.agent({ kind: 'syncContext', context: uiContextPayload }).catch(() => {})
   }, [
     bridge,
+    contextSyncedByHost,
     uiContextPayload.selectedEntityId,
     uiContextPayload.pinnedResource?.id,
     uiContextPayload.pinnedResource?.configuration,
@@ -169,9 +215,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
       return
     }
     setDraft('')
-    setAgentError(null)
-    setStreamingText('')
-    setStreamingCalls([])
+    updateLiveState(prev => ({ ...prev, agentError: null, streamingText: '', streamingCalls: [] }))
     setSubmitting(true)
     try {
       const res = await bridge.agent({ kind: 'send', message: trimmed, context: uiContextPayload })
@@ -186,8 +230,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
       setAgentError(t('app.operationFailed'))
     } finally {
       setSubmitting(false)
-      setStreamingText('')
-      setStreamingCalls([])
+      updateLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [] }))
     }
   }
 

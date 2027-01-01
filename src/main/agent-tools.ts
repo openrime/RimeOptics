@@ -34,6 +34,8 @@ export interface OpticalToolHost {
   readonly interop: Interop
   readonly optimization: Optimization
   getBinding(): ExternalStateBinding | undefined
+  getSignal?(): AbortSignal | undefined
+  onRuntimePrepared?(): Promise<void> | void
   onProgress(text: string): void
   onProjectMutated(result: ProjectResult): void
   onCalculationCompleted(report: unknown): void
@@ -291,7 +293,11 @@ async function compileAuditedPrescription(
       stageDir,
       runtimeEnvironment(host.workspace.engine.root),
       text => host.onProgress(text),
+      host.getSignal?.(),
     )
+    if (r.cancelled) {
+      throw Object.assign(new Error('Prescription compilation was aborted.'), { name: 'AbortError' })
+    }
     if (r.truncated) {
       throw new Error('Prescription import output exceeded safety bounds.')
     }
@@ -364,7 +370,11 @@ async function verifyAndCommitNativeDesign(
       ['project', 'check', stagedFile, '--pattern-dir', patternDir],
       patternDir,
       text => host.onProgress(text),
+      host.getSignal?.(),
     )
+    if (check.cancelled) {
+      return { ok: false, error: 'Project verification was aborted.' }
+    }
     if (check.truncated) {
       return { ok: false, error: 'os-optics project check output exceeded safety bounds.' }
     }
@@ -440,6 +450,30 @@ async function verifyAndCommitNativeDesign(
   return { ok: true, project, action: 'opened', projectHash }
 }
 
+function resolveEffectiveDocForProposal(doc: any, configurationId: unknown): any {
+  if (!doc || typeof configurationId !== 'string' || !configurationId.trim() || !Array.isArray(doc.configurations)) {
+    return doc
+  }
+  const config = doc.configurations.find((c: any) => c?.configuration_id === configurationId)
+  if (!config) return doc
+  const effective = structuredClone(doc)
+  for (const o of config.source_models ?? []) {
+    const target = effective.components?.find((c: any) => c?.instance_id === o?.instance_id)
+    if (target && o?.source_model) target.source_model = structuredClone(o.source_model)
+  }
+  for (const o of config.observation_poses ?? []) {
+    const target = effective.observations?.find((obs: any) => obs?.observation_id === o?.observation_id)
+    if (target && o?.pose) target.pose = structuredClone(o.pose)
+  }
+  for (const o of config.component_poses ?? []) {
+    const target = effective.components?.find((c: any) => c?.instance_id === o?.instance_id)
+    if (target && o?.nominal_pose) target.nominal_pose = structuredClone(o.nominal_pose)
+  }
+  if (config.system_aperture) {
+    effective.system_aperture = structuredClone(config.system_aperture)
+  }
+  return effective
+}
 export function buildMutatingToolProposal(host: OpticalToolHost, toolName: string, args: Record<string, unknown> | null): AgentProposalPayload {
   if (toolName === 'prepare_private_runtime') {
     return {
@@ -612,7 +646,11 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
     let warning: string | undefined
 
     if (intent && doc) {
+      const effectiveDoc = resolveEffectiveDocForProposal(doc, intent.configurationId)
       const usages = summarizeModelUsages(doc)
+      if (typeof intent.configurationId === 'string' && intent.configurationId.trim()) {
+        scopeNote = `Configuration overlay "${intent.configurationId}": updates only this configuration without altering base or sibling configurations.`
+      }
       if (typeof intent.modelId === 'string') {
         const users = usages[intent.modelId] ?? []
         const scope = typeof intent.scope === 'string' ? intent.scope : undefined
@@ -626,7 +664,7 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
       }
 
       if (kind === 'surface') {
-        const model = doc.optical_models?.find((m: any) => m.model_id === intent.modelId)
+        const model = effectiveDoc.optical_models?.find((m: any) => m.model_id === intent.modelId)
         const surface = model?.model?.surfaces?.find((s: any) => s.surface_id === intent.surfaceId)
         const field = String(intent.field ?? '')
         fields.push({
@@ -635,7 +673,7 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
           after: String(intent.value ?? '?'),
         })
       } else if (kind === 'medium') {
-        const model = doc.optical_models?.find((m: any) => m.model_id === intent.modelId)
+        const model = effectiveDoc.optical_models?.find((m: any) => m.model_id === intent.modelId)
         const gap = Number(intent.gap)
         const oldMat = Array.isArray(model?.model?.media) ? model.model.media[gap] : undefined
         fields.push({
@@ -644,7 +682,7 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
           after: String(intent.materialId ?? '?'),
         })
       } else if (kind === 'asphere') {
-        const model = doc.optical_models?.find((m: any) => m.model_id === intent.modelId)
+        const model = effectiveDoc.optical_models?.find((m: any) => m.model_id === intent.modelId)
         const surface = model?.model?.surfaces?.find((s: any) => s.surface_id === intent.surfaceId)
         fields.push({
           label: `${String(intent.modelId ?? '?')}/${String(intent.surfaceId ?? '?')}.aspheric_coefficients`,
@@ -652,7 +690,7 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
           after: JSON.stringify(intent.coefficients ?? []),
         })
       } else if (kind === 'componentPose') {
-        const comp = doc.components?.find((c: any) => c.instance_id === intent.instanceId)
+        const comp = effectiveDoc.components?.find((c: any) => c.instance_id === intent.instanceId)
         const idx = ['x', 'y', 'z'].indexOf(String(intent.field ?? ''))
         const beforeVal = idx >= 0 ? comp?.nominal_pose?.position_mm?.[idx] : undefined
         fields.push({
@@ -661,7 +699,7 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
           after: String(intent.value ?? '?'),
         })
       } else if (kind === 'source') {
-        const comp = doc.components?.find((c: any) => c.instance_id === intent.instanceId)
+        const comp = effectiveDoc.components?.find((c: any) => c.instance_id === intent.instanceId)
         const field = String(intent.field ?? '')
         fields.push({
           label: `${String(intent.instanceId ?? '?')}.source_model.${field}`,
@@ -669,7 +707,7 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
           after: String(intent.value ?? '?'),
         })
       } else if (kind === 'observation') {
-        const obs = doc.observations?.find((o: any) => o.observation_id === intent.observationId)
+        const obs = effectiveDoc.observations?.find((o: any) => o.observation_id === intent.observationId)
         const field = String(intent.field ?? '')
         const axis = ['x', 'y', 'z'].indexOf(field)
         const beforeVal = axis >= 0 ? (obs?.pose?.position_mm?.[axis] ?? obs?.nominal_pose?.position_mm?.[axis]) : obs?.aperture?.[field]
@@ -680,9 +718,10 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
         })
       } else if (kind === 'aperture') {
         const field = String(intent.field ?? '')
+        const sysAp = effectiveDoc.system_aperture ?? effectiveDoc.aperture
         fields.push({
-          label: `aperture.${field}`,
-          before: doc.aperture?.[field] !== undefined ? String(doc.aperture[field]) : '—',
+          label: `system_aperture.${field}`,
+          before: sysAp?.[field] !== undefined ? String(sysAp[field]) : '—',
           after: String(intent.value ?? '?'),
         })
       } else {
@@ -882,11 +921,13 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         ? doc.configurations.slice(0, 32).map((c: any) => c.configuration_id)
         : []
 
+      const sysAperture = doc.system_aperture ?? doc.aperture ?? null
       return okResult(`Inspected active project ${snap.name} (${components.length} components, ${models.length} optical models).`, {
         open: true,
         name: snap.name,
         schemaVersion: doc.project_schema_version ?? doc.schema_version ?? '2.0',
-        aperture: doc.aperture ?? null,
+        systemAperture: sysAperture,
+        aperture: sysAperture,
         components,
         opticalModels: models,
         observations,
@@ -958,9 +999,21 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     async execute() {
       const before = host.getBinding()
       try {
-        await host.operations.run('setup', () => host.workspace.engine.setup(text => host.onProgress(text)), false)
-        return okResult('Private Python 3.12 optical runtime (.runtime) is now installed and verified. You may immediately proceed with search_lens_library, inspect_library_resource, and run_simulation.')
+        await host.operations.run('setup', () => host.workspace.engine.setup(text => host.onProgress(text)), true)
+        await host.onRuntimePrepared?.()
+        const after = host.getBinding()
+        const receipt = before && after && !sameBinding(before, after)
+          ? { stateChange: { before, after } }
+          : undefined
+        return {
+          result: {
+            success: true,
+            message: 'Private Python 3.12 optical runtime (.runtime) is now installed and verified. You may immediately proceed with search_lens_library, inspect_library_resource, and run_simulation.',
+          },
+          ...(receipt ? { receipt } : {}),
+        }
       } catch (e) {
+        await host.onRuntimePrepared?.()
         if (!sameBinding(before, host.getBinding())) throw e
         return failResult(e instanceof Error ? e.message : 'Private runtime setup failed.')
       }
@@ -1037,7 +1090,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
           ...(typeof args.cursor === 'string' && args.cursor.trim() ? { cursor: args.cursor.trim() } : {}),
         })
         if (req.kind !== 'search') return failResult('Invalid search schema.')
-        const res: any = await host.interop.search(req)
+        const res: any = await host.interop.search(req, host.getSignal?.())
         const candidates = Array.isArray(res?.result?.candidates) ? res.result.candidates.slice(0, 20) : []
         const total = res?.result?.total ?? null
         const listed = typeof total?.listed === 'number' ? total.listed : candidates.length
@@ -1083,7 +1136,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     async execute(args) {
       try {
         if (args.action === 'discover') {
-          const disc: any = await host.interop.discover()
+          const disc: any = await host.interop.discover(host.getSignal?.())
           const cases = Array.isArray(disc?.cases?.cases)
             ? disc.cases.cases
             : (Array.isArray(disc?.cases) ? disc.cases : [])
@@ -1110,7 +1163,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         if (args.action === 'case') {
           const req = validateInterop({ kind: 'case', id })
           if (req.kind !== 'case') return failResult('Invalid case request.')
-          const preview = await host.interop.case(req.id)
+          const preview = await host.interop.case(req.id, host.getSignal?.())
           const parsed = JSON.parse(preview.native)
           const detailsObj = (preview.details ?? {}) as Record<string, unknown>
           return okResult(`Inspected Kit case ${id} (SHA-256 ${preview.sha256.slice(0, 12)}…).`, {
@@ -1126,7 +1179,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         const cfg = typeof args.configuration === 'string' && args.configuration.trim() ? args.configuration.trim() : null
         const req = validateInterop({ kind: 'inspect', id, configuration: cfg })
         if (req.kind !== 'inspect') return failResult('Invalid lens inspect request.')
-        const preview = await host.interop.lens(req.id, req.configuration)
+        const preview = await host.interop.lens(req.id, req.configuration, host.getSignal?.())
         const parsed = JSON.parse(preview.native)
         const detailResult = ((preview.details as any)?.result ?? preview.details ?? {}) as Record<string, unknown>
         const modelsSummary = Array.isArray(parsed?.optical_models)
@@ -1205,9 +1258,36 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       const before = host.getBinding()
       if (!store.loaded) return failResult('Open or load a native project before running a simulation.')
       try {
+        if (host.getSignal?.()?.aborted) return failResult('Simulation was cancelled.')
         const report = await host.operations.run('run', () => host.workspace.run(text => host.onProgress(text)))
-        host.onCalculationCompleted(report)
+        if (report.command?.cancelled) {
+          return {
+            result: {
+              success: false,
+              message: `Simulation task ${report.taskId} was cancelled.`,
+              data: toJsonRecord({ taskId: report.taskId, cancelled: true }),
+            },
+            receipt: { operationId: report.taskId },
+          }
+        }
         const exitCode = report.command?.exitCode ?? null
+        if (exitCode === null || ![0, 1, 2, 3].includes(exitCode)) {
+          const diag = (report.summary as any)?.error || report.command?.stderr?.trim() || report.command?.stdout?.trim() || 'Engine process failed.'
+          return {
+            result: {
+              success: false,
+              message: `Simulation task ${report.taskId} failed (exit ${exitCode ?? 'null'}): ${String(diag).slice(0, 1200)}`,
+              data: toJsonRecord({
+                taskId: report.taskId,
+                exitCode,
+                summary: report.summary ?? null,
+                scienceErrors: report.scienceErrors,
+              }),
+            },
+            receipt: { operationId: report.taskId },
+          }
+        }
+        host.onCalculationCompleted(report)
         return {
           result: {
             success: true,
@@ -1527,8 +1607,8 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         if (!kind || !id) return failResult('Provide valid kind ("lens" or "case") and resource id.')
         const cfg = typeof args.configuration === 'string' && args.configuration.trim() ? args.configuration.trim() : null
         const preview = kind === 'case'
-          ? await host.interop.case(id)
-          : await host.interop.lens(id, cfg)
+          ? await host.interop.case(id, host.getSignal?.())
+          : await host.interop.lens(id, cfg, host.getSignal?.())
         let candidateDoc = JSON.parse(preview.native)
         if (args.scaleFactor !== undefined && args.scaleFactor !== null) {
           if (typeof args.scaleFactor !== 'number' || !Number.isFinite(args.scaleFactor)) {
@@ -1628,7 +1708,9 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
               stageDir,
               runtimeEnvironment(host.workspace.engine.root),
               text => host.onProgress(text),
+              host.getSignal?.(),
             )
+            if (r.cancelled) return failResult('Batch edit was cancelled.')
             if (r.truncated) return failResult('os-optics-kit edit output exceeded safety bounds.')
             if (r.exitCode !== 0) {
               return failResult(formatKitDiagnostic(r.stdout, r.stderr, 'Batch edit refused by os-optics-kit.'))

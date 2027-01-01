@@ -2,7 +2,7 @@ import { ResourcePreview } from './resource-preview'
 import { useI18n } from './i18n'
 import type { MessageKey } from '../shared/i18n'
 import { useEffect, useRef, useState } from 'react'
-import type { ProjectBridge, ProjectResult } from '../shared/contracts'
+import type { ProjectBridge, ProjectResult, ServiceResult } from '../shared/contracts'
 import type { InteropRequest, LensRangeFilter, LensSearchRequest, LensSortOrder } from '../shared/interop'
 import type { PinnedResourceRef, VisualLensCriteriaPatch } from '../shared/agent-context'
 
@@ -117,6 +117,93 @@ export function buildLensSearchRequest(state: ResourcePanelState, cursor: string
   }
 }
 
+export const AUTO_DISCOVER_RETRY_DELAYS_MS = [400, 800, 1600, 3200, 5000] as const
+
+export interface AutoDiscoverSchedulerOptions {
+  invokeDiscover: () => Promise<ServiceResult | ProjectResult>
+  onSuccess: (value: unknown) => void
+  onBusyRetryScheduled?: (attempt: number, delayMs: number) => void
+  onBusyExhausted?: (message: string) => void
+  onError: (message: string) => void
+  onInFlightChange?: (inFlight: boolean) => void
+  retryDelaysMs?: readonly number[]
+}
+
+export interface AutoDiscoverScheduler {
+  start(): void
+  cancel(): void
+}
+
+export function createAutoDiscoverScheduler(options: AutoDiscoverSchedulerOptions): AutoDiscoverScheduler {
+  const delays = options.retryDelaysMs ?? AUTO_DISCOVER_RETRY_DELAYS_MS
+  let started = false
+  let cancelled = false
+  let timer: ReturnType<typeof setTimeout> | null = null
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+
+  const runAttempt = async (attempt: number): Promise<void> => {
+    if (cancelled) return
+    options.onInFlightChange?.(true)
+    let scheduledNext = false
+    try {
+      const res = await options.invokeDiscover()
+      if (cancelled) return
+      if (res.status === 'ok' && 'value' in res) {
+        clearTimer()
+        options.onSuccess(res.value)
+        return
+      }
+      if (res.status === 'error') {
+        const isBusy = 'code' in res && res.code === 'BUSY'
+        if (isBusy) {
+          if (attempt < delays.length) {
+            const delayMs = delays[attempt]!
+            scheduledNext = true
+            options.onBusyRetryScheduled?.(attempt + 1, delayMs)
+            timer = setTimeout(() => {
+              timer = null
+              void runAttempt(attempt + 1)
+            }, delayMs)
+          } else {
+            options.onBusyExhausted?.(res.message)
+          }
+          return
+        }
+        options.onError(res.message)
+      }
+    } catch (err) {
+      if (!cancelled) {
+        options.onError(err instanceof Error ? err.message : 'Resource discovery failed.')
+      }
+    } finally {
+      if (!cancelled) {
+        options.onInFlightChange?.(false)
+      } else if (!scheduledNext) {
+        clearTimer()
+      }
+    }
+  }
+
+  return {
+    start() {
+      if (started || cancelled) return
+      started = true
+      void runAttempt(0)
+    },
+    cancel() {
+      cancelled = true
+      clearTimer()
+      options.onInFlightChange?.(false)
+    },
+  }
+}
+
 function formatFactNumber(fact: any, decimals = 2): string | null {
   const value = fact && typeof fact === 'object' ? fact.value : fact
   return typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(decimals)).toString() : null
@@ -160,8 +247,10 @@ export function ResourcePanel({
   const [localStatus, setLocalStatus] = useState<string | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
   const [configuration, setConfiguration] = useState('')
-  const autoDiscovered = useRef(false)
+  const [autoDiscovering, setAutoDiscovering] = useState(false)
+  const autoDiscoverSchedulerRef = useRef<AutoDiscoverScheduler | null>(null)
   const casesSectionRef = useRef<HTMLHeadingElement>(null)
+  const panelBusy = busy || autoDiscovering
 
   const { discovery, answer, preview, selectedCandidate, previewTab } = state
   const candidates = Array.isArray(answer?.result?.candidates) ? answer.result.candidates : []
@@ -177,7 +266,11 @@ export function ResourcePanel({
       if (candidate) { await openPreview(candidate); return }
     }
     if (!bridge) { const message = t('resources.bridgeMissing'); setLocalError(message); onLog(message); return }
-    if (busy) { const message = t('resources.busy'); setLocalStatus(message); onLog(message); return }
+    if (panelBusy) { const message = t('resources.busy'); setLocalStatus(message); onLog(message); return }
+    if (v.kind === 'discover') {
+      autoDiscoverSchedulerRef.current?.cancel()
+      autoDiscoverSchedulerRef.current = null
+    }
     setLocalStatus(v.kind === 'search' ? t('resources.searching') : t('resources.working'))
     setLocalError(null)
     if (v.kind === 'search') {
@@ -269,23 +362,59 @@ export function ResourcePanel({
       cursorHistory: [null],
     }
     updateState(() => base)
-    if (bridge && !busy) executeSearch(base, null, [null])
+    if (bridge && !panelBusy) executeSearch(base, null, [null])
   }
 
-  useEffect(() => {
-    if (!bridge || discovery || busy || autoDiscovered.current) return
-    autoDiscovered.current = true
-    void call({ kind: 'discover' })
-  }, [bridge, discovery, busy])
+  const hasDiscovery = Boolean(discovery)
+  const discoveryBridgeRef = useRef({ updateState, t, onLog })
+  discoveryBridgeRef.current = { updateState, t, onLog }
 
   useEffect(() => {
-    if (!pendingPreset || busy) return
+    if (!bridge || hasDiscovery) {
+      autoDiscoverSchedulerRef.current?.cancel()
+      autoDiscoverSchedulerRef.current = null
+      return
+    }
+    const scheduler = createAutoDiscoverScheduler({
+      invokeDiscover: () => bridge.interop({ kind: 'discover' }),
+      onInFlightChange: inFlight => setAutoDiscovering(inFlight),
+      onSuccess: value => {
+        discoveryBridgeRef.current.updateState(prev => ({ ...prev, discovery: value }))
+        setLocalError(null)
+        setLocalStatus(discoveryBridgeRef.current.t('resources.loaded'))
+      },
+      onBusyRetryScheduled: () => {
+        setLocalError(null)
+        setLocalStatus(discoveryBridgeRef.current.t('resources.busy'))
+      },
+      onBusyExhausted: () => {
+        setLocalError(null)
+        setLocalStatus(discoveryBridgeRef.current.t('resources.busy'))
+      },
+      onError: message => {
+        setLocalStatus(null)
+        setLocalError(message)
+        discoveryBridgeRef.current.onLog(message)
+      },
+    })
+    autoDiscoverSchedulerRef.current = scheduler
+    scheduler.start()
+    return () => {
+      scheduler.cancel()
+      if (autoDiscoverSchedulerRef.current === scheduler) {
+        autoDiscoverSchedulerRef.current = null
+      }
+    }
+  }, [bridge, hasDiscovery])
+
+  useEffect(() => {
+    if (!pendingPreset || panelBusy) return
     const current = pendingPreset
     onPresetConsumed?.()
     if (current.kind === 'lenses') applyPreset(current.patch)
     else if (current.kind === 'cases') casesSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
     else if (current.kind === 'import') void call({ kind: 'import' })
-  }, [pendingPreset, busy])
+  }, [pendingPreset, panelBusy])
 
   const fieldEntries: [string, any][] = discovery?.fields?.result?.fields ? Object.entries(discovery.fields.result.fields) : []
   const allCases: any[] = Array.isArray(discovery?.cases?.cases) ? discovery.cases.cases : []
@@ -305,8 +434,8 @@ export function ResourcePanel({
           <p className="resources-intro">{t('resources.offline')} <strong>{t('resources.unconfirmed')}</strong>{t('resources.discoveryHelp')}</p>
         </div>
         <div className="actions">
-          <button disabled={busy} onClick={() => void call({ kind: 'discover' })}>{t('resources.load')}</button>
-          <button disabled={busy} onClick={() => void call({ kind: 'import' })}>{t('resources.import')}</button>
+          <button disabled={panelBusy} onClick={() => void call({ kind: 'discover' })}>{t('resources.load')}</button>
+          <button disabled={panelBusy} onClick={() => void call({ kind: 'import' })}>{t('resources.import')}</button>
         </div>
       </div>
 
@@ -325,14 +454,14 @@ export function ResourcePanel({
               value={state.keyword}
               placeholder={t('resources.keywordPlaceholder')}
               onChange={e => updateState(prev => ({ ...prev, keyword: e.target.value }))}
-              onKeyDown={e => { if (e.key === 'Enter' && !busy) { e.preventDefault(); executeSearch(undefined, null, [null]) } }}
+              onKeyDown={e => { if (e.key === 'Enter' && !panelBusy) { e.preventDefault(); executeSearch(undefined, null, [null]) } }}
             />
           </label>
           <div className="keyword-actions">
-            <button className="primary" disabled={busy} onClick={() => executeSearch(undefined, null, [null])}>{t('resources.search')}</button>
+            <button className="primary" disabled={panelBusy} onClick={() => executeSearch(undefined, null, [null])}>{t('resources.search')}</button>
             <button
               type="button"
-              disabled={busy}
+              disabled={panelBusy}
               onClick={() => updateState(prev => ({
                 ...prev,
                 keyword: '', designType: '', imageFormat: '', structure: '', application: '', band: '',
@@ -347,13 +476,13 @@ export function ResourcePanel({
 
         <div className="preset-bar">
           <span className="preset-label">{t('resources.presets')}</span>
-          <button type="button" className="chip" disabled={busy} onClick={() => applyPreset({ designType: 'camera_lens', imageFormat: 'full_frame', eflMin: '45', eflMax: '58', targetEfl: '50', fNumberMax: '2.0' })}>{t('resources.preset50')}</button>
-          <button type="button" className="chip" disabled={busy} onClick={() => applyPreset({ designType: 'camera_lens', eflMax: '24', sort: 'efl_asc' })}>{t('resources.presetWide')}</button>
-          <button type="button" className="chip" disabled={busy} onClick={() => applyPreset({ designType: 'camera_lens', structure: 'fixed_focal_length', eflMin: '75', eflMax: '105', targetEfl: '85', fNumberMax: '2.8' })}>{t('resources.preset85')}</button>
-          <button type="button" className="chip" disabled={busy} onClick={() => applyPreset({ designType: 'microscope_objective' })}>{t('resources.presetMicro')}</button>
-          <button type="button" className="chip" disabled={busy} onClick={() => applyPreset({ designType: 'endoscope_objective' })}>{t('resources.presetEndo')}</button>
-          <button type="button" className="chip" disabled={busy} onClick={() => applyPreset({ application: 'mobile_imaging' })}>{t('resources.presetPhone')}</button>
-          <button type="button" className="chip" disabled={busy} onClick={() => applyPreset({ structure: 'zoom' })}>{t('resources.presetZoom')}</button>
+          <button type="button" className="chip" disabled={panelBusy} onClick={() => applyPreset({ designType: 'camera_lens', imageFormat: 'full_frame', eflMin: '45', eflMax: '58', targetEfl: '50', fNumberMax: '2.0' })}>{t('resources.preset50')}</button>
+          <button type="button" className="chip" disabled={panelBusy} onClick={() => applyPreset({ designType: 'camera_lens', eflMax: '24', sort: 'efl_asc' })}>{t('resources.presetWide')}</button>
+          <button type="button" className="chip" disabled={panelBusy} onClick={() => applyPreset({ designType: 'camera_lens', structure: 'fixed_focal_length', eflMin: '75', eflMax: '105', targetEfl: '85', fNumberMax: '2.8' })}>{t('resources.preset85')}</button>
+          <button type="button" className="chip" disabled={panelBusy} onClick={() => applyPreset({ designType: 'microscope_objective' })}>{t('resources.presetMicro')}</button>
+          <button type="button" className="chip" disabled={panelBusy} onClick={() => applyPreset({ designType: 'endoscope_objective' })}>{t('resources.presetEndo')}</button>
+          <button type="button" className="chip" disabled={panelBusy} onClick={() => applyPreset({ application: 'mobile_imaging' })}>{t('resources.presetPhone')}</button>
+          <button type="button" className="chip" disabled={panelBusy} onClick={() => applyPreset({ structure: 'zoom' })}>{t('resources.presetZoom')}</button>
         </div>
 
         <div className="filter-grid">
@@ -499,7 +628,7 @@ export function ResourcePanel({
             <span>{t('resources.pageSummary', { listed: totalInfo?.listed ?? candidates.length, page: currentPage, count: candidates.length })}</span>
             <button
               type="button"
-              disabled={busy || currentPage <= 1}
+              disabled={panelBusy || currentPage <= 1}
               onClick={() => {
                 const prevHistory = state.cursorHistory.slice(0, -1)
                 const prevCursor = prevHistory[prevHistory.length - 1] ?? null
@@ -510,7 +639,7 @@ export function ResourcePanel({
             </button>
             <button
               type="button"
-              disabled={busy || !nextCursor}
+              disabled={panelBusy || !nextCursor}
               onClick={() => {
                 if (!nextCursor) return
                 const nextHistory = [...state.cursorHistory, nextCursor]
@@ -558,11 +687,11 @@ export function ResourcePanel({
                   <pre>{JSON.stringify({ facts: c.facts, constraints: c.constraints, unknowns: c.unknowns, shortfalls: c.shortfalls }, null, 2)}</pre>
                 </details>
                 <div className="candidate-actions">
-                  <button className="primary" disabled={busy} onClick={() => void openPreview(c)}>{t('resources.inspect')}</button>
+                  <button className="primary" disabled={panelBusy} onClick={() => void openPreview(c)}>{t('resources.inspect')}</button>
                   {onPinResource && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={panelBusy}
                       onClick={() => {
                         onPinResource({ kind: 'lens', id: c.record_id, configuration: c.configuration_id ?? null, title: c.title, summary: sourceText })
                         const msg = t('resources.pinnedAgent', { title: c.title })
@@ -584,7 +713,7 @@ export function ResourcePanel({
           preview={preview}
           tab={previewTab}
           setTab={next => updateState(prev => ({ ...prev, previewTab: next }))}
-          busy={busy}
+          busy={panelBusy}
           onAction={kind => void call({ kind, token: preview.token })}
         />
       )}
@@ -596,7 +725,7 @@ export function ResourcePanel({
           <select
             aria-label={t('resources.caseAria')}
             value={selectedCandidate?.kind === 'case' ? selectedCandidate.id : ''}
-            disabled={busy || !discovery}
+            disabled={panelBusy || !discovery}
             onChange={e => {
               if (e.target.value) {
                 const id = e.target.value
@@ -646,7 +775,7 @@ export function ResourcePanel({
                   <button
                     type="button"
                     className="primary"
-                    disabled={busy}
+                    disabled={panelBusy}
                     onClick={() => {
                       updateState(prev => ({ ...prev, selectedCandidate: { kind: 'case', id: c.name } }))
                       void call({ kind: 'case', id: c.name })
@@ -657,7 +786,7 @@ export function ResourcePanel({
                   {onPinResource && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={panelBusy}
                       onClick={() => {
                         onPinResource({ kind: 'case', id: c.name, configuration: null, title: c.title ?? c.name, summary: c.summary })
                         const msg = t('resources.pinnedAgent', { title: c.title ?? c.name })
@@ -686,7 +815,7 @@ export function ResourcePanel({
         {configurationState && <p role="status">{t(configurationState)}</p>}
         <div className="actions" style={{ justifyContent: 'flex-start' }}>
           {(['zmx', 'manufacturing'] as const).map(format => (
-            <button key={format} disabled={busy || !text} onClick={() => void call({ kind: 'export', format, configuration: configuration || null })}>
+            <button key={format} disabled={panelBusy || !text} onClick={() => void call({ kind: 'export', format, configuration: configuration || null })}>
               {t(format === 'zmx' ? 'resources.exportZmx' : 'resources.exportManufacturing')}
             </button>
           ))}

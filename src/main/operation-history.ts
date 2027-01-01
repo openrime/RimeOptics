@@ -10,7 +10,7 @@ import type { ProjectStore } from './project-store'
 export class OperationHistory {
   private registry?: TaskRegistry
   private registryRoot = ''
-  private active: { id: string; controller: AbortController; registry: TaskRegistry; cancellable: boolean } | null = null
+  private active: { id: string; controller: AbortController; registry: TaskRegistry; cancellable: boolean; settled: Promise<void> } | null = null
   constructor(private store: ProjectStore, private engine: Engine) {}
 
   async current(): Promise<TaskRegistry> {
@@ -33,8 +33,10 @@ export class OperationHistory {
     const record = await registry.create(type, environment.envId, snapshot ? createHash('sha256').update(this.store.bytes()).digest('hex') : 'environment-only', [], snapshot?.sessionId ?? randomUUID())
     const controller = new AbortController()
     const commands: CommandRecord[] = []
-    const context: ExecutionContext = { signal: cancellable ? controller.signal : undefined, onCommand: command => commands.push(command as unknown as CommandRecord) }
-    const active = { id: record.id, controller, registry, cancellable }
+    const context: ExecutionContext = { signal: controller.signal, onCommand: command => commands.push(command as unknown as CommandRecord) }
+    let resolveSettled!: () => void
+    const settled = new Promise<void>(r => { resolveSettled = r })
+    const active = { id: record.id, controller, registry, cancellable, settled }
     this.active = active
     let statePersisted = false
     try {
@@ -42,9 +44,14 @@ export class OperationHistory {
       const value = await withExecutionContext(context, action)
       const capturedCommands = commands
       const object: any = value && typeof value === 'object' && (value as any).status === 'ok' ? (value as any).value : value
-      const outcome = capturedCommands.some(command => command.cancelled)
+      const runCommandFailed = type === 'run' &&
+        object?.command &&
+        typeof object.command.exitCode === 'number' &&
+        ![0, 1, 2, 3].includes(object.command.exitCode)
+      const outcome = capturedCommands.some(command => command.cancelled) ||
+        (controller.signal.aborted && (object?.cancelled === true || object?.execution === 'cancelled'))
         ? 'cancelled'
-        : object?.execution === 'failed' || !!object?.error || (value as any)?.status === 'error'
+        : object?.execution === 'failed' || !!object?.error || (value as any)?.status === 'error' || runCommandFailed
           ? 'failed'
           : capturedCommands.length === 0 || capturedCommands.every(command => command.exitCode !== null)
             ? 'succeeded'
@@ -73,6 +80,7 @@ export class OperationHistory {
       throw error
     } finally {
       if (this.active === active) this.active = null
+      resolveSettled()
     }
   }
 
@@ -81,6 +89,41 @@ export class OperationHistory {
     await this.active.registry.transition(id, 'cancelling')
     this.active.controller.abort()
     return { id, state: 'cancelling' }
+  }
+  abortActiveImmediate(): void {
+    if (!this.active) return
+    if (!this.active.controller.signal.aborted) {
+      this.active.controller.abort(new Error('Operation aborted during shutdown.'))
+    }
+  }
+  async cancelActive(): Promise<void> {
+    if (!this.active) return
+    const current = this.active
+    // Abort synchronously BEFORE awaiting persistence so child termination starts immediately.
+    this.abortActiveImmediate()
+    if (current.cancellable) {
+      try { await current.registry.transition(current.id, 'cancelling') } catch { /* already terminal or transitioning */ }
+    }
+  }
+  async shutdown(timeoutMs = 2400): Promise<void> {
+    const current = this.active
+    if (!current) return
+    this.abortActiveImmediate()
+    const transitionPromise = current.cancellable
+      ? current.registry.transition(current.id, 'cancelling').catch(() => {})
+      : Promise.resolve()
+    await new Promise<void>(resolve => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(finish, Math.max(50, timeoutMs))
+      timer.unref?.()
+      void Promise.allSettled([transitionPromise, current.settled]).then(finish)
+    })
   }
   activeId(): string | null { return this.active && this.active.cancellable ? this.active.id : null }
   cancellable(id: string): boolean { return this.active?.id === id && this.active.cancellable }

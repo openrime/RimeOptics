@@ -8,7 +8,7 @@ import { DesktopUpdaterService, createElectronNetTransport, resolveReleaseAdviso
 import { validateAppUpdateRequest, type AppUpdateEvent } from '../shared/release-advisory'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, session, shell } from 'electron'
 import { existsSync } from 'node:fs'
-import { writeFile } from 'node:fs/promises'
+import { lstat } from 'node:fs/promises'
 import { analysisSvg } from './science-export'
 import { join, dirname, basename, extname } from 'node:path'
 import { defaultTemplateFilename, validateTemplateId, type ProjectTemplateId } from '../shared/project'
@@ -18,7 +18,8 @@ import { pathToFileURL } from 'node:url'
 import { channels, type ProjectResult } from '../shared/contracts'
 import { ProjectStore } from './project-store'
 import { isTrustedInvocation } from './security'
-import { Engine } from './engine'
+import { Engine, terminateActiveProcesses } from './engine'
+import { createQuitCoordinator } from './quit-coordinator'
 import { Workspace } from './workspace'
 import { validateEdit } from './native-edit'
 import { OperationHistory } from './operation-history'
@@ -196,7 +197,8 @@ void app.whenReady().then(async () => {
   const packagedExecutable = app.isPackaged && process.env.PORTABLE_EXECUTABLE_FILE
     ? process.env.PORTABLE_EXECUTABLE_FILE
     : process.execPath
-  workspace = new Workspace(store, new Engine(packagedExecutable, process.resourcesPath, !app.isPackaged, process.cwd(), !app.isPackaged ? process.env.RIMEOPTICS_DEV_RUNTIME : undefined))
+  const electronFetch: typeof globalThis.fetch = (input, init) => net.fetch(String(input), init)
+  workspace = new Workspace(store, new Engine(packagedExecutable, process.resourcesPath, !app.isPackaged, process.cwd(), !app.isPackaged ? process.env.RIMEOPTICS_DEV_RUNTIME : undefined, electronFetch))
   operations = new OperationHistory(store, workspace.engine)
   const optimization=new Optimization(workspace)
   ipcMain.handle(channels.optimize,async(event,...args:unknown[])=>{
@@ -217,7 +219,7 @@ void app.whenReady().then(async () => {
   const interop=new Interop(workspace.engine)
   ipcMain.handle(channels.interop,async(event,...args:unknown[])=>{
     if(!window||!isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])||args.length!==1)return {status:'error',message:t('error.denied')}
-    if(busy)return {status:'error',message:'Another operation is in progress.'}
+    if(busy)return {status:'error',code:'BUSY' as const,message:'Another operation is in progress.'}
     busy=true
     try{
       const v=validateInterop(args[0])
@@ -379,26 +381,24 @@ void app.whenReady().then(async () => {
         if (action === 'history' || action === 'pin') return { status:'ok', value:await workspace.history(action==='pin'?args[0]:undefined) }
         if (action === 'prepareCandidate') {
           if (workspace.engine.currentEnvironment()) throw new Error('Candidate preparation is unavailable while an operation is active.')
-          return { status: 'ok', value: await workspace.engine.prepareCandidate(progress) }
         }
-        if (action === 'validateCandidate') {
+        if (action === 'validateCandidate' || action === 'activateCandidate') {
           if (typeof args[0] !== 'string' || !/^[a-f0-9-]{36}$/.test(args[0])) throw new Error('Invalid candidate environment identity.')
-          const manifest = await workspace.engine.state.manifest(workspace.engine.state.candidateRoot(args[0]))
-          if (manifest.state === 'validated' && manifest.switchable) return { status: 'ok', value: manifest }
-          return { status: 'ok', value: await workspace.engine.validateCandidate(args[0], progress) }
+          if (action === 'validateCandidate') {
+            const manifest = await workspace.engine.state.manifest(workspace.engine.state.candidateRoot(args[0]))
+            if (manifest.state === 'validated' && manifest.switchable) return { status: 'ok', value: manifest }
+          }
         }
-        if (action === 'activateCandidate') {
-          if (typeof args[0] !== 'string' || !/^[a-f0-9-]{36}$/.test(args[0])) throw new Error('Invalid candidate environment identity.')
-          return { status: 'ok', value: await workspace.engine.activateCandidate(args[0], false) }
-        }
-        if (action === 'rollbackEnvironment') return { status: 'ok', value: await workspace.engine.rollback(false) }
         if (action === 'exportAnalysis') {
           const v=args[0] as any
           if(!v||Object.keys(v).some(k=>!['id','format'].includes(k))||!['json','svg'].includes(v.format)) throw new Error('Invalid export request.')
           const answer=await workspace.analysisById(v.id)
           const content=v.format==='json'?JSON.stringify(answer,null,2):analysisSvg(answer)
           const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportAnalysis'),defaultPath:`analysis-${v.id}.${v.format}`,filters:[{name:'Analysis',extensions:[v.format]}]})
-          if(!chosen.canceled&&chosen.filePath) await writeFile(chosen.filePath,content,'utf8')
+          if(!chosen.canceled&&chosen.filePath){
+            try{const stat=await lstat(chosen.filePath);if(stat.isSymbolicLink()||!stat.isFile())throw Error(t('dialog.destinationRegular'))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
+            await atomicWrite(chosen.filePath,Buffer.from(content,'utf8'))
+          }
           return {status:'ok',value:{exported:!chosen.canceled}}
         }
         if(action==='importResource') {
@@ -432,7 +432,7 @@ void app.whenReady().then(async () => {
       } catch (e) { return { status: 'error', message: e instanceof Error ? e.message : 'Operation failed.' } }
       finally {
         busy = false
-        if (['undo', 'redo', 'editModel', 'edit', 'run', 'activateCandidate', 'rollbackEnvironment'].includes(action)) notifyAgentState()
+        if (['undo', 'redo', 'editModel', 'edit', 'run', 'setup', 'activateCandidate', 'rollbackEnvironment'].includes(action)) notifyAgentState()
       }
     })
   }
@@ -460,5 +460,22 @@ function buildMenu(): void {
     ] }
   ]))
 }
-app.on('before-quit', () => { void desktopUpdater?.dispose() })
+const quitCoordinator = createQuitCoordinator({
+  abortImmediate: () => {
+    agentService?.dispose()
+    operations?.abortActiveImmediate()
+  },
+  cleanupAsync: async () => {
+    await Promise.allSettled([
+      operations?.shutdown(2400),
+      terminateActiveProcesses({ graceMs: 600, totalTimeoutMs: 2200 }),
+      desktopUpdater?.dispose(),
+    ])
+  },
+  requestQuit: () => app.quit(),
+  timeoutMs: 3000,
+})
+app.on('before-quit', event => {
+  quitCoordinator.handleBeforeQuit(event)
+})
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
