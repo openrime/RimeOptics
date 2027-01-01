@@ -47,6 +47,20 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
       return { sandbox: p.sandbox, contextIsolation: p.contextIsolation, nodeIntegration: p.nodeIntegration, iconEmpty: icon.isEmpty(), iconSize: icon.getSize() }
     }, join(root, 'docs/images/rimeoptics-icon.png'))
     assert.deepEqual(prefs, { sandbox: true, contextIsolation: true, nodeIntegration: false, iconEmpty: false, iconSize: { width: 512, height: 512 } })
+    const brandMark = await page.evaluate(async () => {
+      const img = document.querySelector<HTMLImageElement>('header.header .brand img.mark')
+      if (!img) return null
+      if (!img.complete) await img.decode()
+      const rect = img.getBoundingClientRect()
+      return {
+        complete: img.complete,
+        naturalWidth: img.naturalWidth,
+        naturalHeight: img.naturalHeight,
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      }
+    })
+    assert.deepEqual(brandMark, { complete: true, naturalWidth: 512, naturalHeight: 512, width: 27, height: 27 })
     const bridge = await page.evaluate(() => {
       const w = window as unknown as { require?: unknown; process?: unknown; project: object }
       return { require: typeof w.require, process: typeof w.process, frozen: Object.isFrozen(w.project), keys: Object.keys(w.project) }
