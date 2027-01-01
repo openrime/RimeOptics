@@ -21,7 +21,29 @@ it('unknown quantity is not zero and scientific tables are bounded',()=> {
 })
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createElement } from 'react'
-import { outlinePoints, elementOutlines, hasUnitEnvelope, projectPoint, resolveSelection, OpticalLayout, RayPlot, ScienceAnalysis } from './science-view'
+import {
+  outlinePoints,
+  elementOutlines,
+  hasUnitEnvelope,
+  projectPoint,
+  resolveSelection,
+  OpticalLayout,
+  RayPlot,
+  ScienceAnalysis,
+  cameraBasis,
+  defaultSceneFraming,
+  projectWorldToViewBox,
+  panCameraTarget,
+  zoomCameraTarget,
+  framePointsView,
+  opticsFocusPoints,
+  elementPivotPoints,
+  alignOrbitTargetDepth,
+  resolveLayoutDragAction,
+  maxZoomForBaseScale,
+  clientToViewBoxPoint,
+  viewBoxDragDelta,
+} from './science-view'
 import { SensorResult } from './sensor-view'
 import { ChromaticResult } from './chromatic-view'
 it('resolves retained monitor/path against new report IDs (beam output → sensor)',()=>{
@@ -262,6 +284,125 @@ it('renders optical analysis icon switcher, distortion/grid/illumination charts 
  }
  const brokenGridHtml=renderLocalized(createElement(SensorResult,{data:{fields:gridFields,positions:[{sensor_shift_mm:0,fields:gridPosFields}]},focus:'distortion'}))
  expect(brokenGridHtml.match(/<polyline /g)).toHaveLength(10)
+})
+
+it('supports 3D pan gestures, cursor-anchored wheel zoom, dynamic far-source zoom range, and pivot depth alignment',()=>{
+ // Drag action matrix covers 3D orbit/pan modes, right/middle mouse pan, and Shift+left-drag pan
+ expect(resolveLayoutDragAction('3D','orbit',0,false)).toBe('orbit')
+ expect(resolveLayoutDragAction('3D','orbit',0,true)).toBe('pan')
+ expect(resolveLayoutDragAction('3D','orbit',1,false)).toBe('pan')
+ expect(resolveLayoutDragAction('3D','orbit',2,false)).toBe('pan')
+ expect(resolveLayoutDragAction('3D','pan',0,false)).toBe('pan')
+ expect(resolveLayoutDragAction('3D','orbit',3,false)).toBeNull()
+ expect(resolveLayoutDragAction('XY','orbit',0,false)).toBe('pan')
+ expect(resolveLayoutDragAction('XZ','orbit',2,false)).toBe('pan')
+
+ // Letterboxed viewBox mapping preserves 1:1 uniform scale
+ expect(viewBoxDragDelta(50,25,400,150)).toEqual([100,50])
+ expect(clientToViewBoxPoint(300,175,{left:100,top:100,width:400,height:150})).toEqual([400,150])
+
+ // Far collimated SRC at z = -10000 mm with compact lens assembly at z = 0..40 mm
+ const farSrc={
+  element_id:'SRC',
+  optical_role:'source',
+  pose:{position_mm:[0,0,-10000],quaternion_wxyz:[1,0,0,0]},
+  geometry:{kind:'OPTIC_BODY',emitter_radius_mm:5}
+ }
+ const lens1={
+  element_id:'L1',
+  optical_role:'lens',
+  pose:{position_mm:[0,0,0],quaternion_wxyz:[1,0,0,0]},
+  geometry:{kind:'OPTIC_BODY',shape:'CYLINDER',diameter_mm:20,edge_radius_mm:10,z_min_mm:0,z_max_mm:4}
+ }
+ const lens2={
+  element_id:'L2',
+  optical_role:'lens',
+  pose:{position_mm:[0,0,20],quaternion_wxyz:[1,0,0,0]},
+  geometry:{kind:'OPTIC_BODY',shape:'CYLINDER',diameter_mm:20,edge_radius_mm:10,z_min_mm:0,z_max_mm:4}
+ }
+ const sensor={
+  observation_id:'sensor',
+  pose:{position_mm:[0,0,40],quaternion_wxyz:[1,0,0,0]},
+  aperture:{shape:'rectangle',half_width_mm:6,half_height_mm:6}
+ }
+ const elements=[farSrc,lens1,lens2,sensor]
+ const orbit:[number,number]=[0.5,0.4]
+ const shapes=elements.map(e=>({e,parts:elementOutlines(e,'3D',orbit,false)}))
+ const rays=[[[0,0,-10000],[0,0,0],[0,0,20],[0,0,40]]]
+ const elementPts=shapes.flatMap(({e,parts})=>parts.length?parts.flatMap(p=>p.points):[e.pose.position_mm])
+ const pivotPts=elementPivotPoints(shapes)
+ const worldPts=[...rays.flat(),...elementPts]
+
+ // Focus optics excludes far source and incoming 10,000 mm ray segment
+ const focusPts=opticsFocusPoints(shapes)
+ expect(focusPts.length).toBeGreaterThan(0)
+ expect(Math.min(...focusPts.map(p=>p[2]))).toBeGreaterThanOrEqual(-1e-6)
+ expect(Math.max(...focusPts.map(p=>p[2]))).toBeLessThanOrEqual(40+1e-6)
+
+ const {defaultTarget,baseScale}=defaultSceneFraming(worldPts,'3D')
+ expect(maxZoomForBaseScale(baseScale)).toBeGreaterThan(1000)
+
+ // Pan shifts projected coordinates by exact viewBox delta in 2D and 3D
+ for(const plane of ['XY','XZ','3D']){
+  const b=cameraBasis(plane,orbit)
+  const scale=baseScale*4
+  const before=projectWorldToViewBox([0,0,20],defaultTarget,b,scale)
+  const pannedTarget=panCameraTarget(defaultTarget,b,scale,[120,-45])
+  const after=projectWorldToViewBox([0,0,20],pannedTarget,b,scale)
+  expect(after[0]-before[0]).toBeCloseTo(120,6)
+  expect(after[1]-before[1]).toBeCloseTo(-45,6)
+ }
+
+ // Cursor-anchored zoom keeps the world point under the cursor stationary
+ const basis3D=cameraBasis('3D',orbit)
+ const lensScreenAtFit=projectWorldToViewBox([0,0,20],defaultTarget,basis3D,baseScale)
+ const zoomed=zoomCameraTarget(defaultTarget,1,50,baseScale,basis3D,lensScreenAtFit)
+ const lensScreenAfterZoom=projectWorldToViewBox([0,0,20],zoomed.target,basis3D,baseScale*zoomed.zoom)
+ expect(lensScreenAfterZoom[0]).toBeCloseTo(lensScreenAtFit[0],6)
+ expect(lensScreenAfterZoom[1]).toBeCloseTo(lensScreenAtFit[1],6)
+
+ // Panning L2 to screen center (400, 150) at high zoom and aligning depth keeps L2 centered across 3D orbit rotation
+ const highZoom=250
+ const highScale=baseScale*highZoom
+ const l2BeforePan=projectWorldToViewBox([0,0,20],defaultTarget,basis3D,highScale)
+ const pannedToL2=panCameraTarget(defaultTarget,basis3D,highScale,[400-l2BeforePan[0],150-l2BeforePan[1]])
+ expect(projectWorldToViewBox([0,0,20],pannedToL2,basis3D,highScale)[0]).toBeCloseTo(400,6)
+ expect(projectWorldToViewBox([0,0,20],pannedToL2,basis3D,highScale)[1]).toBeCloseTo(150,6)
+
+ const aligned=alignOrbitTargetDepth(pannedToL2,basis3D,highScale,pivotPts,rays)
+ // Zero visual jump on depth alignment at current orbit
+ for(const sample of [[0,0,0],[0,0,20],[0,0,40],[-5,5,20]]){
+  const sBefore=projectWorldToViewBox(sample,pannedToL2,basis3D,highScale)
+  const sAfter=projectWorldToViewBox(sample,aligned,basis3D,highScale)
+  expect(sAfter[0]).toBeCloseTo(sBefore[0],6)
+  expect(sAfter[1]).toBeCloseTo(sBefore[1],6)
+ }
+ // Rotating 90+ degrees around aligned pivot keeps L2 centered inside viewport instead of flinging off-screen
+ const rotatedBasis=cameraBasis('3D',[2.1,-0.35])
+ const l2Rotated=projectWorldToViewBox([0,0,20],aligned,rotatedBasis,highScale)
+ expect(Math.hypot(l2Rotated[0]-400,l2Rotated[1]-150)).toBeLessThan(35)
+
+ // One-click Focus optics frames the compact lens assembly cleanly into the 800x300 viewBox
+ const focused=framePointsView(focusPts,'3D',orbit,baseScale,4)
+ expect(focused.zoom).toBeGreaterThan(50)
+ const focusedL1=projectWorldToViewBox([0,0,0],focused.target,basis3D,baseScale*focused.zoom)
+ const focusedSensor=projectWorldToViewBox([0,0,40],focused.target,basis3D,baseScale*focused.zoom)
+ expect(focusedL1[0]).toBeGreaterThan(50);expect(focusedL1[0]).toBeLessThan(750)
+ expect(focusedSensor[0]).toBeGreaterThan(50);expect(focusedSensor[0]).toBeLessThan(750)
+
+ const farScene={
+  schema:'opensci.optical_simulation_scene',
+  schema_version:'3.0',
+  elements:[farSrc,lens1,lens2],
+  observation_planes:[sensor],
+  beam_paths:[{path_id:'SRC#0',chief_ray:{points_mm:rays[0]},pupil_rays:[]}]
+ }
+ const enLayout=renderLocalized(createElement(OpticalLayout,{report:{science:{'optical_scene.json':farScene}},onSelect:()=>{}}))
+ expect(enLayout).toContain('Focus optics')
+ expect(enLayout).toContain('wheel zoom')
+ const zhLayout=renderToStaticMarkup(createElement(I18nProvider,{initialLocale:'zh-CN',children:createElement(OpticalLayout,{report:{science:{'optical_scene.json':farScene}},onSelect:()=>{}})}))
+ expect(zhLayout).toContain('聚焦光组')
+ expect(zhLayout).toContain('滚轮缩放')
 })
 
 function renderLocalized(children: ReactNode) { return renderToStaticMarkup(createElement(I18nProvider, { initialLocale: 'en', children })) }

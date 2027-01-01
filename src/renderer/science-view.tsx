@@ -156,12 +156,291 @@ export function outlinePoints(e: Data): number[][] | null {
   if (e?.observation_id !== undefined) return observationOutline(e)
   return elementOutlines(e)[0]?.points ?? null
 }
+export type LayoutDragMode = 'orbit' | 'pan'
+export interface CameraBasis {
+  right: [number, number, number]
+  up: [number, number, number]
+  forward: [number, number, number]
+}
+const DEFAULT_ORBIT: [number, number] = [0.5, 0.4]
+const MIN_LAYOUT_ZOOM = 0.1
+const DRAG_CAPTURE_THRESHOLD_PX = 3
+
+function dot3(a: readonly number[], b: readonly number[]): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 export function dragPanDelta(dx:number,dy:number,width:number,height:number):[number,number] {
  const w=Number.isFinite(width)&&width>0?width:1,h=Number.isFinite(height)&&height>0?height:1
  return [Number.isFinite(dx)?dx*800/w:0,Number.isFinite(dy)?dy*300/h:0]
 }
+export function viewBoxDragDelta(dx: number, dy: number, width: number, height: number): [number, number] {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return [0, 0]
+  if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+    const meetScale = Math.min(width / 800, height / 300)
+    if (meetScale > 0) return [dx / meetScale, dy / meetScale]
+  }
+  return dragPanDelta(dx, dy, width, height)
+}
+export function clientToViewBoxPoint(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+): [number, number] {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY) || !(rect.width > 0) || !(rect.height > 0)) return [400, 150]
+  const scale = Math.min(rect.width / 800, rect.height / 300)
+  if (!(scale > 0)) return [400, 150]
+  const offsetX = (rect.width - 800 * scale) / 2
+  const offsetY = (rect.height - 300 * scale) / 2
+  const vx = (clientX - rect.left - offsetX) / scale
+  const vy = (clientY - rect.top - offsetY) / scale
+  return [Math.max(0, Math.min(800, vx)), Math.max(0, Math.min(300, vy))]
+}
 export function projectPoint(p:number[],plane:string,orbit=[.5,.4]):number[] {
  return plane!=='3D'?p:[Math.cos(orbit[0])*p[0]-Math.sin(orbit[0])*p[2],Math.sin(orbit[1])*(Math.sin(orbit[0])*p[0]+Math.cos(orbit[0])*p[2])+Math.cos(orbit[1])*p[1],0]
+}
+export function cameraBasis(plane: string, orbit: readonly number[] = DEFAULT_ORBIT): CameraBasis {
+  if (plane === 'XY') return { right: [1, 0, 0], up: [0, 1, 0], forward: [0, 0, 1] }
+  if (plane === 'XZ') return { right: [1, 0, 0], up: [0, 0, 1], forward: [0, -1, 0] }
+  const c0 = Math.cos(orbit[0]), s0 = Math.sin(orbit[0]), c1 = Math.cos(orbit[1]), s1 = Math.sin(orbit[1])
+  return {
+    right: [c0, 0, -s0],
+    up: [s1 * s0, c1, s1 * c0],
+    forward: [c1 * s0, -s1, c1 * c0],
+  }
+}
+export function maxZoomForBaseScale(baseScale: number): number {
+  const s = Number.isFinite(baseScale) && baseScale > 0 ? baseScale : 1
+  return Math.max(64, Math.min(1e6, Math.ceil(200 / Math.max(s, 1e-6))))
+}
+export function defaultSceneFraming(worldPoints: number[][], plane: string): { defaultTarget: [number, number, number]; baseScale: number } {
+  if (!worldPoints.length) return { defaultTarget: [0, 0, 0], baseScale: 1 }
+  if (plane !== '3D') {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity
+    for (const p of worldPoints) {
+      if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0]
+      if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1]
+      if (p[2] < minZ) minZ = p[2]; if (p[2] > maxZ) maxZ = p[2]
+    }
+    const spanU = maxX - minX, spanV = plane === 'XZ' ? maxZ - minZ : maxY - minY
+    return {
+      defaultTarget: [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2],
+      baseScale: Math.min(700 / Math.max(spanU, 1), 220 / Math.max(spanV, 25)),
+    }
+  }
+  const refBasis = cameraBasis('3D', DEFAULT_ORBIT)
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity, minW = Infinity, maxW = -Infinity
+  for (const p of worldPoints) {
+    const u = dot3(refBasis.right, p), v = dot3(refBasis.up, p), w = dot3(refBasis.forward, p)
+    if (u < minU) minU = u; if (u > maxU) maxU = u
+    if (v < minV) minV = v; if (v > maxV) maxV = v
+    if (w < minW) minW = w; if (w > maxW) maxW = w
+  }
+  const midU = (minU + maxU) / 2, midV = (minV + maxV) / 2, midW = (minW + maxW) / 2
+  return {
+    defaultTarget: [
+      midU * refBasis.right[0] + midV * refBasis.up[0] + midW * refBasis.forward[0],
+      midU * refBasis.right[1] + midV * refBasis.up[1] + midW * refBasis.forward[1],
+      midU * refBasis.right[2] + midV * refBasis.up[2] + midW * refBasis.forward[2],
+    ],
+    baseScale: Math.min(700 / Math.max(maxU - minU, 1), 220 / Math.max(maxV - minV, 25)),
+  }
+}
+export function projectWorldToViewBox(p: readonly number[], target: readonly number[], basis: CameraBasis, effectiveScale: number): [number, number] {
+  const dx = p[0] - target[0], dy = p[1] - target[1], dz = p[2] - target[2]
+  const u = basis.right[0] * dx + basis.right[1] * dy + basis.right[2] * dz
+  const v = basis.up[0] * dx + basis.up[1] * dy + basis.up[2] * dz
+  return [400 + u * effectiveScale, 150 - v * effectiveScale]
+}
+export function panCameraTarget(
+  target: readonly number[],
+  basis: CameraBasis,
+  effectiveScale: number,
+  deltaVb: readonly [number, number],
+): [number, number, number] {
+  if (!(effectiveScale > 0) || !Number.isFinite(deltaVb[0]) || !Number.isFinite(deltaVb[1])) return [target[0], target[1], target[2]]
+  const du = -deltaVb[0] / effectiveScale, dv = deltaVb[1] / effectiveScale
+  return [
+    target[0] + basis.right[0] * du + basis.up[0] * dv,
+    target[1] + basis.right[1] * du + basis.up[1] * dv,
+    target[2] + basis.right[2] * du + basis.up[2] * dv,
+  ]
+}
+export function zoomCameraTarget(
+  target: readonly number[],
+  zoom: number,
+  nextZoomRaw: number,
+  baseScale: number,
+  basis: CameraBasis,
+  anchorVb: readonly [number, number] = [400, 150],
+): { target: [number, number, number]; zoom: number } {
+  const maxZoom = maxZoomForBaseScale(baseScale)
+  const clampedZoom = Math.max(MIN_LAYOUT_ZOOM, Math.min(maxZoom, nextZoomRaw))
+  const effectiveScale = baseScale * zoom
+  const k = clampedZoom / zoom
+  if (!(effectiveScale > 0) || !Number.isFinite(k) || Math.abs(k - 1) <= 1e-12) {
+    return { target: [target[0], target[1], target[2]], zoom: clampedZoom }
+  }
+  const factor = 1 - 1 / k
+  const du = factor * (anchorVb[0] - 400) / effectiveScale
+  const dv = -factor * (anchorVb[1] - 150) / effectiveScale
+  return {
+    zoom: clampedZoom,
+    target: [
+      target[0] + basis.right[0] * du + basis.up[0] * dv,
+      target[1] + basis.right[1] * du + basis.up[1] * dv,
+      target[2] + basis.right[2] * du + basis.up[2] * dv,
+    ],
+  }
+}
+export function framePointsView(
+  points3D: number[][],
+  plane: string,
+  orbit: readonly number[],
+  baseScale: number,
+  minVerticalSpanMm = 25,
+): { target: [number, number, number]; zoom: number } {
+  if (!points3D.length) return { target: [0, 0, 0], zoom: 1 }
+  const basis = cameraBasis(plane, orbit)
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity, minW = Infinity, maxW = -Infinity
+  for (const p of points3D) {
+    const u = dot3(basis.right, p), v = dot3(basis.up, p), w = dot3(basis.forward, p)
+    if (u < minU) minU = u; if (u > maxU) maxU = u
+    if (v < minV) minV = v; if (v > maxV) maxV = v
+    if (w < minW) minW = w; if (w > maxW) maxW = w
+  }
+  const midU = (minU + maxU) / 2, midV = (minV + maxV) / 2, midW = (minW + maxW) / 2
+  const desiredScale = Math.min(700 / Math.max(maxU - minU, 1), 220 / Math.max(maxV - minV, minVerticalSpanMm))
+  const maxZoom = maxZoomForBaseScale(baseScale)
+  return {
+    target: [
+      midU * basis.right[0] + midV * basis.up[0] + midW * basis.forward[0],
+      midU * basis.right[1] + midV * basis.up[1] + midW * basis.forward[1],
+      midU * basis.right[2] + midV * basis.up[2] + midW * basis.forward[2],
+    ],
+    zoom: Math.max(MIN_LAYOUT_ZOOM, Math.min(maxZoom, desiredScale / Math.max(baseScale, 1e-9))),
+  }
+}
+export function isSourceElement(e: Data): boolean {
+  if (!record(e) || e.observation_id !== undefined) return false
+  if (String(e.optical_role ?? '').toLowerCase() === 'source') return true
+  if (String(e.geometry?.model_kind ?? '').toUpperCase() === 'SOURCE') return true
+  return Number.isFinite(e.geometry?.emitter_radius_mm) && e.geometry.emitter_radius_mm > 0
+}
+export function opticsFocusPoints(elementShapes: { e: Data; parts: ElementShapePart[] }[]): number[][] {
+  const valid = elementShapes.filter(({ e }) => vector(e?.pose?.position_mm, 3))
+  const nonSource = valid.filter(({ e }) => !isSourceElement(e))
+  const chosen = nonSource.length > 0 ? nonSource : valid
+  return chosen.flatMap(({ e, parts }) => parts.length ? parts.flatMap(part => part.points) : [e.pose.position_mm])
+}
+export function elementPivotPoints(elementShapes: { e: Data; parts: ElementShapePart[] }[]): number[][] {
+  const out: number[][] = []
+  for (const { e, parts } of elementShapes) {
+    if (vector(e?.pose?.position_mm, 3)) out.push(e.pose.position_mm)
+    for (const part of parts) {
+      if (!part.points.length) continue
+      let sx = 0, sy = 0, sz = 0, n = 0
+      const limit = part.points.length > 2 &&
+        Math.hypot(
+          part.points[0][0] - part.points[part.points.length - 1][0],
+          part.points[0][1] - part.points[part.points.length - 1][1],
+          part.points[0][2] - part.points[part.points.length - 1][2],
+        ) <= 1e-6
+        ? part.points.length - 1
+        : part.points.length
+      for (let i = 0; i < limit; i++) {
+        const pt = part.points[i]
+        sx += pt[0]; sy += pt[1]; sz += pt[2]; n++
+      }
+      if (n > 0) out.push([sx / n, sy / n, sz / n])
+      for (const pt of part.points) out.push(pt)
+    }
+  }
+  return out
+}
+export function alignOrbitTargetDepth(
+  target: readonly number[],
+  basis: CameraBasis,
+  effectiveScale: number,
+  elementPoints3D: number[][],
+  rayPolylines3D: number[][][],
+): [number, number, number] {
+  if (!(effectiveScale > 0)) return [target[0], target[1], target[2]]
+  const inViewport = (sx: number, sy: number) => sx >= -20 && sx <= 820 && sy >= -20 && sy <= 320
+  const candidates: { d: number; depth: number }[] = []
+  for (const p of elementPoints3D) {
+    const [sx, sy] = projectWorldToViewBox(p, target, basis, effectiveScale)
+    if (!inViewport(sx, sy)) continue
+    candidates.push({ d: Math.hypot(sx - 400, sy - 150), depth: dot3(basis.forward, p) })
+  }
+  if (candidates.length > 0) {
+    let dMin = Infinity
+    for (const c of candidates) if (c.d < dMin) dMin = c.d
+    const cutoff = dMin + 45
+    let sumW = 0, sumDepth = 0
+    for (const c of candidates) {
+      if (c.d <= cutoff) {
+        const w = 1 / (c.d * c.d + 9)
+        sumW += w
+        sumDepth += w * c.depth
+      }
+    }
+    if (sumW > 0) {
+      const alpha = sumDepth / sumW - dot3(basis.forward, target)
+      return [
+        target[0] + basis.forward[0] * alpha,
+        target[1] + basis.forward[1] * alpha,
+        target[2] + basis.forward[2] * alpha,
+      ]
+    }
+  }
+  const rayCandidates: { d: number; depth: number }[] = []
+  for (const pts of rayPolylines3D) {
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i], b = pts[i + 1]
+      const [ax, ay] = projectWorldToViewBox(a, target, basis, effectiveScale)
+      const [bx, by] = projectWorldToViewBox(b, target, basis, effectiveScale)
+      const abx = bx - ax, aby = by - ay, len2 = abx * abx + aby * aby
+      const t = len2 > 1e-9 ? Math.max(0, Math.min(1, ((400 - ax) * abx + (150 - ay) * aby) / len2)) : 0
+      const px = ax + t * abx, py = ay + t * aby
+      if (!inViewport(px, py)) continue
+      const q = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])]
+      rayCandidates.push({ d: Math.hypot(px - 400, py - 150), depth: dot3(basis.forward, q) })
+    }
+  }
+  if (rayCandidates.length > 0) {
+    let dMin = Infinity
+    for (const c of rayCandidates) if (c.d < dMin) dMin = c.d
+    const cutoff = dMin + 60
+    let sumW = 0, sumDepth = 0
+    for (const c of rayCandidates) {
+      if (c.d <= cutoff) {
+        const w = 1 / (c.d * c.d + 256)
+        sumW += w
+        sumDepth += w * c.depth
+      }
+    }
+    if (sumW > 0) {
+      const alpha = sumDepth / sumW - dot3(basis.forward, target)
+      return [
+        target[0] + basis.forward[0] * alpha,
+        target[1] + basis.forward[1] * alpha,
+        target[2] + basis.forward[2] * alpha,
+      ]
+    }
+  }
+  return [target[0], target[1], target[2]]
+}
+export function resolveLayoutDragAction(
+  plane: string,
+  dragMode: LayoutDragMode,
+  button: number,
+  shiftKey: boolean,
+): LayoutDragMode | null {
+  if (button === 1 || button === 2) return 'pan'
+  if (button !== 0) return null
+  if (plane !== '3D') return 'pan'
+  return shiftKey ? 'pan' : dragMode
 }
 export function resolveSelection(scene:Data|undefined,monitor:string,path:string,crossing:number) {
  if(!validScene(scene))scene=undefined
@@ -173,30 +452,291 @@ export function resolveSelection(scene:Data|undefined,monitor:string,path:string
 export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }: { report: Data | null; onSelect: (id: string) => void; defaultShowEnvelope?: boolean }) {
  const { t } = useI18n()
 
-  const [plane,setPlane] = useState('XY'), [zoom,setZoom] = useState(1), [pan,setPan] = useState([0,0]), [orbit,setOrbit] = useState([.5,.4]), [runConfig,setRunConfig] = useState(''), [showEnvelope,setShowEnvelope] = useState(defaultShowEnvelope)
+  const [plane, setPlane] = useState('XY')
+  const [view, setView] = useState<{ zoom: number; target: [number, number, number] | null }>({ zoom: 1, target: null })
+  const [orbit, setOrbit] = useState<[number, number]>(DEFAULT_ORBIT)
+  const [dragMode, setDragMode] = useState<LayoutDragMode>('orbit')
+  const [runConfig, setRunConfig] = useState('')
+  const [showEnvelope, setShowEnvelope] = useState(defaultShowEnvelope)
+  const { zoom, target } = view
+
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const dragRef = useRef<{
+    pointerId: number
+    action: LayoutDragMode
+    startX: number
+    startY: number
+    lastX: number
+    lastY: number
+    captured: boolean
+    depthAligned: boolean
+    removeSelectGuard?: () => void
+  } | null>(null)
+  const suppressClickRef = useRef(false)
+  const wheelHandlerRef = useRef<(ev: WheelEvent) => void>(() => {})
+
+  const cleanupDrag = (svg?: SVGSVGElement | null) => {
+    const active = dragRef.current
+    if (active) {
+      active.removeSelectGuard?.()
+      if (svg && active.captured) {
+        try {
+          if (svg.hasPointerCapture(active.pointerId)) svg.releasePointerCapture(active.pointerId)
+        } catch {}
+      }
+      dragRef.current = null
+    }
+    if (svg) delete svg.dataset.dragging
+  }
+
+  useEffect(() => () => cleanupDrag(svgRef.current), [])
+
+  useEffect(() => {
+    if (!report) {
+      setView({ zoom: 1, target: null })
+      setOrbit(DEFAULT_ORBIT)
+    }
+  }, [report])
+
   const runConfigs: string[] = Array.isArray(report?.runConfigurations) ? report.runConfigurations : []
   const selectedRunConfig = runConfigs.includes(runConfig) ? runConfig : (report?.activeConfiguration ?? runConfigs[0] ?? '')
   const activeScience = (selectedRunConfig && report?.configurationScience?.[selectedRunConfig]) || report?.science
   const scene = activeScience?.['optical_scene.json']
-  if (!scene || scene.schema !== 'opensci.optical_simulation_scene' || scene.schema_version !== '3.0' || !validScene(scene)) return <p className="source-note">{t('layout.noScene')} {report?.scienceErrors?.join(' ')}</p>
-  const axis = plane === 'XZ' ? 2 : 1, nativeLines = sceneLines(scene)
-  const project = (p:number[]) => projectPoint(p,plane,orbit)
-  const lines = nativeLines.map(l=>({...l,points:l.points.map(project)}))
-  const elements = [...(scene.elements ?? []),...(scene.observation_planes ?? [])].slice(0,512)
-  const envelopeAvailable = elements.some(e => hasUnitEnvelope(e, plane, orbit))
+  const hasValidScene = Boolean(scene && scene.schema === 'opensci.optical_simulation_scene' && scene.schema_version === '3.0' && validScene(scene))
+
+  const nativeLines = hasValidScene ? sceneLines(scene) : []
+  const elements = hasValidScene ? [...(scene.elements ?? []), ...(scene.observation_planes ?? [])].slice(0, 512) : []
+  const envelopeAvailable = hasValidScene && elements.some(e => hasUnitEnvelope(e, plane, orbit))
   const activeEnvelope = showEnvelope && envelopeAvailable
   const labels = { observation: t('layout.observation'), envelope: t('layout.unitEnvelope') }
-  const elementShapes = elements.map(e => ({ e, parts: elementOutlines(e, plane, orbit, activeEnvelope, labels) }))
-  const points = lines.flatMap(l => l.points).concat(elementShapes.flatMap(({ e, parts }) => parts.length ? parts.flatMap(part => part.points) : [e.pose.position_mm]).map(project))
-  if (!points.length) return <p>{t('layout.noGeometry')} </p>
-  const xs = points.map(p=>p[0]), ys=points.map(p=>p[axis]), minX=Math.min(...xs), maxX=Math.max(...xs), minY=Math.min(...ys), maxY=Math.max(...ys)
-  const scale = Math.min(700/Math.max(maxX-minX,1),220/Math.max(maxY-minY,25)), cx=(minX+maxX)/2, cy=(minY+maxY)/2
-  const screenProjected = (p: number[]) => [400+(p[0]-cx)*scale,150-(p[axis]-cy)*scale]
-  const screen = (p:number[]) => screenProjected(project(p))
-  return <><div className="plot-controls">{runConfigs.length>0&&<label>{t('science.runConfiguration')} <select aria-label={t('science.runConfiguration')} value={selectedRunConfig} onChange={e=>setRunConfig(e.target.value)}>{runConfigs.map(id=><option key={id} value={id}>{id}</option>)}</select></label>}<select aria-label={t('layout.projection')} value={plane} onChange={e=>setPlane(e.target.value)}><option>XY</option><option>XZ</option><option>3D</option></select><button onClick={()=>setZoom(Math.min(32,zoom*1.5))}>{t('layout.zoomIn')} </button><button onClick={()=>setZoom(Math.max(.2,zoom/1.5))}>{t('layout.zoomOut')} </button><button onClick={()=>{setZoom(1);setPan([0,0])}}>{t('layout.fit')} </button><label className="plot-toggle"><input type="checkbox" checked={activeEnvelope} disabled={!envelopeAvailable} onChange={e=>setShowEnvelope(e.target.checked)}/>{t('layout.showEnvelope')}</label></div><svg className="optics-svg" viewBox="0 0 800 300" aria-label={t('layout.label', { plane })} onPointerDown={e=>{const svg=e.currentTarget;if(e.button!==0)return;try{svg.setPointerCapture(e.pointerId);svg.dataset.last=`${e.clientX},${e.clientY}`}catch{delete svg.dataset.last}}} onPointerMove={e=>{const svg=e.currentTarget;if(!svg.hasPointerCapture(e.pointerId))return;const last=(svg.dataset.last??`${e.clientX},${e.clientY}`).split(',').map(Number);const dx=e.clientX-last[0],dy=e.clientY-last[1];if(plane==='3D')setOrbit(o=>[o[0]+dx*.01,o[1]+dy*.01]);else{const delta=dragPanDelta(dx,dy,svg.clientWidth,svg.clientHeight);setPan(p=>[p[0]+delta[0],p[1]+delta[1]])}svg.dataset.last=`${e.clientX},${e.clientY}`}} onPointerUp={e=>{const svg=e.currentTarget;delete svg.dataset.last;try{if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId)}catch{}}} onPointerCancel={e=>{const svg=e.currentTarget;delete svg.dataset.last;try{if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId)}catch{}}} onLostPointerCapture={e=>{delete e.currentTarget.dataset.last}}>
-    <g transform={`translate(${400+pan[0]} ${150+pan[1]}) scale(${zoom}) translate(-400 -150)`}>{lines.map(l=><polyline key={l.id} className={`ray-${l.kind}`} points={l.points.map(p=>screenProjected(p).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke"><title>{t('layout.points', { id: l.id })}</title></polyline>)}
-    {elementShapes.map(({e,parts},i)=>{const p=e.pose?.position_mm,q=e.pose?.quaternion_wxyz;if(!p||!q)return null;const [x,y]=screen(p);return <g key={i} onClick={()=>onSelect(e.element_id ?? e.observation_id)} className="layout-element"><title>{`${e.label ?? e.element_id ?? e.observation_id ?? ''} · ${e.geometry?.basis ?? t('layout.observation')}`}</title>{parts.length ? parts.map(part=><polyline key={part.id} className={part.kind==='envelope'?'optic-envelope':'optic-outline'} points={part.points.map(v=>screen(v).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke"><title>{part.title}</title></polyline>) : <circle cx={x} cy={y} r={3}/>}<text x={x+4} y={y-18} fontSize={12/zoom}>{e.element_id ?? e.observation_id}{!parts.length?t('layout.placeholder'):''}</text></g>})}</g>
-    <text x="10" y="288">{t(plane === '3D' ? 'layout.orbitHelp' : 'layout.panHelp', { plane })}</text></svg><p className="source-note">{t('layout.note')} </p></>
+  const elementShapes = hasValidScene ? elements.map(e => ({ e, parts: elementOutlines(e, plane, orbit, activeEnvelope, labels) })) : []
+  const elementWorldPoints = elementShapes.flatMap(({ e, parts }) => parts.length ? parts.flatMap(part => part.points) : (vector(e?.pose?.position_mm, 3) ? [e.pose.position_mm] : []))
+  const pivotCandidates = hasValidScene ? elementPivotPoints(elementShapes) : []
+  const worldPoints = nativeLines.flatMap(l => l.points).concat(elementWorldPoints)
+  const hasSvg = hasValidScene && worldPoints.length > 0
+
+  const { defaultTarget, baseScale } = hasSvg ? defaultSceneFraming(worldPoints, plane) : { defaultTarget: [0, 0, 0] as [number, number, number], baseScale: 1 }
+  const maxZoom = maxZoomForBaseScale(baseScale)
+  const basis = cameraBasis(plane, orbit)
+  const activeTarget = target ?? defaultTarget
+  const effectiveScale = baseScale * zoom
+
+  wheelHandlerRef.current = (ev: WheelEvent) => {
+    const svg = svgRef.current
+    if (!svg || !hasSvg) return
+    ev.preventDefault()
+    const rect = svg.getBoundingClientRect()
+    const anchor = clientToViewBoxPoint(ev.clientX, ev.clientY, rect)
+    const step = ev.deltaMode === 1 ? ev.deltaY * 24 : ev.deltaMode === 2 ? ev.deltaY * 240 : ev.deltaY
+    const clampedStep = Math.max(-240, Math.min(240, step))
+    const factor = Math.exp(-clampedStep * 0.0025)
+    if (!Number.isFinite(factor) || Math.abs(factor - 1) <= 1e-6) return
+    setView(prev => {
+      const curTarget = prev.target ?? defaultTarget
+      const next = zoomCameraTarget(curTarget, prev.zoom, prev.zoom * factor, baseScale, basis, anchor)
+      return { zoom: next.zoom, target: next.target }
+    })
+  }
+
+  useEffect(() => {
+    const svg = svgRef.current
+    if (!svg || !hasSvg) return
+    const onWheel = (ev: WheelEvent) => wheelHandlerRef.current(ev)
+    svg.addEventListener('wheel', onWheel, { passive: false })
+    return () => svg.removeEventListener('wheel', onWheel)
+  }, [hasSvg])
+
+  if (!hasValidScene) return <p className="source-note">{t('layout.noScene')} {report?.scienceErrors?.join(' ')}</p>
+  if (!worldPoints.length) return <p>{t('layout.noGeometry')} </p>
+
+  const screen = (p: readonly number[]) => projectWorldToViewBox(p, activeTarget, basis, effectiveScale)
+  const focusPoints = opticsFocusPoints(elementShapes)
+
+  const handlePlaneChange = (nextPlane: string) => {
+    if (nextPlane === plane) return
+    if (target !== null) {
+      const aligned = alignOrbitTargetDepth(activeTarget, basis, effectiveScale, pivotCandidates, nativeLines.map(l => l.points))
+      const nextFraming = defaultSceneFraming(worldPoints, nextPlane)
+      const nextMax = maxZoomForBaseScale(nextFraming.baseScale)
+      const preservedZoom = Math.max(MIN_LAYOUT_ZOOM, Math.min(nextMax, effectiveScale / Math.max(nextFraming.baseScale, 1e-9)))
+      setView({ target: aligned, zoom: preservedZoom })
+    }
+    setPlane(nextPlane)
+  }
+
+  const applyButtonZoom = (factor: number) => {
+    setView(prev => {
+      const curTarget = prev.target ?? defaultTarget
+      const next = zoomCameraTarget(curTarget, prev.zoom, prev.zoom * factor, baseScale, basis, [400, 150])
+      return {
+        zoom: next.zoom,
+        target: prev.target === null && Math.abs(next.zoom - 1) <= 1e-9 ? null : next.target,
+      }
+    })
+  }
+
+  const fitAll = () => {
+    if (plane !== '3D' || (Math.abs(orbit[0] - DEFAULT_ORBIT[0]) <= 1e-9 && Math.abs(orbit[1] - DEFAULT_ORBIT[1]) <= 1e-9)) {
+      setView({ zoom: 1, target: null })
+      return
+    }
+    const framed = framePointsView(worldPoints, plane, orbit, baseScale, 25)
+    setView({ target: framed.target, zoom: framed.zoom })
+  }
+
+  const focusOptics = () => {
+    const pts = focusPoints.length > 0 ? focusPoints : worldPoints
+    const framed = framePointsView(pts, plane, orbit, baseScale, 4)
+    setView({ target: framed.target, zoom: framed.zoom })
+  }
+
+  return (
+    <>
+      <div className="plot-controls">
+        {runConfigs.length > 0 && (
+          <label>{t('science.runConfiguration')}{' '}
+            <select aria-label={t('science.runConfiguration')} value={selectedRunConfig} onChange={e => setRunConfig(e.target.value)}>
+              {runConfigs.map(id => <option key={id} value={id}>{id}</option>)}
+            </select>
+          </label>
+        )}
+        <select aria-label={t('layout.projection')} value={plane} onChange={e => handlePlaneChange(e.target.value)}>
+          <option>XY</option><option>XZ</option><option>3D</option>
+        </select>
+        {plane === '3D' && (
+          <div className="plot-mode-group" role="group" aria-label={t('layout.dragMode')}>
+            <button type="button" aria-pressed={dragMode === 'orbit'} onClick={() => setDragMode('orbit')}>{t('layout.modeOrbit')}</button>
+            <button type="button" aria-pressed={dragMode === 'pan'} onClick={() => setDragMode('pan')}>{t('layout.modePan')}</button>
+          </div>
+        )}
+        <button type="button" disabled={zoom >= maxZoom} onClick={() => applyButtonZoom(1.5)}>{t('layout.zoomIn')} </button>
+        <button type="button" disabled={zoom <= MIN_LAYOUT_ZOOM} onClick={() => applyButtonZoom(1 / 1.5)}>{t('layout.zoomOut')} </button>
+        <button type="button" onClick={fitAll}>{t('layout.fit')} </button>
+        {focusPoints.length > 0 && (
+          <button type="button" title={t('layout.focusOpticsTitle')} onClick={focusOptics}>{t('layout.focusOptics')}</button>
+        )}
+        <label className="plot-toggle">
+          <input type="checkbox" checked={activeEnvelope} disabled={!envelopeAvailable} onChange={e => setShowEnvelope(e.target.checked)} />
+          {t('layout.showEnvelope')}
+        </label>
+      </div>
+      <svg
+        ref={svgRef}
+        className="optics-svg"
+        viewBox="0 0 800 300"
+        aria-label={t('layout.label', { plane })}
+        onContextMenu={e => e.preventDefault()}
+        onDragStart={e => e.preventDefault()}
+        onClickCapture={e => {
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false
+            e.stopPropagation()
+            e.preventDefault()
+          }
+        }}
+        onPointerDown={e => {
+          const action = resolveLayoutDragAction(plane, dragMode, e.button, e.shiftKey)
+          if (!action) return
+          e.preventDefault()
+          const svg = e.currentTarget
+          cleanupDrag(svg)
+          suppressClickRef.current = false
+          const preventSelect = (ev: Event) => ev.preventDefault()
+          window.addEventListener('selectstart', preventSelect)
+          let captured = false
+          if (e.button !== 0) {
+            try {
+              svg.setPointerCapture(e.pointerId)
+              captured = true
+              svg.dataset.dragging = 'true'
+            } catch {}
+          }
+          dragRef.current = {
+            pointerId: e.pointerId,
+            action,
+            startX: e.clientX,
+            startY: e.clientY,
+            lastX: e.clientX,
+            lastY: e.clientY,
+            captured,
+            depthAligned: false,
+            removeSelectGuard: () => window.removeEventListener('selectstart', preventSelect),
+          }
+        }}
+        onPointerMove={e => {
+          const drag = dragRef.current
+          if (!drag || drag.pointerId !== e.pointerId) return
+          const svg = e.currentTarget
+          if (!drag.captured) {
+            if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < DRAG_CAPTURE_THRESHOLD_PX) return
+            try {
+              svg.setPointerCapture(e.pointerId)
+            } catch {}
+            drag.captured = true
+            suppressClickRef.current = true
+            svg.dataset.dragging = 'true'
+            try { window.getSelection?.()?.removeAllRanges() } catch {}
+          }
+          e.preventDefault()
+          const dx = e.clientX - drag.lastX, dy = e.clientY - drag.lastY
+          drag.lastX = e.clientX
+          drag.lastY = e.clientY
+          const liveAction: LayoutDragMode = plane === '3D' && drag.action === 'orbit' && e.shiftKey ? 'pan' : drag.action
+          if (liveAction === 'orbit' && plane === '3D') {
+            if (!drag.depthAligned && target !== null) {
+              drag.depthAligned = true
+              setView(prev => {
+                const curTarget = prev.target ?? defaultTarget
+                const curScale = baseScale * prev.zoom
+                return {
+                  zoom: prev.zoom,
+                  target: alignOrbitTargetDepth(curTarget, basis, curScale, pivotCandidates, nativeLines.map(l => l.points)),
+                }
+              })
+            }
+            setOrbit(o => [o[0] + dx * 0.01, Math.max(-Math.PI / 2, Math.min(Math.PI / 2, o[1] + dy * 0.01))])
+          } else {
+            const delta = viewBoxDragDelta(dx, dy, svg.clientWidth, svg.clientHeight)
+            setView(prev => ({
+              zoom: prev.zoom,
+              target: panCameraTarget(prev.target ?? defaultTarget, basis, baseScale * prev.zoom, delta),
+            }))
+          }
+        }}
+        onPointerUp={e => cleanupDrag(e.currentTarget)}
+        onPointerCancel={e => cleanupDrag(e.currentTarget)}
+        onLostPointerCapture={e => cleanupDrag(e.currentTarget)}
+      >
+        <g>
+          {nativeLines.map(l => (
+            <polyline key={l.id} className={`ray-${l.kind}`} points={l.points.map(p => screen(p).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke">
+              <title>{t('layout.points', { id: l.id })}</title>
+            </polyline>
+          ))}
+          {elementShapes.map(({ e, parts }, i) => {
+            const p = e.pose?.position_mm, q = e.pose?.quaternion_wxyz
+            if (!p || !q) return null
+            const [x, y] = screen(p)
+            return (
+              <g key={i} onClick={() => onSelect(e.element_id ?? e.observation_id)} className="layout-element">
+                <title>{`${e.label ?? e.element_id ?? e.observation_id ?? ''} · ${e.geometry?.basis ?? t('layout.observation')}`}</title>
+                {parts.length ? parts.map(part => (
+                  <polyline key={part.id} className={part.kind === 'envelope' ? 'optic-envelope' : 'optic-outline'} points={part.points.map(v => screen(v).join(',')).join(' ')} fill="none" vectorEffect="non-scaling-stroke">
+                    <title>{part.title}</title>
+                  </polyline>
+                )) : <circle cx={x} cy={y} r={3} />}
+                <text x={x + 4} y={y - 18} fontSize={12}>{e.element_id ?? e.observation_id}{!parts.length ? t('layout.placeholder') : ''}</text>
+              </g>
+            )
+          })}
+        </g>
+        <text className="optics-hud-text" x="10" y="288">
+          {t(plane === '3D' ? (dragMode === 'pan' ? 'layout.orbitPanModeHelp' : 'layout.orbitHelp') : 'layout.panHelp', { plane })}
+        </text>
+      </svg>
+      <p className="source-note">{t('layout.note')} </p>
+    </>
+  )
 }
 export function flattenData(value: unknown, prefix='', rows: [string,string][]=[], nullText='Unknown / null'): [string,string][] {
   if(rows.length>=2500)return rows

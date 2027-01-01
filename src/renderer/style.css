@@ -38,10 +38,15 @@ td input { width: 85px; padding: 7px; color: inherit; background: transparent; b
 :root { --plot-positive: #e59132; --plot-negative: #65aaff; }
 [data-theme="light"] { --plot-positive: #9b4600; --plot-negative: #185aaf; }
 .plot-controls, .query-form { display:flex; gap:6px; flex-wrap:wrap; padding:8px; align-items:center; }
+.plot-controls { user-select:none; -webkit-user-select:none; }
+.plot-mode-group { display:inline-flex; gap:4px; align-items:center; }
+.plot-controls button[aria-pressed=true] { background:var(--accent-soft); border-color:var(--accent); color:var(--accent); font-weight:600; }
 .query-form label { display:flex; flex-direction:column; gap:4px; max-width:180px; font-size:11px; }
 .query-form input, .query-form select, .plot-controls select { color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:5px; min-width:60px; max-width:175px; }
-.optics-svg { width:100%; min-height:260px; max-height:62vh; background:var(--subtle); border:1px solid var(--line); border-radius:6px; touch-action:none; color:var(--text); }
-.optics-svg text { fill:currentColor; font-family:monospace; font-size:11px; }
+.optics-svg { width:100%; min-height:260px; max-height:62vh; background:var(--subtle); border:1px solid var(--line); border-radius:6px; touch-action:none; user-select:none; -webkit-user-select:none; cursor:grab; color:var(--text); }
+.optics-svg[data-dragging="true"] { cursor:grabbing; }
+.optics-svg text { fill:currentColor; font-family:monospace; font-size:11px; user-select:none; -webkit-user-select:none; }
+.optics-hud-text { pointer-events:none; }
 .ray-chief { stroke:var(--plot-positive); stroke-width:1.7; }
 .ray-pupil { stroke:var(--plot-negative); stroke-width:.8; stroke-dasharray:5 2; opacity:.7; }
 .optic-outline { stroke:currentColor; stroke-width:1.5; }
