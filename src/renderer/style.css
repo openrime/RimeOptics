@@ -221,5 +221,5 @@ button.chip.chip-active{background:var(--accent-soft);border-color:var(--accent)
 .updater-progress small{color:var(--muted);font-size:10px;font-family:Consolas,monospace}
 .updater-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .update-indicator{padding:2px 8px;font-size:10px;font-weight:600;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent);color:var(--accent);flex:none}
-.status-version-btn{padding:1px 5px;font-size:11px;color:inherit;background:transparent;border:1px solid transparent;border-radius:4px}
+.status-version-btn{padding:1px 5px;font-size:11px;color:inherit;background:transparent;border:1px solid transparent;border-radius:4px;flex:none}
 .status-version-btn:hover:not(:disabled){color:var(--text);background:var(--accent-soft);border-color:var(--line)}

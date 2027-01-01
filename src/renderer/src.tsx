@@ -669,12 +669,10 @@ export function WorkspaceApp() {
         <span className="status-message" role="status" aria-live="polite">{busy ? t('status.runningEllipsis') : notice ?? t('workspace.start')}</span>
         {notice && !busy && <button type="button" className="status-dismiss" aria-label={t('common.dismiss')} onClick={() => setNotice(null)}>×</button>}
         <UpdateIndicator />
-        <span className="status-end">
-          {t(theme === 'dark' ? 'app.darkName' : 'app.lightName')} ·{' '}
-          <button type="button" className="status-version-btn" onClick={() => desktopUpdater.setAboutOpen(true)}>
-            {updateState.currentVersion || '0.1.0'}
-          </button>
-        </span>
+        <button type="button" className="status-version-btn" onClick={() => desktopUpdater.setAboutOpen(true)}>
+          {updateState.currentVersion || '0.1.0'}
+        </button>
+        <span className="status-end">{t(theme === 'dark' ? 'app.darkName' : 'app.lightName')}</span>
       </footer>
     </div>
   )
