@@ -1,19 +1,28 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import http from 'node:http'
+import https from 'node:https'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  AgentProviderConfigStore,
   RimeOpticsLLMBackend,
   convertToAnthropicPayload,
+  createResilientElectronFetch,
+  isRetryableTransportError,
+  nodeOpenSSLFetch,
+  parseElectronProxyRules,
   sanitizeOpenAIMessages,
   type SecretCipher,
 } from './agent-backend'
-import { AgentService } from './agent-service'
-import { buildMutatingToolProposal, createOpticalTools } from './agent-tools'
+import { AGENT_MAX_ITERATIONS, AgentService } from './agent-service'
+import { buildMutatingToolProposal, createOpticalApprovalGate, createOpticalTools, normalizeAgentModelEdit } from './agent-tools'
+import { planModelEdit } from './model-editor'
 import { Engine, activeProcessCount, execute, terminateActiveProcesses, type ProcessControlOps } from './engine'
 import { OperationHistory } from './operation-history'
 import { ProjectStore } from './project-store'
@@ -952,5 +961,874 @@ describe('AgentDockPanel persisted live streaming state across tab remounts', ()
 
     expect(html).toContain('正在检索离线镜头库并生成扩束方案…')
     expect(html).toContain('search_lens_library')
+  })
+})
+
+describe('ERR_CONNECTION_CLOSED resilience, Node OpenSSL proxy fallback, 999 iterations, and ModelEdit normalization', { timeout: 60_000 }, () => {
+  it('retries mid-stream net::ERR_CONNECTION_CLOSED before content_delta (including truncated tool calls & empty EOF) and emits SSE headers', async () => {
+    const capturedHeaders: Record<string, string>[] = []
+    let openaiAttempts = 0
+    const retryReasons: string[] = []
+    const openaiBackend = new RimeOpticsLLMBackend(
+      async (_input, init) => {
+        openaiAttempts++
+        capturedHeaders.push((init?.headers ?? {}) as Record<string, string>)
+        const encoder = new TextEncoder()
+        if (openaiAttempts === 1) {
+          // 200 OK headers arrive, partial tool_calls JSON is read on pull #1, then net::ERR_CONNECTION_CLOSED hits on pull #2!
+          let pulls = 0
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              pulls++
+              if (pulls === 1) {
+                controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"inspect_project","arguments":"{\\"incomp"}}]}}]}\n'))
+                return
+              }
+              controller.error(new Error('net::ERR_CONNECTION_CLOSED'))
+            },
+          })
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        if (openaiAttempts === 2) {
+          // Premature clean EOF with only SSE keepalive comments and zero content/tool calls
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(': keepalive\n\n'))
+              controller.close()
+            },
+          })
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        // Third attempt succeeds cleanly
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"inspect_project","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n'))
+            controller.enqueue(encoder.encode('data: [DONE]\n'))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      },
+      { maxRetries: 3, retryBaseDelayMs: 5, onRetry: ev => retryReasons.push(ev.reason) },
+    )
+    const openaiCfg = openaiBackend.bindKind({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4.1',
+      provider: 'openai',
+      directMode: true,
+    }, 'openai_compatible')
+
+    const openaiChunks = []
+    for await (const chunk of openaiBackend.streamChat(openaiCfg, [{ role: 'user', content: 'inspect' }])) {
+      openaiChunks.push(chunk)
+    }
+    expect(openaiAttempts).toBe(3)
+    expect(retryReasons).toHaveLength(2)
+    expect(capturedHeaders[0]?.Accept).toBe('text/event-stream')
+    expect(capturedHeaders[0]?.['Cache-Control']).toBe('no-cache')
+    const tcChunk = openaiChunks.find(c => c.type === 'tool_calls_complete')
+    expect(tcChunk?.type).toBe('tool_calls_complete')
+    expect(openaiChunks.at(-1)?.type).toBe('done')
+
+    // Also verify Anthropic stream retries mid-stream ERR_CONNECTION_CLOSED before text_delta and normalizes exhausted error as retryable
+    let anthropicAttempts = 0
+    const antBackend = new RimeOpticsLLMBackend(
+      async () => {
+        anthropicAttempts++
+        const encoder = new TextEncoder()
+        if (anthropicAttempts === 1) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"inspect_project"}}\n\n'))
+              controller.error(new Error('net::ERR_CONNECTION_CLOSED'))
+            },
+          })
+          return new Response(stream, { status: 200 })
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Anthropic recovered"}}\n\n'))
+            controller.enqueue(encoder.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200 })
+      },
+      { maxRetries: 2, retryBaseDelayMs: 5 },
+    )
+    const antCfg = antBackend.bindKind({
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant',
+      model: 'claude-sonnet-4-20250514',
+      provider: 'anthropic',
+      directMode: true,
+    }, 'anthropic')
+    const antChunks = []
+    for await (const chunk of antBackend.streamChat(antCfg, [{ role: 'user', content: 'hi' }])) {
+      antChunks.push(chunk)
+    }
+    expect(anthropicAttempts).toBe(2)
+    expect(antChunks.some(c => c.type === 'content_delta' && c.delta === 'Anthropic recovered')).toBe(true)
+
+    expect(isRetryableTransportError(new Error('net::ERR_CONNECTION_CLOSED'))).toBe(true)
+    expect(isRetryableTransportError(new Error('net::ERR_HTTP2_PROTOCOL_ERROR'))).toBe(true)
+    expect(isRetryableTransportError(Object.assign(new Error('Aborted'), { name: 'AbortError' }))).toBe(false)
+    expect(isRetryableTransportError({ status: 401, message: 'Unauthorized' })).toBe(false)
+  })
+
+  it('falls back to Node OpenSSL transport (with PAC proxy parsing & origin caching) when primary Electron net.fetch hits ERR_CONNECTION_CLOSED', async () => {
+    expect(parseElectronProxyRules('PROXY 127.0.0.1:7890; DIRECT')).toEqual([
+      { kind: 'http_proxy', host: '127.0.0.1', port: 7890 },
+      { kind: 'direct' },
+    ])
+
+    // Spin up a real local HTTP SSE endpoint to test nodeOpenSSLFetch end-to-end
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `ok:${body.length}` }, finish_reason: 'stop' }] })}\n`)
+        res.end('data: [DONE]\n')
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address() as { port: number }
+    try {
+      let primaryCalls = 0
+      const resilientFetch = createResilientElectronFetch({
+        primaryFetch: async () => {
+          primaryCalls++
+          throw new TypeError('net::ERR_CONNECTION_CLOSED')
+        },
+        resolveProxy: async () => 'DIRECT',
+        originCacheTtlMs: 60_000,
+      })
+
+      const url = `http://127.0.0.1:${addr.port}/v1/chat/completions`
+      const r1 = await resilientFetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: '{"hello":"world"}',
+      })
+      expect(r1.status).toBe(200)
+      expect(await r1.text()).toContain('ok:17')
+      expect(primaryCalls).toBe(1)
+
+      // Second call to the same origin uses cached Node transport directly without wasting another 5s BoringSSL failure!
+      const r2 = await resilientFetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      expect(r2.status).toBe(200)
+      expect(await r2.text()).toContain('ok:2')
+      expect(primaryCalls).toBe(1)
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('supports async SecretCipher (Electron 45 safeStorage.*Async) without dropping stored API keys', async () => {
+    const dir = await makeTempDir()
+    const cfgFile = join(dir, 'async-providers.json')
+    const asyncCipher: SecretCipher = {
+      isAvailable: async () => true,
+      encrypt: async plain => Buffer.from(`async:${plain}`, 'utf8').toString('base64'),
+      decrypt: async b64 => {
+        const raw = Buffer.from(b64, 'base64').toString('utf8')
+        if (!raw.startsWith('async:')) throw new Error('Bad async cipher')
+        return raw.slice(6)
+      },
+    }
+    const store1 = new AgentProviderConfigStore(cfgFile, asyncCipher)
+    const view = await store1.update({
+      provider: 'openai_compatible',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'gpt-4.1',
+      apiKey: 'sk-async-key-9999',
+    })
+    expect(view.encryptionAvailable).toBe(true)
+    expect(view.hasApiKey).toBe(true)
+
+    const store2 = new AgentProviderConfigStore(cfgFile, asyncCipher)
+    const resolved = await store2.resolveRuntimeLLMConfig()
+    expect(resolved.llmConfig.apiKey).toBe('sk-async-key-9999')
+  })
+
+  it('configures AGENT_MAX_ITERATIONS=999 (allowing >25 tool iterations), auto-recovers post-content mid-stream ERR_CONNECTION_CLOSED, and exposes one-click resume if exhausted', async () => {
+    expect(AGENT_MAX_ITERATIONS).toBe(999)
+    expect(Number.isSafeInteger(AGENT_MAX_ITERATIONS)).toBe(true)
+
+    const dir = await makeTempDir()
+    // Run the 28-iteration + mid-stream recovery check against workbench in-memory stores so CI doesn't spend >30s on 200+ NTFS atomic renames
+    const workbenchStore = new ProjectStore()
+
+    let turn = 0
+    const totalToolTurns = 28 // exceeds the previous 25-iteration limit!
+    const progressMessages: string[] = []
+    let midStreamDropInjected = false
+    const mockFetch = async () => {
+      turn++
+      const encoder = new TextEncoder()
+      // On turn 3, yield a real content_delta on pull #1 AND THEN crash mid-stream on pull #2 with net::ERR_CONNECTION_CLOSED!
+      if (turn === 3 && !midStreamDropInjected) {
+        midStreamDropInjected = true
+        let pullCount = 0
+        const brokenStream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pullCount++
+            if (pullCount === 1) {
+              controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Partial analysis before drop..."}}]}\n'))
+              return
+            }
+            controller.error(new Error('net::ERR_CONNECTION_CLOSED'))
+          },
+        })
+        return new Response(brokenStream, { status: 200 })
+      }
+      const effectiveStep = midStreamDropInjected ? turn - 1 : turn
+      if (effectiveStep <= totalToolTurns) {
+        const payload = JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: `call_iter_${effectiveStep}`,
+                type: 'function',
+                function: { name: 'inspect_project', arguments: '{}' },
+              }],
+            },
+            finish_reason: 'tool_calls',
+          }],
+        })
+        const okStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${payload}\n`))
+            controller.enqueue(encoder.encode('data: [DONE]\n'))
+            controller.close()
+          },
+        })
+        return new Response(okStream, { status: 200 })
+      }
+      const finalStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Completed 28 iterations after auto-recovery!"},"finish_reason":"stop"}]}\n'))
+          controller.enqueue(encoder.encode('data: [DONE]\n'))
+          controller.close()
+        },
+      })
+      return new Response(finalStream, { status: 200 })
+    }
+
+    let busy = false
+    const svc = new AgentService({
+      workspace: {
+        store: workbenchStore,
+        engine: { activeEnvironment: async () => ({ envId: 'env-999' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: mockFetch,
+      llmBackendOptions: { maxRetries: 1, retryBaseDelayMs: 5 },
+      maxMidStreamRecoveries: 2,
+      midStreamRecoveryDelayMs: 10,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => { if (busy) return false; busy = true; return true },
+      releaseBusy: () => { busy = false },
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: text => progressMessages.push(text),
+    })
+
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    const completed = (await svc.handle({ kind: 'send', message: '连续多轮检查项目' })) as any
+    expect(completed.state).toBe('settled')
+    expect(completed.items.some((i: any) => i.kind === 'assistant' && i.content.includes('Completed 28 iterations after auto-recovery!'))).toBe(true)
+    expect(progressMessages.some(m => m.includes('自动恢复'))).toBe(true)
+    svc.dispose()
+
+    // Also verify exhausted transport failure on a persisted project exposes resumableRunId for one-click Resume once network returns
+    const projPath = join(dir, 'long-run.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+    let allowSuccess = false
+    const outageSvc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-999' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        if (!allowSuccess) throw new Error('net::ERR_CONNECTION_CLOSED')
+        const encoder = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Resumed after outage!"},"finish_reason":"stop"}]}\n'))
+            controller.enqueue(encoder.encode('data: [DONE]\n'))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200 })
+      },
+      llmBackendOptions: { maxRetries: 0, retryBaseDelayMs: 1 },
+      maxMidStreamRecoveries: 0,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => { if (busy) return false; busy = true; return true },
+      releaseBusy: () => { busy = false },
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await outageSvc.handle({ kind: 'newSession' })
+    const failedView = (await outageSvc.handle({ kind: 'send', message: '分析光路' })) as any
+    expect(failedView.state).toBe('settled')
+    expect(failedView.resumableRunId).toBeTruthy()
+
+    allowSuccess = true
+    const resumedView = (await outageSvc.handle({ kind: 'resume', runId: failedView.resumableRunId })) as any
+    expect(resumedView.state).toBe('settled')
+    expect(resumedView.items.some((i: any) => i.kind === 'assistant' && i.content.includes('Resumed after outage!'))).toBe(true)
+    outageSvc.dispose()
+  })
+
+  it('normalizes common LLM ModelEdit shape slips without weakening shared-model safety, and reports expected fields on invalid intents', () => {
+    const doc = {
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      system_aperture: { kind: 'entrance_pupil_diameter', value: 10, primary_wavelength_nm: 587.56 },
+      components: [
+        { instance_id: 'L1', optical_model_id: 'M_SINGLE', nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] } },
+        { instance_id: 'L2A', optical_model_id: 'M_SHARED', nominal_pose: { position_mm: [0, 0, 10], quaternion_wxyz: [1, 0, 0, 0] } },
+        { instance_id: 'L2B', optical_model_id: 'M_SHARED', nominal_pose: { position_mm: [0, 0, 20], quaternion_wxyz: [1, 0, 0, 0] } },
+      ],
+      optical_models: [
+        {
+          model_id: 'M_SINGLE',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', vertex_z_mm: '0', radius_mm: '25', clear_radius_mm: '5' },
+              { surface_id: 'S2', vertex_z_mm: '3', radius_mm: '-25', clear_radius_mm: '5' },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+        {
+          model_id: 'M_SHARED',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [{ surface_id: 'S1', vertex_z_mm: '0', radius_mm: '30', clear_radius_mm: '5' }],
+            media: [],
+          },
+        },
+      ],
+      model_materials: [{ material_id: 'N-BK7' }],
+      observations: [
+        { observation_id: 'sensor', pose: { position_mm: [0, 0, 40], quaternion_wxyz: [1, 0, 0, 0] }, aperture: { shape: 'rectangle', half_width_mm: 4.8, half_height_mm: 3.6 } },
+      ],
+    }
+    const text = JSON.stringify(doc)
+
+    // 1. Numeric value + null configurationId + omitted instanceId & scope on non-shared model -> valid surface edit!
+    const normSurface = normalizeAgentModelEdit({
+      edit: { kind: 'surface', modelId: 'M_SINGLE', surfaceId: 'S1', field: 'radius_mm', value: 28.5, configurationId: null },
+    }, doc)
+    expect(normSurface).toEqual({
+      kind: 'surface',
+      instanceId: 'L1',
+      modelId: 'M_SINGLE',
+      surfaceId: 'S1',
+      field: 'radius_mm',
+      value: '28.5',
+      scope: 'all',
+    })
+    expect(() => planModelEdit(text, normSurface)).not.toThrow()
+
+    // 2. Surface edit targeting aspheric_coefficients with numeric array -> upgraded cleanly to asphere intent!
+    const normAsphere = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'L1', modelId: 'M_SINGLE', surfaceId: 'S1', field: 'aspheric_coefficients', value: [0.0001, -2e-6] },
+    }, doc)
+    expect(normAsphere).toEqual({
+      kind: 'asphere',
+      instanceId: 'L1',
+      modelId: 'M_SINGLE',
+      surfaceId: 'S1',
+      coefficients: ['0.0001', '-0.000002'],
+      scope: 'all',
+    })
+    expect(() => planModelEdit(text, normAsphere)).not.toThrow()
+
+    // 3. Observation using instanceId alias + extraneous scope + numeric value -> valid observation edit!
+    const normObs = normalizeAgentModelEdit({
+      edit: { kind: 'observation', instanceId: 'sensor', field: 'z', value: 42.25, scope: 'all' },
+    }, doc)
+    expect(normObs).toEqual({ kind: 'observation', observationId: 'sensor', field: 'z', value: '42.25' })
+    expect(() => planModelEdit(text, normObs)).not.toThrow()
+
+    // 4. Medium with string gap + material alias -> valid medium edit!
+    const normMedium = normalizeAgentModelEdit({
+      edit: { kind: 'medium', instanceId: 'L1', gap: '0', material: 'AIR' },
+    }, doc)
+    expect(normMedium).toEqual({ kind: 'medium', instanceId: 'L1', modelId: 'M_SINGLE', gap: 0, materialId: 'AIR', scope: 'all' })
+    expect(() => planModelEdit(text, normMedium)).not.toThrow()
+
+    // 5. Shared model (L2A & L2B) still requires explicit scope across surface, asphere, and surfaceStructure!
+    const normSharedMissingScope = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'L2A', modelId: 'M_SHARED', surfaceId: 'S1', field: 'radius_mm', value: '35' },
+    }, doc)
+    expect(normSharedMissingScope.scope).toBeUndefined()
+    expect(() => planModelEdit(text, normSharedMissingScope)).toThrow(/Invalid model intent fields\. Expected \[kind, instanceId, modelId, surfaceId, field, value, scope\] for kind "surface"; missing \[scope\]/)
+
+    const normSharedAsphere = normalizeAgentModelEdit({
+      edit: { kind: 'asphere', instanceId: 'L2A', modelId: 'M_SHARED', surfaceId: 'S1', coefficients: ['0.0001'] },
+    }, doc)
+    expect(normSharedAsphere.scope).toBeUndefined()
+    expect(() => planModelEdit(text, normSharedAsphere)).toThrow(/Invalid model intent fields\. Expected \[kind, instanceId, modelId, surfaceId, coefficients, scope\] for kind "asphere"; missing \[scope\]/)
+
+    const normSharedStructure = normalizeAgentModelEdit({
+      edit: { kind: 'surfaceStructure', instanceId: 'L2A', modelId: 'M_SHARED', surfaceId: 'S1', action: 'insertAfter' },
+    }, doc)
+    expect(normSharedStructure.scope).toBeUndefined()
+    expect(() => planModelEdit(text, normSharedStructure)).toThrow(/Invalid model intent fields\. Expected \[kind, instanceId, modelId, surfaceId, action, scope\] for kind "surfaceStructure"; missing \[scope\]/)
+
+    // Single-user model (L1 only) still infers scope="all" for surfaceStructure cleanly
+    const normSingleStructure = normalizeAgentModelEdit({
+      edit: { kind: 'surfaceStructure', instanceId: 'L1', modelId: 'M_SINGLE', surfaceId: 'S1', action: 'insertAfter' },
+    }, doc)
+    expect(normSingleStructure.scope).toBe('all')
+    expect(() => planModelEdit(text, normSingleStructure)).not.toThrow()
+
+    // 6. Real-world LLM slips from user transcript:
+    // (a) surface edit with field="medium" -> upgraded to kind="medium" with gap resolved from surfaceId="S1" -> 0!
+    const normSurfaceMedium = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'L1', modelId: 'M_SINGLE', surfaceId: 'S1', field: 'medium', value: 'N-BK7', scope: 'all', reason: 'switch glass' },
+    }, doc)
+    expect(normSurfaceMedium).toEqual({
+      kind: 'medium',
+      instanceId: 'L1',
+      modelId: 'M_SINGLE',
+      gap: 0,
+      materialId: 'N-BK7',
+      scope: 'all',
+    })
+    expect(() => planModelEdit(text, normSurfaceMedium)).not.toThrow()
+
+    // (b) snake_case keys copied from opensci.project + shorthand radius_mm + surfaceIndex + stringified JSON edit
+    const normSnakeShorthand = normalizeAgentModelEdit({
+      edit: JSON.stringify({
+        kind: 'surface',
+        instance_id: 'L1',
+        model_id: 'M_SINGLE',
+        surface_index: 1,
+        radius_mm: -22.5,
+        summary: 'tighten R2',
+      }),
+    }, doc)
+    expect(normSnakeShorthand).toEqual({
+      kind: 'surface',
+      instanceId: 'L1',
+      modelId: 'M_SINGLE',
+      surfaceId: 'S2',
+      field: 'radius_mm',
+      value: '-22.5',
+      scope: 'all',
+    })
+    expect(() => planModelEdit(text, normSnakeShorthand)).not.toThrow()
+
+    // (c) Undeclared catalog glass gives clear diagnostic listing valid gaps & declared materials
+    const normUndeclaredGlass = normalizeAgentModelEdit({
+      edit: { kind: 'medium', instance_id: 'L1', model_id: 'M_SINGLE', surface_id: 'S1', material_id: 'N-SF11' },
+    }, doc)
+    expect(() => planModelEdit(text, normUndeclaredGlass)).toThrow(/Select an existing material and gap.*valid gaps: 0\.\.0.*declared materials: AIR, N-BK7/)
+  })
+
+  it('defaults to autoApprove=true (no approval popup cards) and skips broken approval cards for invalid edit_optical_model even in manual mode', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'auto-approve.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    let poseMutated = false
+    let turn = 0
+    const encoder = new TextEncoder()
+    const svc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-auto' }) },
+        history: async () => [],
+        async edit(req: { instanceId: string; position: [number, number, number] }) {
+          poseMutated = true
+          const doc = JSON.parse(store.snapshot().text)
+          doc.components[0].nominal_pose.position_mm = req.position
+          return store.replaceFromEngine(JSON.stringify(doc, null, 2))
+        },
+      } as any,
+      operations: { activeId: () => null, cancel: async () => ({ id: '', state: 'cancelling' }), current: async () => ({ list: () => [] }), run: async (_t: string, fn: () => Promise<unknown>) => fn() } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        turn++
+        if (turn === 1) {
+          const s = new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_auto_1","type":"function","function":{"name":"edit_component_pose","arguments":"{\\"instanceId\\":\\"L1\\",\\"position\\":[12,0,0]}"}}]},"finish_reason":"tool_calls"}]}\n'))
+              c.enqueue(encoder.encode('data: [DONE]\n'))
+              c.close()
+            },
+          })
+          return new Response(s, { status: 200 })
+        }
+        const s = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Auto-applied L1 pose to 12 mm."},"finish_reason":"stop"}]}\n'))
+            c.enqueue(encoder.encode('data: [DONE]\n'))
+            c.close()
+          },
+        })
+        return new Response(s, { status: 200 })
+      },
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    // Default autoApprove=true executes edit_component_pose directly without suspending for approval!
+    const view = (await svc.handle({ kind: 'send', message: '把 L1 移到 X=12mm' })) as any
+    expect(view.autoApprove).toBe(true)
+    expect(view.state).toBe('settled')
+    expect(view.pendingApproval).toBeNull()
+    expect(poseMutated).toBe(true)
+    expect(JSON.parse(store.snapshot().text).components[0].nominal_pose.position_mm[0]).toBe(12)
+
+    // Toggling autoApprove persists to agent-providers.json
+    const manualView = (await svc.handle({ kind: 'setAutoApprove', autoApprove: false })) as any
+    expect(manualView.autoApprove).toBe(false)
+    const reloadedCfg = new AgentProviderConfigStore(join(dir, 'providers.json'), noopCipher)
+    await reloadedCfg.ensureLoaded()
+    expect(reloadedCfg.isAutoApproveEnabled()).toBe(false)
+    svc.dispose()
+
+    // Even in manual approval mode (isAutoApproveEnabled=false), an invalid edit_optical_model does NOT suspend with a broken card!
+    const gate = createOpticalApprovalGate({
+      workspace: { store } as any,
+      operations: {} as any,
+      interop: {} as any,
+      optimization: {} as any,
+      getBinding: () => undefined,
+      isAutoApproveEnabled: () => false,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    })
+    const invalidPreflight = await gate.preflight({
+      runId: 'run_invalid_1',
+      toolCall: {
+        id: 'tc_invalid_1',
+        type: 'function',
+        function: {
+          name: 'edit_optical_model',
+          arguments: JSON.stringify({ edit: { kind: 'surface', bogus: 1 } }),
+        },
+      },
+      annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
+    })
+    expect(invalidPreflight.action).toBe('allow')
+  })
+
+  it('tunnels HTTPS requests through an HTTP CONNECT proxy using a dedicated single-use https.Agent and cleans up the tunnel', async () => {
+    // Build a minimal self-signed X.509 v3 certificate in pure Node.js (zero external binaries) for SAN DNS:proxy-only.invalid
+    const derLen = (n: number): Buffer => {
+      if (n < 0x80) return Buffer.from([n])
+      const bytes: number[] = []
+      let v = n
+      while (v > 0) { bytes.unshift(v & 0xff); v >>= 8 }
+      return Buffer.from([0x80 | bytes.length, ...bytes])
+    }
+    const derTag = (tag: number, content: Buffer): Buffer => Buffer.concat([Buffer.from([tag]), derLen(content.length), content])
+    const derSeq = (...items: Buffer[]): Buffer => derTag(0x30, Buffer.concat(items))
+    const derSet = (...items: Buffer[]): Buffer => derTag(0x31, Buffer.concat(items))
+    const derInt = (bytes: number[]): Buffer => derTag(0x02, Buffer.from(bytes))
+    const derOid = (oid: number[]): Buffer => {
+      const out = [oid[0]! * 40 + oid[1]!]
+      for (const part of oid.slice(2)) {
+        const enc: number[] = []
+        let v = part
+        enc.unshift(v & 0x7f)
+        while ((v >>= 7) > 0) enc.unshift((v & 0x7f) | 0x80)
+        out.push(...enc)
+      }
+      return derTag(0x06, Buffer.from(out))
+    }
+    const derBitString = (buf: Buffer): Buffer => derTag(0x03, Buffer.concat([Buffer.from([0x00]), buf]))
+    const derUtf8 = (s: string): Buffer => derTag(0x0c, Buffer.from(s, 'utf8'))
+    const derUtc = (s: string): Buffer => derTag(0x17, Buffer.from(s, 'ascii'))
+
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer
+    const sha256RsaAlg = derSeq(derOid([1, 2, 840, 113549, 1, 1, 11]), Buffer.from([0x05, 0x00]))
+    const subject = derSeq(derSet(derSeq(derOid([2, 5, 4, 3]), derUtf8('proxy-only.invalid'))))
+    const sanExt = derSeq(
+      derOid([2, 5, 29, 17]),
+      derTag(0x04, derSeq(derTag(0x82, Buffer.from('proxy-only.invalid', 'ascii')))),
+    )
+    const tbs = derSeq(
+      derTag(0xa0, derInt([0x02])), // v3
+      derInt([0x01]),
+      sha256RsaAlg,
+      subject,
+      derSeq(derUtc('250101000000Z'), derUtc('350101000000Z')),
+      subject,
+      spkiDer,
+      derTag(0xa3, derSeq(sanExt)),
+    )
+    const signature = sign('sha256', tbs, privateKey)
+    const certDer = derSeq(tbs, sha256RsaAlg, derBitString(signature))
+    const certPem = `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g)!.join('\n')}\n-----END CERTIFICATE-----\n`
+    const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string
+
+    // 1. HTTPS origin server on loopback
+    let receivedHttpsPaths: string[] = []
+    const httpsServer = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+      receivedHttpsPaths.push(req.url ?? '')
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `tunneled:${body}` }, finish_reason: 'stop' }] })}\n`)
+        res.end('data: [DONE]\n')
+      })
+    })
+    await new Promise<void>(resolve => httpsServer.listen(0, '127.0.0.1', resolve))
+    const httpsPort = (httpsServer.address() as { port: number }).port
+
+    // 2. HTTP CONNECT proxy server forwarding `proxy-only.invalid:443` to our loopback HTTPS server
+    const connectTargets: string[] = []
+    let upstreamSocketClosed = false
+    const proxyServer = http.createServer((_req, res) => {
+      res.writeHead(405)
+      res.end()
+    })
+    proxyServer.on('connect', (req, clientSocket, head) => {
+      connectTargets.push(req.url ?? '')
+      const upstream = net.connect(httpsPort, '127.0.0.1', () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (head.length > 0) upstream.write(head)
+        upstream.pipe(clientSocket)
+        clientSocket.pipe(upstream)
+      })
+      upstream.on('close', () => { upstreamSocketClosed = true })
+      upstream.on('error', () => clientSocket.destroy())
+      clientSocket.on('error', () => upstream.destroy())
+    })
+    await new Promise<void>(resolve => proxyServer.listen(0, '127.0.0.1', resolve))
+    const proxyPort = (proxyServer.address() as { port: number }).port
+
+    try {
+      // Request targets an unresolvable DNS name (`proxy-only.invalid:443`):
+      // direct connection would immediately fail with ENOTFOUND; ONLY a working CONNECT tunnel succeeds!
+      const response = await nodeOpenSSLFetch(
+        'https://proxy-only.invalid/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+          body: '{"via":"connect"}',
+        },
+        { kind: 'http_proxy', host: '127.0.0.1', port: proxyPort },
+        { ca: certPem },
+      )
+      expect(response.status).toBe(200)
+      const text = await response.text()
+      const firstDataLine = text.split('\n').find(l => l.startsWith('data: '))!
+      const parsedChunk = JSON.parse(firstDataLine.slice(6))
+      expect(parsedChunk.choices[0].delta.content).toBe('tunneled:{"via":"connect"}')
+      expect(connectTargets).toEqual(['proxy-only.invalid:443'])
+      expect(receivedHttpsPaths).toEqual(['/v1/chat/completions'])
+
+      // Verify tunnel socket closes cleanly after response completion
+      const deadline = Date.now() + 2000
+      while (!upstreamSocketClosed && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 15))
+      }
+      expect(upstreamSocketClosed).toBe(true)
+    } finally {
+      await new Promise<void>(resolve => proxyServer.close(() => resolve()))
+      await new Promise<void>(resolve => httpsServer.close(() => resolve()))
+    }
+  })
+
+  it('treats premature clean EOF after partial content_delta (without completion marker) as a retryable interruption in both OpenAI and Anthropic protocols and recovers in AgentService', async () => {
+    // 1. OpenAI SSE: emits content_delta then closes cleanly WITHOUT finish_reason or [DONE]
+    const openaiBackend = new RimeOpticsLLMBackend(
+      async () => {
+        const encoder = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Truncated OpenAI text"}}]}\n'))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200 })
+      },
+      { maxRetries: 2, retryBaseDelayMs: 5 },
+    )
+    const openaiCfg = openaiBackend.bindKind({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4.1',
+      provider: 'openai',
+      directMode: true,
+    }, 'openai_compatible')
+    const openaiChunks = []
+    for await (const chunk of openaiBackend.streamChat(openaiCfg, [{ role: 'user', content: 'explain' }])) {
+      openaiChunks.push(chunk)
+    }
+    expect(openaiChunks[0]).toEqual({ type: 'content_delta', delta: 'Truncated OpenAI text' })
+    expect(openaiChunks[1]?.type).toBe('error')
+    expect(openaiChunks.some(c => c.type === 'done')).toBe(false)
+    if (openaiChunks[1]?.type === 'error') {
+      expect(openaiChunks[1].message).toContain('closed unexpectedly')
+      expect(openaiChunks[1].error?.retryable).toBe(true)
+    }
+
+    // 2. Anthropic SSE: emits text_delta then closes cleanly WITHOUT message_delta(stop_reason) or message_stop
+    const antBackend = new RimeOpticsLLMBackend(
+      async () => {
+        const encoder = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Truncated Anthropic text"}}\n\n'))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200 })
+      },
+      { maxRetries: 2, retryBaseDelayMs: 5 },
+    )
+    const antCfg = antBackend.bindKind({
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant',
+      model: 'claude-sonnet-4-20250514',
+      provider: 'anthropic',
+      directMode: true,
+    }, 'anthropic')
+    const antChunks = []
+    for await (const chunk of antBackend.streamChat(antCfg, [{ role: 'user', content: 'explain' }])) {
+      antChunks.push(chunk)
+    }
+    expect(antChunks[0]).toEqual({ type: 'content_delta', delta: 'Truncated Anthropic text' })
+    expect(antChunks[1]?.type).toBe('error')
+    expect(antChunks.some(c => c.type === 'done')).toBe(false)
+    if (antChunks[1]?.type === 'error') {
+      expect(antChunks[1].message).toContain('closed unexpectedly')
+      expect(antChunks[1].error?.retryable).toBe(true)
+    }
+
+    // 3. AgentService end-to-end: truncated clean EOF after partial text triggers consumeStreamWithRecovery instead of settling truncated output
+    const dir = await makeTempDir()
+    let calls = 0
+    const encoder = new TextEncoder()
+    const svc = new AgentService({
+      workspace: { store: new ProjectStore(), engine: { activeEnvironment: async () => ({ envId: 'env-eof' }) }, history: async () => [] } as any,
+      operations: { activeId: () => null, cancel: async () => ({ id: '', state: 'cancelling' }), current: async () => ({ list: () => [] }), run: async (_t: string, fn: () => Promise<unknown>) => fn() } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        calls++
+        if (calls === 1) {
+          const truncated = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Half-finished response..."}}]}\n'))
+              controller.close()
+            },
+          })
+          return new Response(truncated, { status: 200 })
+        }
+        const complete = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Complete recovered answer."},"finish_reason":"stop"}]}\n'))
+            controller.enqueue(encoder.encode('data: [DONE]\n'))
+            controller.close()
+          },
+        })
+        return new Response(complete, { status: 200 })
+      },
+      llmBackendOptions: { maxRetries: 1, retryBaseDelayMs: 5 },
+      maxMidStreamRecoveries: 1,
+      midStreamRecoveryDelayMs: 5,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+    const view = (await svc.handle({ kind: 'send', message: '总结当前设计' })) as any
+    expect(calls).toBe(2)
+    expect(view.state).toBe('settled')
+    expect(view.items.some((i: any) => i.kind === 'assistant' && i.content.includes('Complete recovered answer.'))).toBe(true)
+    expect(view.items.some((i: any) => i.kind === 'assistant' && i.content.includes('Half-finished response...'))).toBe(false)
+    svc.dispose()
   })
 })

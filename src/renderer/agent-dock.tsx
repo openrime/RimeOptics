@@ -301,6 +301,15 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
     else setAgentError(res.message)
   }
 
+  async function handleToggleAutoApprove() {
+    if (!bridge?.agent || isRunning) return
+    setAgentError(null)
+    const next = !(view?.autoApprove ?? true)
+    const res = await bridge.agent({ kind: 'setAutoApprove', autoApprove: next })
+    if (res.status === 'ok') setView(res.value as AgentSessionView)
+    else setAgentError(res.message)
+  }
+
   const pinnedResource = agentContext.pinnedResource
 
   return (
@@ -340,6 +349,15 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
         <span className="badge">
           {view?.scopeMode === 'project' ? t('agent.scopeProject') : t('agent.scopeWorkbench')}
         </span>
+        <button
+          type="button"
+          className={`agent-provider-pill ${(view?.autoApprove ?? true) ? 'ready' : 'warn'}`}
+          disabled={isRunning}
+          title={t('agent.autoApproveTitle')}
+          onClick={() => void handleToggleAutoApprove()}
+        >
+          {(view?.autoApprove ?? true) ? `⚡ ${t('agent.autoApproveOn')}` : `🛡 ${t('agent.autoApproveOff')}`}
+        </button>
         <button
           type="button"
           className={`agent-provider-pill ${view?.provider.ready ? 'ready' : 'warn'}`}

@@ -322,6 +322,8 @@ describe('.rimeoptics/agent sidecar stores & AgentService durable lifecycle', { 
       kind: 'setProvider',
       config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
     })
+    // Opt into manual approval mode to test diff proposal cards, reload persistence, and stale binding fail-closed behavior
+    await service1.handle({ kind: 'setAutoApprove', autoApprove: false })
 
     const suspendedView = (await service1.handle({
       kind: 'send',
@@ -550,6 +552,7 @@ describe('search_lens_library and inspect_library_resource upstream Interop wiri
       kind: 'setProvider',
       config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
     })
+    await service.handle({ kind: 'setAutoApprove', autoApprove: false })
 
     const suspended = (await service.handle({ kind: 'send', message: '查 2.6mm 鱼眼镜头' })) as AgentSessionView
     expect(suspended.state).toBe('awaiting_approval')
@@ -774,6 +777,7 @@ describe('workspace design synchronization, geometric scaling, and workbench-to-
       kind: 'setProvider',
       config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
     })
+    await service.handle({ kind: 'setAutoApprove', autoApprove: false })
 
     // Start from blank workbench (!projectStore.loaded)
     expect(projectStore.loaded).toBe(false)
