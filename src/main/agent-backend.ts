@@ -177,7 +177,11 @@ function normalizeHeadersRecord(raw: HeadersInit | undefined): Record<string, st
   return out
 }
 
-function incomingMessageToResponse(res: http.IncomingMessage, req: http.ClientRequest): Response {
+function incomingMessageToResponse(
+  res: http.IncomingMessage,
+  req: http.ClientRequest,
+  onCleanup?: () => void,
+): Response {
   const headers = new Headers()
   for (const [key, value] of Object.entries(res.headers)) {
     if (value === undefined) continue
@@ -188,6 +192,12 @@ function incomingMessageToResponse(res: http.IncomingMessage, req: http.ClientRe
     }
   }
   const status = res.statusCode ?? 500
+  let cleaned = false
+  const runCleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    onCleanup?.()
+  }
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       let closed = false
@@ -204,19 +214,28 @@ function incomingMessageToResponse(res: http.IncomingMessage, req: http.ClientRe
         }
       })
       res.on('end', () => {
-        if (closed) return
-        closed = true
-        try { controller.close() } catch { /* already closed */ }
+        if (!closed) {
+          closed = true
+          try { controller.close() } catch { /* already closed */ }
+        }
+        runCleanup()
       })
       res.on('error', err => {
-        if (closed) return
-        closed = true
-        try { controller.error(err) } catch { /* already closed */ }
+        if (!closed) {
+          closed = true
+          try { controller.error(err) } catch { /* already closed */ }
+        }
+        runCleanup()
       })
       res.on('aborted', () => {
-        if (closed) return
-        closed = true
-        try { controller.error(new Error('net::ERR_CONNECTION_CLOSED')) } catch { /* already closed */ }
+        if (!closed) {
+          closed = true
+          try { controller.error(new Error('net::ERR_CONNECTION_CLOSED')) } catch { /* already closed */ }
+        }
+        runCleanup()
+      })
+      res.on('close', () => {
+        runCleanup()
       })
     },
     pull() {
@@ -225,6 +244,7 @@ function incomingMessageToResponse(res: http.IncomingMessage, req: http.ClientRe
     cancel() {
       req.destroy()
       res.destroy()
+      runCleanup()
     },
   })
   return new Response(body, { status, statusText: res.statusMessage ?? '', headers })
@@ -236,6 +256,7 @@ function openHttpProxyTunnel(
   targetHost: string,
   targetPort: number,
   signal?: AbortSignal,
+  tlsOptions?: tls.ConnectionOptions,
 ): Promise<tls.TLSSocket> {
   return new Promise<tls.TLSSocket>((resolve, reject) => {
     if (signal?.aborted) {
@@ -278,6 +299,7 @@ function openHttpProxyTunnel(
       }
       if (head.length > 0) socket.unshift(head)
       const tlsSocket = tls.connect({
+        ...tlsOptions,
         socket,
         servername: targetHost,
         ALPNProtocols: ['http/1.1'],
@@ -308,6 +330,7 @@ export async function nodeOpenSSLFetch(
   urlStr: string,
   init: RequestInit | undefined,
   proxyRule: ParsedProxyRule,
+  tlsOptions?: tls.ConnectionOptions,
 ): Promise<Response> {
   const parsed = new URL(urlStr)
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
@@ -338,8 +361,36 @@ export async function nodeOpenSSLFetch(
   const pathWithQuery = `${parsed.pathname}${parsed.search}`
 
   let prebuiltTlsSocket: tls.TLSSocket | undefined
+  let tunnelAgent: https.Agent | undefined
   if (proxyRule.kind === 'http_proxy' && isHttps) {
-    prebuiltTlsSocket = await openHttpProxyTunnel(proxyRule.host, proxyRule.port, targetHost, targetPort, signal)
+    prebuiltTlsSocket = await openHttpProxyTunnel(
+      proxyRule.host,
+      proxyRule.port,
+      targetHost,
+      targetPort,
+      signal,
+      tlsOptions,
+    )
+    let socketClaimed = false
+    const agent = new https.Agent({ keepAlive: false, maxSockets: 1 })
+    agent.createConnection = () => {
+      if (socketClaimed) {
+        throw new Error('HTTPS proxy tunnel socket was already consumed')
+      }
+      socketClaimed = true
+      return prebuiltTlsSocket!
+    }
+    tunnelAgent = agent
+  }
+
+  const cleanupTunnel = () => {
+    if (tunnelAgent) {
+      tunnelAgent.destroy()
+      tunnelAgent = undefined
+    }
+    if (prebuiltTlsSocket && !prebuiltTlsSocket.destroyed) {
+      prebuiltTlsSocket.destroy()
+    }
   }
 
   return await new Promise<Response>((resolve, reject) => {
@@ -354,15 +405,24 @@ export async function nodeOpenSSLFetch(
         headers: { ...headers, Host: parsed.host },
         agent: false,
       })
-    } else if (isHttps) {
+    } else if (isHttps && tunnelAgent) {
       req = https.request({
         hostname: targetHost,
         port: targetPort,
         path: pathWithQuery,
         method,
         headers,
+        agent: tunnelAgent,
+      })
+    } else if (isHttps) {
+      req = https.request({
+        ...tlsOptions,
+        hostname: targetHost,
+        port: targetPort,
+        path: pathWithQuery,
+        method,
+        headers,
         agent: false,
-        ...(prebuiltTlsSocket ? { createConnection: () => prebuiltTlsSocket! } : {}),
       })
     } else {
       req = http.request({
@@ -378,6 +438,7 @@ export async function nodeOpenSSLFetch(
     const onAbort = () => {
       const reason = signal?.reason instanceof Error ? signal.reason : new Error('Aborted')
       req.destroy(reason)
+      cleanupTunnel()
       if (!settled) {
         settled = true
         reject(reason)
@@ -388,16 +449,19 @@ export async function nodeOpenSSLFetch(
     req.once('response', res => {
       if (settled) {
         res.destroy()
+        cleanupTunnel()
         return
       }
       settled = true
-      res.once('close', () => signal?.removeEventListener('abort', onAbort))
-      res.once('end', () => signal?.removeEventListener('abort', onAbort))
-      resolve(incomingMessageToResponse(res, req))
+      const finish = () => {
+        signal?.removeEventListener('abort', onAbort)
+        cleanupTunnel()
+      }
+      resolve(incomingMessageToResponse(res, req, finish))
     })
     req.once('error', err => {
       signal?.removeEventListener('abort', onAbort)
-      prebuiltTlsSocket?.destroy()
+      cleanupTunnel()
       if (!settled) {
         settled = true
         reject(err)
@@ -528,6 +592,7 @@ interface StoredProfile {
 interface StoredProviderFile {
   formatVersion: 1
   activeProvider: AgentProviderKind
+  autoApprove?: boolean
   profiles: Record<AgentProviderKind, StoredProfile>
 }
 
@@ -541,6 +606,7 @@ function maskKey(key: string | undefined): string {
 
 export class AgentProviderConfigStore {
   private activeProvider: AgentProviderKind = 'openai_compatible'
+  private autoApprove = true
   private readonly profiles: Record<AgentProviderKind, { baseUrl: string; model: string }> = {
     openai_compatible: { ...DEFAULT_AGENT_PROVIDERS.openai_compatible },
     anthropic: { ...DEFAULT_AGENT_PROVIDERS.anthropic },
@@ -563,6 +629,9 @@ export class AgentProviderConfigStore {
       const raw = JSON.parse(await readFile(this.filePath, 'utf8')) as Partial<StoredProviderFile>
       if (raw.activeProvider && (AGENT_PROVIDER_KINDS as readonly string[]).includes(raw.activeProvider)) {
         this.activeProvider = raw.activeProvider
+      }
+      if (typeof raw.autoApprove === 'boolean') {
+        this.autoApprove = raw.autoApprove
       }
       if (raw.profiles && typeof raw.profiles === 'object') {
         for (const kind of AGENT_PROVIDER_KINDS) {
@@ -625,26 +694,22 @@ export class AgentProviderConfigStore {
     }
   }
 
-  async update(input: AgentProviderUpdate): Promise<AgentProviderView> {
-    await this.ensureLoaded()
-    const kind = input.provider
-    this.activeProvider = kind
-    this.profiles[kind] = { baseUrl: input.baseUrl, model: input.model }
-    if (input.clearApiKey) {
-      this.memoryKeys.delete(kind)
-      this.encryptedKeys.delete(kind)
-    } else if (input.apiKey !== undefined && input.apiKey.length > 0) {
-      this.memoryKeys.set(kind, input.apiKey)
-      if (await this.cipher.isAvailable()) {
-        this.encryptedKeys.set(kind, await this.cipher.encrypt(input.apiKey))
-      } else {
-        this.encryptedKeys.delete(kind)
-      }
-    }
+  isAutoApproveEnabled(): boolean {
+    return this.autoApprove
+  }
 
+  async setAutoApprove(enabled: boolean): Promise<boolean> {
+    await this.ensureLoaded()
+    this.autoApprove = enabled
+    await this.persistCurrent()
+    return this.autoApprove
+  }
+
+  private persistCurrent(): Promise<void> {
     const payload: StoredProviderFile = {
       formatVersion: 1,
       activeProvider: this.activeProvider,
+      autoApprove: this.autoApprove,
       profiles: {
         openai_compatible: {
           ...this.profiles.openai_compatible,
@@ -667,7 +732,27 @@ export class AgentProviderConfigStore {
     }
     const next = this.writeTail.then(persist)
     this.writeTail = next.then(() => undefined, () => undefined)
-    await next
+    return next
+  }
+
+  async update(input: AgentProviderUpdate): Promise<AgentProviderView> {
+    await this.ensureLoaded()
+    const kind = input.provider
+    this.activeProvider = kind
+    this.profiles[kind] = { baseUrl: input.baseUrl, model: input.model }
+    if (input.clearApiKey) {
+      this.memoryKeys.delete(kind)
+      this.encryptedKeys.delete(kind)
+    } else if (input.apiKey !== undefined && input.apiKey.length > 0) {
+      this.memoryKeys.set(kind, input.apiKey)
+      if (await this.cipher.isAvailable()) {
+        this.encryptedKeys.set(kind, await this.cipher.encrypt(input.apiKey))
+      } else {
+        this.encryptedKeys.delete(kind)
+      }
+    }
+
+    await this.persistCurrent()
     return this.getView()
   }
 
@@ -1378,6 +1463,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           if (pendingToolCalls.size > 0 && hasIncompleteToolCallArgs(pendingToolCalls.values())) {
             throw new Error('LLM stream closed unexpectedly with incomplete tool call arguments')
           }
+          throw new Error('LLM stream closed unexpectedly before completion marker')
         }
         if (pendingToolCalls.size > 0) {
           yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
@@ -1575,6 +1661,7 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           if (pendingToolCalls.size > 0 && hasIncompleteToolCallArgs(pendingToolCalls.values(), initialInputArgs)) {
             throw new Error('LLM stream closed unexpectedly with incomplete tool call arguments')
           }
+          throw new Error('LLM stream closed unexpectedly before completion marker')
         }
         if (pendingToolCalls.size > 0) {
           yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }

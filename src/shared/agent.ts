@@ -88,6 +88,7 @@ export interface AgentSessionView {
   resumableRunId: string | null
   staleBindingConflict: boolean
   pendingApproval: AgentPendingApproval | null
+  autoApprove?: boolean
   items: AgentChatItem[]
   provider: AgentProviderView
 }
@@ -107,6 +108,7 @@ export type AgentStreamPacket =
 export type AgentRequest =
   | { kind: 'getState' }
   | { kind: 'setProvider'; config: AgentProviderUpdate }
+  | { kind: 'setAutoApprove'; autoApprove: boolean }
   | { kind: 'syncContext'; context: AgentUiContextInput }
   | { kind: 'send'; message: string; context?: AgentUiContextInput }
   | { kind: 'resume'; runId: string; context?: AgentUiContextInput }
@@ -285,6 +287,11 @@ export function validateAgentRequest(value: unknown): AgentRequest {
     case 'setProvider':
       if (!hasExactKeys(value, ['kind', 'config'])) throw new Error('Invalid setProvider request.')
       return { kind: 'setProvider', config: validateAgentProviderUpdate(value.config) }
+    case 'setAutoApprove':
+      if (!hasExactKeys(value, ['kind', 'autoApprove']) || typeof value.autoApprove !== 'boolean') {
+        throw new Error('Invalid setAutoApprove request.')
+      }
+      return { kind: 'setAutoApprove', autoApprove: value.autoApprove }
     case 'syncContext':
       if (!hasExactKeys(value, ['kind', 'context'])) throw new Error('Invalid syncContext request.')
       return { kind: 'syncContext', context: validateAgentUiContext(value.context) }

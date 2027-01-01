@@ -157,7 +157,10 @@ export function planModelEdit(text: string, input: unknown, catalog?: any): Edit
   return { ops, inverse, expected }
 }
 function validateMedium(doc:any, entry:any, v:Extract<ModelEdit,{kind:'medium'}>) {
-  if (!Number.isInteger(v.gap)||v.gap<0||v.gap>=entry.model.media.length||!(v.materialId==='AIR'||doc.model_materials?.some((m:any)=>m.material_id===v.materialId))) throw new Error('Select an existing material and gap.')
+  if (!Number.isInteger(v.gap)||v.gap<0||v.gap>=entry.model.media.length||!(v.materialId==='AIR'||doc.model_materials?.some((m:any)=>m.material_id===v.materialId))) {
+    const declared = (doc.model_materials ?? []).map((m:any) => m?.material_id).filter(Boolean)
+    throw new Error(`Select an existing material and gap (valid gaps: 0..${Math.max(0, entry.model.media.length - 1)}; declared materials: AIR${declared.length ? `, ${declared.join(', ')}` : ''}).`)
+  }
 }
 // Engine 0.19 emits this optional default on every update. Remove only a
 // newly injected zero center offset; preserve original omission without JS reserialization.
