@@ -21,7 +21,7 @@ RimeOptics 右侧 `AI 协同`（Agent Dock）内置智能体采用 [`openrime/Ri
 1. **项目旁置存储（`.rimeoptics/agent/`）**：
    - 已打开项目时，会话历史、Checkpoint、工具结果 Artifact 与幂等重放 Ledger 均保存在 `<projectDir>/.rimeoptics/agent/projects/<slug-hash>/` 下（[agent-store.ts](../src/main/agent-store.ts)）。
    - 同目录下多个原生 `.json` 项目各自拥有独立的 `scopeId`、会话索引与 Ledger，互不串用。
-   - 所有目录与文件读写均做祖先符号链接/重解析点拒绝校验（`lstat` + `realpath`），经同目录临时文件 `sync` 验证后原子替换（`atomicWrite`），并在落盘前扫描拒绝包含当前活动 API Key 的序列化内容。
+   - 所有目录与文件读写均做祖先符号链接/重解析点拒绝校验（`lstat` + `realpath`），在原子替换前严格校验序列化 `Buffer` 字节上限（单文件 `<= 16 MiB`），并对持续增长的 `entries`、`checkpoints` 与项目共享 `ledger` 提供 `4 MiB` 自动分片持久化（`<stem>.manifest.json` + `<stem>.part-NNNN.json`），同时扫描拒绝包含当前活动 API Key 的序列化内容。
    - 未打开项目（启动选型阶段）时使用内存级 `InMemorySessionStore` / `InMemoryArtifactStore` / `InMemoryLedger`，不向磁盘写孤立目录；一旦会话中通过 `load_library_resource_to_workspace` 或 `apply_native_project_design` 获批创建并打开新 `.json` 项目，当轮完成后自动将该选型/设计会话完整迁移至新项目的 `.rimeoptics/agent/` 旁置目录，保持上下文不断裂。
 2. **BYOK 模型接入与密钥保护**：
    - 首期支持三类 BYOK 接口（[agent-backend.ts](../src/main/agent-backend.ts)）：
@@ -35,7 +35,8 @@ RimeOptics 右侧 `AI 协同`（Agent Dock）内置智能体采用 [`openrime/Ri
 
 1. **`HostSnapshot` 与乐观状态链（Fail-Closed）**：
    - 活动项目的 `ExternalStateBinding` 为 `{ scopeId, version: "<projectBytesSha256>@<activeEnvId>" }`。
-   - `authoritativeContext` 自动汇集当前项目结构、选中实体、固定的处方/案例参考（`pinnedResource`）、目标光学规格简报（`DesignBrief`）以及最新计算 `inputSha256` 与当前字节的一致性（`CURRENT` vs `STALE`）。
+   - `authoritativeContext` 自动汇集当前项目结构、选中实体、固定的处方/案例参考（`pinnedResource`）、目标光学规格简报（`DesignBrief`）以及最新计算 `inputSha256` 与当前字节的一致性（`CURRENT` vs `STALE`）；长会话触发上下文压缩时，`summarizeCompactedContext` 增量提取并保留用户原始光学约束、已完成工具结论、架构决策、失败工具与领域证据 ID 引用。
+   - 常驻的顶层 `WorkspaceApp` 直接订阅 `calculation_completed` 与 `analysis_completed` 流事件，即使用户在 Agent 后台运行期间切至“属性”面板或其他导航页，最新光路与像质分析仍实时同步至中央设计区。
    - 当用户在 GUI 手动编辑处方、执行 `Undo/Redo` 或外部修改文件导致 `version` 变化时，未决修改提案会自动标记 `staleBindingConflict` 并拒绝放行，防止覆盖人工修改。
 2. **工具分级与审批策略**（[agent-tools.ts](../src/main/agent-tools.ts)）：
    - **自动执行（免审批）**：
@@ -43,6 +44,6 @@ RimeOptics 右侧 `AI 协同`（Agent Dock）内置智能体采用 [`openrime/Ri
      - 非破坏性仿真与分析：`run_simulation`（发出 `calculation_completed` 事件，实时将工作台切换至“设计 → 光路”渲染追迹光束与最新计算状态）、`analyze_simulation`（`describe` / `power-budget` / `targets` / `readings` / `rays` / `wavefront` / `sensor-imaging`，发出 `analysis_completed` 事件，实时在“设计 → 分析”面板展示 MTF 曲线、点列/波前图与物理量表）、`run_kit_optimization`（写出候选并检验 `REPRODUCED` + `dense` 验证门，不覆盖当前项目文件）。上述工具记录 `ExecutionReceipt.operationId`，不改变项目 `stateChange`。
    - **挂起人工审批（Proposal Diff 卡）**：
      - 私有环境一键初始化：`prepare_private_runtime`（当 `.runtime` 尚未准备时，Agent 可直接弹出“批准并一键准备环境”审批卡，经用户确认后由主进程自动引导 SHA-256 校验版 `uv.exe` 与隔离 Python 3.12 + 四大光学包并继续当前对话，无需手动执行命令行 `runtime:bootstrap`）。
-     - 处方库/案例落地与完整光学设计同步：`load_library_resource_to_workspace`（将 2,803 份 `os-optics-lens` 处方或 21 个 Kit 案例直接落地到当前工作台，支持按目标焦距 `scaleFactor` 等比缩放 `_mm` 几何与非球面系数、设置目标传感器靶面尺寸，并保留 `.notices.json` 归属存证）与 `apply_native_project_design`（支持编译顺序 `.zmx`/`.seq` 处方、执行 `os-optics-kit edit` 批量原子修改或写入完整 `opensci.project` 2.0 JSON）。若当前未打开项目，获批后弹出原生保存对话框创建并加载新项目；若已打开项目，经 `os-optics project check` 严格校验后通过 `ProjectStore.replaceFromEngine` 写入并保留 `.backup-<uuid>` 与 `Ctrl+Z` 撤销栈，立即同步刷新左侧项目树与“原生组件”页面。
+     - 处方库/案例落地与完整光学设计同步：`load_library_resource_to_workspace`（将 2,803 份 `os-optics-lens` 处方或 21 个 Kit 案例直接落地到当前工作台，支持按目标焦距 `scaleFactor` 等比缩放 `_mm` 几何与非球面系数、设置目标传感器靶面尺寸，并保留 `.notices.json` 归属存证）与 `apply_native_project_design`（支持经 `os-optics-kit import-prescription --audit --unknown-glass refuse` 编译顺序 `.zmx`/`.seq` 处方——未知玻璃严格拒收并在审批卡完整展示读取警告与近似假设、审计记录持久化至 `.notices.json`，或执行 `os-optics-kit edit` 批量原子修改及写入完整 `opensci.project` 2.0 JSON）。若当前未打开项目，获批后弹出原生保存对话框创建并加载新项目；若已打开项目，经 `os-optics project check` 严格校验后由 `ProjectStore.replaceFromEngine(text, nextNotices)` 将项目字节与 `.notices.json` 作为同一可回滚原子事务提交（保留 `.backup-<uuid>` 与含通知状态的 `Ctrl+Z` 撤销栈），完成后才发出工作台变更通知。
      - 权威项目细粒度写事务：`edit_component_pose`、`edit_optical_model`（显式展示共享模型 `scope: 'all' | 'instance'` 波及范围与字段前后对比）、`adopt_optimization_candidate`（显式展示验证门状态）。
      - 预检阶段生成带 `proposalDigest` 的结构化差异提案并进入 `run_awaiting_approval`；仅在用户点击批准后执行 Engine 校验事务、推进 `stateChange: { before, after }` 并通知工作台刷新。

@@ -531,6 +531,7 @@ export const messages = {
   'agent.approvalTitle': { 'zh-CN': '待审批项目修改提案', en: 'Pending project edit proposal' },
   'agent.approvalRuntimeTitle': { 'zh-CN': '待确认准备私有光学环境', en: 'Approve private optical runtime setup' },
   'agent.approvalDesignTitle': { 'zh-CN': '待确认同步光学设计到工作台', en: 'Approve optical design workspace sync' },
+  'agent.approvalAuditToggle': { 'zh-CN': '查看完整处方导入审计（警告、材料与近似假设）', en: 'View full prescription reader audit (warnings, glasses & assumptions)' },
   'agent.approvalField': { 'zh-CN': '参数项', en: 'Field' },
   'agent.approvalBefore': { 'zh-CN': '修改前', en: 'Before' },
   'agent.approvalAfter': { 'zh-CN': '修改后', en: 'After' },

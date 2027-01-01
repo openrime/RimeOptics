@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, realpath } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, realpath, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   InMemoryArtifactStore,
@@ -21,7 +21,8 @@ import type { AgentSessionSummary } from '../shared/agent'
 import { atomicWrite } from './project-store'
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/
-const MAX_AGENT_FILE_BYTES = 16 * 1024 * 1024
+export const MAX_AGENT_FILE_BYTES = 16 * 1024 * 1024
+export const DEFAULT_AGENT_SHARD_BYTES = 4 * 1024 * 1024
 
 const denied = () => new Error('Unsafe agent storage path: symlinks/junctions or paths outside .rimeoptics/agent are not allowed.')
 
@@ -108,14 +109,144 @@ async function readSafeJson<T>(projectDir: string, filePath: string): Promise<T 
   }
 }
 
-async function writeSafeJson(projectDir: string, filePath: string, data: unknown, forbiddenSecret?: () => string | undefined): Promise<void> {
+export async function writeSafeJson(projectDir: string, filePath: string, data: unknown, forbiddenSecret?: () => string | undefined): Promise<void> {
   await assertSafeAgentFile(projectDir, filePath)
   const serialized = JSON.stringify(data, null, 2)
   const secret = forbiddenSecret?.()
   if (secret && secret.length >= 8 && serialized.includes(secret)) {
     throw new Error('Refused to persist content containing an active API credential.')
   }
-  await atomicWrite(filePath, Buffer.from(serialized, 'utf8'))
+  const bytes = Buffer.from(serialized, 'utf8')
+  if (bytes.length > MAX_AGENT_FILE_BYTES) {
+    throw new Error('Agent storage file exceeds 16 MiB safety limit.')
+  }
+  await atomicWrite(filePath, bytes)
+}
+
+interface SegmentedArrayManifest {
+  formatVersion: 1
+  stem: string
+  parts: string[]
+  partDigests?: string[]
+}
+
+function normalizeShardCap(maxShardBytes?: number): number {
+  const hardCeiling = MAX_AGENT_FILE_BYTES - 65536
+  if (typeof maxShardBytes === 'number' && Number.isFinite(maxShardBytes) && maxShardBytes >= 512) {
+    return Math.min(Math.floor(maxShardBytes), hardCeiling)
+  }
+  return Math.min(DEFAULT_AGENT_SHARD_BYTES, hardCeiling)
+}
+
+async function readSegmentedJsonArray<T>(projectDir: string, dir: string, stem: string): Promise<T[] | null> {
+  const manifest = await readSafeJson<SegmentedArrayManifest>(projectDir, join(dir, `${stem}.manifest.json`))
+  if (manifest !== null) {
+    if (manifest.formatVersion !== 1 || manifest.stem !== stem || !Array.isArray(manifest.parts) || manifest.parts.length === 0) {
+      throw new Error(`Corrupt segmented agent storage manifest for ${stem}.`)
+    }
+    const partPattern = new RegExp(`^${stem}\\.part-\\d{4,6}\\.json$`)
+    const combined: T[] = []
+    for (const partName of manifest.parts) {
+      if (typeof partName !== 'string' || !partPattern.test(partName)) {
+        throw new Error(`Invalid shard filename in ${stem} manifest.`)
+      }
+      const chunk = await readSafeJson<T[]>(projectDir, join(dir, partName))
+      if (!Array.isArray(chunk)) {
+        throw new Error(`Missing or corrupt shard ${partName} for ${stem}.`)
+      }
+      combined.push(...chunk)
+    }
+    return combined
+  }
+  return readSafeJson<T[]>(projectDir, join(dir, `${stem}.json`))
+}
+
+async function writeSegmentedJsonArray<T>(
+  projectDir: string,
+  dir: string,
+  stem: string,
+  items: readonly T[],
+  forbiddenSecret?: () => string | undefined,
+  maxShardBytes?: number,
+): Promise<void> {
+  const shardCap = normalizeShardCap(maxShardBytes)
+  const manifestPath = join(dir, `${stem}.manifest.json`)
+  const singlePath = join(dir, `${stem}.json`)
+  const existingManifest = await readSafeJson<SegmentedArrayManifest>(projectDir, manifestPath)
+
+  if (existingManifest === null) {
+    const singleSerialized = JSON.stringify(items, null, 2)
+    const singleByteLen = Buffer.byteLength(singleSerialized, 'utf8')
+    if (singleByteLen <= shardCap && singleByteLen <= MAX_AGENT_FILE_BYTES) {
+      await writeSafeJson(projectDir, singlePath, items, forbiddenSecret)
+      return
+    }
+  }
+
+  const shards: T[][] = []
+  let currentShard: T[] = []
+  let currentBytes = 4 // "[\n\n]"
+
+  for (const item of items) {
+    const itemSerialized = JSON.stringify(item, null, 2)
+    const itemBytes = Buffer.byteLength(itemSerialized, 'utf8') + 8
+    if (itemBytes + 64 > MAX_AGENT_FILE_BYTES) {
+      throw new Error(`Single ${stem} entry exceeds 16 MiB safety limit.`)
+    }
+    if (currentShard.length > 0 && currentBytes + itemBytes > shardCap) {
+      shards.push(currentShard)
+      currentShard = [item]
+      currentBytes = 4 + itemBytes
+    } else {
+      currentShard.push(item)
+      currentBytes += itemBytes
+    }
+  }
+  if (currentShard.length > 0 || shards.length === 0) {
+    shards.push(currentShard)
+  }
+
+  if (shards.length > 999999) {
+    throw new Error(`Segmented ${stem} storage exceeded maximum shard count.`)
+  }
+
+  const parts: string[] = []
+  const partDigests: string[] = []
+  for (let idx = 0; idx < shards.length; idx++) {
+    const partName = `${stem}.part-${String(idx).padStart(4, '0')}.json`
+    const partPath = join(dir, partName)
+    const shardData = shards[idx]!
+    const digest = createHash('sha256').update(JSON.stringify(shardData)).digest('hex')
+    const canReuse = existingManifest?.parts?.[idx] === partName && existingManifest?.partDigests?.[idx] === digest
+    if (canReuse) {
+      const existingCheck = await readSafeJson<T[]>(projectDir, partPath)
+      if (!Array.isArray(existingCheck)) {
+        await writeSafeJson(projectDir, partPath, shardData, forbiddenSecret)
+      }
+    } else {
+      await writeSafeJson(projectDir, partPath, shardData, forbiddenSecret)
+    }
+    parts.push(partName)
+    partDigests.push(digest)
+  }
+
+  const nextManifest: SegmentedArrayManifest = {
+    formatVersion: 1,
+    stem,
+    parts,
+    partDigests,
+  }
+  await writeSafeJson(projectDir, manifestPath, nextManifest, forbiddenSecret)
+
+  if (existingManifest === null) {
+    await unlink(singlePath).catch(() => {})
+  } else if (Array.isArray(existingManifest.parts) && existingManifest.parts.length > parts.length) {
+    for (const stalePart of existingManifest.parts.slice(parts.length)) {
+      if (typeof stalePart === 'string' && new RegExp(`^${stem}\\.part-\\d{4,6}\\.json$`).test(stalePart)) {
+        await unlink(join(dir, stalePart)).catch(() => {})
+      }
+    }
+  }
 }
 
 export function projectStorageKey(projectPath: string): string {
@@ -155,6 +286,7 @@ class FileAgentSessionStore implements AgentSessionStore {
     private readonly projectSubdir: string[],
     private readonly onIndexUpdate: (sessionId: string, entries: readonly AgentSessionEntry[]) => Promise<void>,
     private readonly forbiddenSecret?: () => string | undefined,
+    private readonly maxShardBytes?: number,
   ) {}
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
@@ -192,8 +324,8 @@ class FileAgentSessionStore implements AgentSessionStore {
       rawCheckpoints = cached.exists ? cached.checkpoints : null
     } else {
       const dir = await this.sessionDir(sessionId, false)
-      rawEntries = await readSafeJson<string[]>(this.projectDir, join(dir, 'entries.json'))
-      rawCheckpoints = await readSafeJson<AgentCheckpoint[]>(this.projectDir, join(dir, 'checkpoints.json'))
+      rawEntries = await readSegmentedJsonArray<string>(this.projectDir, dir, 'entries')
+      rawCheckpoints = await readSegmentedJsonArray<AgentCheckpoint>(this.projectDir, dir, 'checkpoints')
     }
     const verifier = new InMemorySessionStore()
     if (rawEntries === null && rawCheckpoints === null) {
@@ -247,11 +379,13 @@ class FileAgentSessionStore implements AgentSessionStore {
       const entries = snapshot?.entries ?? []
       const nextSerialized = entries.map(item => serializeAgentSessionEntry(item))
       const dir = await this.sessionDir(sessionId, true)
-      await writeSafeJson(
+      await writeSegmentedJsonArray(
         this.projectDir,
-        join(dir, 'entries.json'),
+        dir,
+        'entries',
         nextSerialized,
         this.forbiddenSecret,
+        this.maxShardBytes,
       )
       await this.onIndexUpdate(sessionId, entries)
       this.cache.set(sessionId, { serializedEntries: nextSerialized, checkpoints: state.checkpoints, exists: true })
@@ -268,9 +402,9 @@ class FileAgentSessionStore implements AgentSessionStore {
       const checkpoints = await state.verifier.listCheckpoints(checkpoint.sessionId)
       const dir = await this.sessionDir(checkpoint.sessionId, true)
       if (!state.exists) {
-        await writeSafeJson(this.projectDir, join(dir, 'entries.json'), [], this.forbiddenSecret)
+        await writeSegmentedJsonArray(this.projectDir, dir, 'entries', [], this.forbiddenSecret, this.maxShardBytes)
       }
-      await writeSafeJson(this.projectDir, join(dir, 'checkpoints.json'), checkpoints, this.forbiddenSecret)
+      await writeSegmentedJsonArray(this.projectDir, dir, 'checkpoints', checkpoints, this.forbiddenSecret, this.maxShardBytes)
       this.cache.set(checkpoint.sessionId, {
         serializedEntries: state.serializedEntries,
         checkpoints,
@@ -375,6 +509,7 @@ class FileAgentLedger implements RuntimeLedger {
     private readonly projectDir: string,
     private readonly projectSubdir: string[],
     private readonly forbiddenSecret?: () => string | undefined,
+    private readonly maxShardBytes?: number,
   ) {}
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
@@ -387,7 +522,7 @@ class FileAgentLedger implements RuntimeLedger {
     const dir = createDir
       ? await ensureSafeAgentDirectory(this.projectDir, this.projectSubdir)
       : join(resolve(this.projectDir), '.rimeoptics', 'agent', ...this.projectSubdir)
-    const raw = this.cachedRecords ?? await readSafeJson<LedgerRecord[]>(this.projectDir, join(dir, 'ledger.json'))
+    const raw = this.cachedRecords ?? await readSegmentedJsonArray<LedgerRecord>(this.projectDir, dir, 'ledger')
     const ledger = new InMemoryLedger()
     if (raw === null) {
       this.cachedRecords = []
@@ -409,7 +544,7 @@ class FileAgentLedger implements RuntimeLedger {
       const state = await this.loadVerifiedLedger(true)
       await state.ledger.append(record)
       const nextRecords = [...state.records, record]
-      await writeSafeJson(this.projectDir, join(state.dir, 'ledger.json'), nextRecords, this.forbiddenSecret)
+      await writeSegmentedJsonArray(this.projectDir, state.dir, 'ledger', nextRecords, this.forbiddenSecret, this.maxShardBytes)
       this.cachedRecords = nextRecords
     })
   }
@@ -456,6 +591,7 @@ export interface ManagedAgentWorkspaceStores {
 export async function openProjectAgentStores(
   projectPath: string,
   forbiddenSecret?: () => string | undefined,
+  options?: { maxShardBytes?: number },
 ): Promise<ManagedAgentWorkspaceStores> {
   const projectDir = dirname(resolve(projectPath))
   const projectName = basename(projectPath)
@@ -498,9 +634,9 @@ export async function openProjectAgentStores(
     await persistIndex()
   }
 
-  const sessionStore = new FileAgentSessionStore(projectDir, projectSubdir, onIndexUpdate, forbiddenSecret)
+  const sessionStore = new FileAgentSessionStore(projectDir, projectSubdir, onIndexUpdate, forbiddenSecret, options?.maxShardBytes)
   const artifactStore = new FileAgentArtifactStore(projectDir, projectSubdir, forbiddenSecret)
-  const ledger = new FileAgentLedger(projectDir, projectSubdir, forbiddenSecret)
+  const ledger = new FileAgentLedger(projectDir, projectSubdir, forbiddenSecret, options?.maxShardBytes)
 
   return {
     scopeMode: 'project',

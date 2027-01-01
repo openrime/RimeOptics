@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   validateAgentRequest,
+  type AgentProposalPayload,
   type AgentSessionView,
   type AgentStreamPacket,
 } from '../shared/agent'
@@ -17,14 +18,14 @@ import {
   normalizeOpenAICompatibleUrl,
   type SecretCipher,
 } from './agent-backend'
-import { AgentService } from './agent-service'
-import { openProjectAgentStores } from './agent-store'
-import { createOpticalTools, formatFixedDecimal, scaleNativeProjectGeometry } from './agent-tools'
+import { AgentService, summarizeCompactedContext } from './agent-service'
+import { ensureSafeAgentDirectory, MAX_AGENT_FILE_BYTES, openProjectAgentStores, writeSafeJson } from './agent-store'
+import { createOpticalApprovalGate, createOpticalTools, formatFixedDecimal, scaleNativeProjectGeometry } from './agent-tools'
 import { Engine } from './engine'
 import { Interop } from './interop'
 import { OperationHistory } from './operation-history'
 import { ProjectStore } from './project-store'
-import { readNotices } from './resource-notices'
+import { noticeBytes, readNotices } from './resource-notices'
 import { Workspace } from './workspace'
 
 function sseResponse(lines: string[]): Response {
@@ -980,5 +981,345 @@ describe('workspace design synchronization, geometric scaling, and workbench-to-
       half_width_mm: 4.8,
       half_height_mm: 3.6,
     })
+
+    // 5. Reader audit (including model-glass dispersion warning & source SHA-256) is surfaced in preflight AND persisted in .notices.json
+    const zmxWithWarnings = [
+      'VERS 140124 258 36214',
+      'MODE SEQ',
+      'UNIT MM X W X CM MR CPMM',
+      'ENPD 1.3',
+      'FTYP 0 0 2 3 0 0 0',
+      'XFLN 0 0',
+      'YFLN 0 30',
+      'FWGN 1 1',
+      'ZVDX 0 0.1',
+      'WAVM 1 0.4861327 1',
+      'WAVM 2 0.5875618 1',
+      'WAVM 3 0.6562725 1',
+      'PWAV 2',
+      'SURF 0',
+      '  TYPE STANDARD',
+      '  CURV 0.0',
+      '  DISZ INFINITY',
+      'SURF 1',
+      '  STOP',
+      '  TYPE STANDARD',
+      '  CURV 0.08',
+      '  DISZ 1.5',
+      '  GLAS ___BLANK 1 0 1.8042 46.5 0 0 0 0 0 0',
+      '  DIAM 4.0',
+      'SURF 2',
+      '  TYPE STANDARD',
+      '  CURV -0.08',
+      '  DISZ 6.0',
+      '  DIAM 4.0',
+      'SURF 3',
+      '  TYPE STANDARD',
+      '  CURV 0.0',
+      '  DISZ 0.0',
+      '  DIAM 5.0',
+    ].join('\n')
+
+    const gate = createOpticalApprovalGate({
+      workspace,
+      operations,
+      interop,
+      optimization: {} as any,
+      getBinding: () => undefined,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    })
+    const preflightDecision = await gate.preflight({
+      runId: 'run_audit_1',
+      toolCall: {
+        id: 'tc_audit_1',
+        type: 'function',
+        function: {
+          name: 'apply_native_project_design',
+          arguments: JSON.stringify({ zmxPrescription: zmxWithWarnings }),
+        },
+      },
+      annotations: applyDesignTool.annotations,
+    })
+    expect(preflightDecision.action).toBe('suspend')
+    if (preflightDecision.action === 'suspend') {
+      const prop = preflightDecision.proposal as unknown as AgentProposalPayload
+      expect(prop.warning).toContain('VIGNETTING_NOT_MODELLED')
+      expect(prop.warning).toContain('MATERIAL_DISPERSION_NOT_MODELLED')
+      expect(prop.auditDetails).toContain('assumptions')
+      expect(prop.auditDetails).toContain('MODEL-1.8042-46.5')
+    }
+
+    const auditedCommit = await applyDesignTool.execute({ zmxPrescription: zmxWithWarnings })
+    expect(auditedCommit.result.success).toBe(true)
+    const updatedNoticesBuf = await readNotices(fishDest)
+    expect(updatedNoticesBuf).toBeDefined()
+    const updatedNoticesText = updatedNoticesBuf!.toString('utf8')
+    expect(updatedNoticesText).toContain('VIGNETTING_NOT_MODELLED')
+    expect(updatedNoticesText).toContain('agent-prescription.zmx')
+
+    // 6. Unknown glass name is strictly refused (--unknown-glass refuse), never silently substituted!
+    const snapshotBeforeUnknownGlass = store.bytes()
+    const unknownGlassZmx = zmxWithWarnings.replace(
+      'GLAS ___BLANK 1 0 1.8042 46.5 0 0 0 0 0 0',
+      'GLAS THIS_GLASS_DOES_NOT_EXIST_XYZ 0 0',
+    )
+    const refusedGlass = await applyDesignTool.execute({ zmxPrescription: unknownGlassZmx })
+    expect(refusedGlass.result.success).toBe(false)
+    expect(refusedGlass.result.message).toMatch(/GLASS_UNKNOWN|PRESCRIPTION_IMPORT_INVALID/)
+    expect(store.bytes().equals(snapshotBeforeUnknownGlass)).toBe(true)
+  })
+})
+
+describe('review regression safeguards: incremental compaction, storage byte bounds/sharding, and transactional notices rollback', { timeout: 30_000 }, () => {
+  it('incrementally extracts and preserves constraints, decisions, completed/failed tools, and references across compactions', () => {
+    const firstPass = summarizeCompactedContext({
+      messages: [
+        {
+          id: 'm1',
+          createdAt: 1,
+          role: 'user',
+          content: '设计一枚1/1.3靶面，焦距2.6mm，总长<=18mm，禁止使用含铅玻璃的鱼眼镜头',
+        },
+        {
+          id: 'm2',
+          createdAt: 2,
+          role: 'assistant',
+          content: '',
+          toolCalls: [
+            {
+              id: 'tc1',
+              type: 'function',
+              function: { name: 'search_lens_library', arguments: '{"query":"fisheye","targetEflMm":2.6}' },
+            },
+          ],
+        },
+        {
+          id: 'm3',
+          createdAt: 3,
+          role: 'tool',
+          toolCallId: 'tc1',
+          content: JSON.stringify({
+            success: true,
+            message: 'Found 2 listed lens configuration(s).',
+            data: { candidates: [{ record_id: 'lens-00219ae7141e' }] },
+          }),
+        },
+        {
+          id: 'm4',
+          createdAt: 4,
+          role: 'assistant',
+          content: '',
+          toolCalls: [
+            {
+              id: 'tc2',
+              type: 'function',
+              function: { name: 'apply_native_project_design', arguments: '{"zmxPrescription":"..."}' },
+            },
+          ],
+        },
+        {
+          id: 'm5',
+          createdAt: 5,
+          role: 'tool',
+          toolCallId: 'tc2',
+          content: JSON.stringify({
+            success: false,
+            message: 'Kit refused (PRESCRIPTION_IMPORT_INVALID): SURFACE_INVALID on S2',
+          }),
+        },
+        {
+          id: 'm6',
+          createdAt: 6,
+          role: 'assistant',
+          content: '排除单球面负前组方案，决定采用 lens-00219ae7141e 按 0.319x 等比缩放作为起点。是否同时限制 F/# <= 2.0？',
+        },
+        {
+          id: 'm7',
+          createdAt: 7,
+          role: 'user',
+          content: '继续优化',
+        },
+      ],
+    })
+
+    // Original goal is NOT overwritten by trailing "继续优化"
+    expect(firstPass.goal).toContain('焦距2.6mm')
+    expect(firstPass.goal).not.toBe('继续优化')
+    expect(firstPass.constraints.some(c => c.includes('总长<=18mm'))).toBe(true)
+    expect(firstPass.constraints.some(c => c.includes('禁止使用含铅玻璃'))).toBe(true)
+    expect(firstPass.completedWork.some(w => w.includes('[search_lens_library]'))).toBe(true)
+    expect(firstPass.failedTools.some(f => f.includes('SURFACE_INVALID'))).toBe(true)
+    expect(firstPass.decisions.some(d => d.includes('排除单球面负前组方案'))).toBe(true)
+    expect(firstPass.references).toContain('lens-00219ae7141e')
+    expect(firstPass.nextSteps.some(n => n.includes('继续优化'))).toBe(true)
+
+    // Second incremental compaction retains earlier foundational constraints & references while merging new simulation evidence
+    const secondPass = summarizeCompactedContext({
+      previousSummary: firstPass,
+      messages: [
+        {
+          id: 'm8',
+          createdAt: 8,
+          role: 'user',
+          content: '光圈要求 F/# <= 1.8，并保存为 fisheye-final.json',
+        },
+        {
+          id: 'm9',
+          createdAt: 9,
+          role: 'assistant',
+          content: '已完成缩放与光圈设定，仿真验证通过。',
+        },
+      ],
+    })
+
+    expect(secondPass.goal).toBe(firstPass.goal)
+    expect(secondPass.constraints.some(c => c.includes('禁止使用含铅玻璃'))).toBe(true)
+    expect(secondPass.constraints.some(c => c.includes('F/# <= 1.8'))).toBe(true)
+    expect(secondPass.references).toContain('lens-00219ae7141e')
+    expect(secondPass.references).toContain('fisheye-final.json')
+    expect(secondPass.decisions.some(d => d.includes('排除单球面负前组方案'))).toBe(true)
+    expect(secondPass.decisions.some(d => d.includes('仿真验证通过'))).toBe(true)
+  })
+
+  it('enforces MAX_AGENT_FILE_BYTES before atomicWrite and automatically shards growing entries, checkpoints, and ledger across readable part files', async () => {
+    const dir = await makeTempDir()
+    const safeDir = await ensureSafeAgentDirectory(dir, ['bounds-check'])
+    const targetFile = join(safeDir, 'oversized.json')
+
+    // Seed a valid small file first, then attempt an >16 MiB write: must reject BEFORE touching disk!
+    await writeSafeJson(dir, targetFile, { ok: true })
+    const hugeString = 'A'.repeat(MAX_AGENT_FILE_BYTES + 256)
+    await expect(writeSafeJson(dir, targetFile, { hugeString })).rejects.toThrow('16 MiB')
+    expect(JSON.parse(await readFile(targetFile, 'utf8'))).toEqual({ ok: true })
+
+    // Verify segmented sharding for entries, checkpoints, and shared project ledger at a small 1.2 KiB shard threshold
+    const projPath = join(dir, 'sharded-project.json')
+    await writeFile(projPath, '{"schema":"opensci.project","project_schema_version":"2.0"}', 'utf8')
+    const stores1 = await openProjectAgentStores(projPath, undefined, { maxShardBytes: 1200 })
+    const sid = stores1.getActiveSessionId()
+
+    for (let i = 0; i < 8; i++) {
+      await stores1.sessionStore.append(sid, {
+        id: `entry_${i}`,
+        ts: 1000 + i,
+        kind: 'user_message',
+        content: `Optical design iteration ${i}: ${'surface radius & asphere notes '.repeat(12)}`,
+      })
+      await stores1.sessionStore.saveCheckpoint({
+        checkpointId: `cp_${i}`,
+        sessionId: sid,
+        ...(i > 0 ? { parentId: `cp_${i - 1}` } : {}),
+        createdAt: 1000 + i,
+        entrySeq: i + 1,
+        contextDigest: `digest_${i}_${'f'.repeat(40)}`,
+        label: `step-${i}-${'checkpoint-meta-'.repeat(8)}`,
+      })
+      await stores1.ledger.append({
+        runId: `run_${i}`,
+        seq: 1,
+        ts: 2000 + i,
+        event: {
+          kind: 'tool_intent',
+          toolCallId: `tc_shard_${i}`,
+          tool: 'search_lens_library',
+          argsDigest: `args_${i}_${'a'.repeat(48)}`,
+        },
+      })
+    }
+
+    // Confirm multiple shard files + manifest were written on disk
+    const projectsRoot = join(dir, '.rimeoptics', 'agent', 'projects')
+    const [projKey] = await readdir(projectsRoot)
+    const ledgerDir = join(projectsRoot, projKey!)
+    const ledgerFiles = await readdir(ledgerDir)
+    expect(ledgerFiles).toContain('ledger.manifest.json')
+    expect(ledgerFiles.filter(f => f.startsWith('ledger.part-')).length).toBeGreaterThan(1)
+
+    const sessionFiles = await readdir(join(ledgerDir, 'sessions', sid))
+    expect(sessionFiles).toContain('entries.manifest.json')
+    expect(sessionFiles.filter(f => f.startsWith('entries.part-')).length).toBeGreaterThan(1)
+    expect(sessionFiles).toContain('checkpoints.manifest.json')
+    expect(sessionFiles.filter(f => f.startsWith('checkpoints.part-')).length).toBeGreaterThan(1)
+
+    // Reopen fresh stores from disk (simulating app restart) -> every shard reassembles cleanly!
+    const stores2 = await openProjectAgentStores(projPath, undefined, { maxShardBytes: 1200 })
+    const reloadedSnap = await stores2.sessionStore.load(sid)
+    expect(reloadedSnap?.entries).toHaveLength(8)
+    expect((await stores2.sessionStore.listCheckpoints(sid))).toHaveLength(8)
+    for (let i = 0; i < 8; i++) {
+      const rec = await stores2.ledger.getToolExecution(`tc_shard_${i}`)
+      expect(rec?.runId).toBe(`run_${i}`)
+    }
+  })
+
+  it('rolls back project bytes and omits mutation events when notices sidecar write fails, and supports undo/redo of notices', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'atomic-notices.json')
+    const initialText = JSON.stringify({ schema: 'opensci.project', project_schema_version: '2.0', components: [] }, null, 2)
+    await writeFile(projPath, initialText, 'utf8')
+
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const originalBytes = store.bytes()
+
+    const nextText = JSON.stringify({
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      components: [{ instance_id: 'L1' }],
+    }, null, 2)
+    const validNotices = noticeBytes(Buffer.from(nextText, 'utf8'), { package: 'os-optics-lens', version: '0.4.0' })
+
+    // Fault-inject notices write failure by placing a directory at `${projPath}.notices.json`
+    // Wait: readNotices runs before write; to test write-phase failure AFTER project write, make a non-existent notices
+    // fail during atomicWrite by locking or passing a directory conflict created only for rename:
+    // Actually on Windows/POSIX, if `${projPath}.notices.json` does not exist during readNotices, we can test
+    // ProjectStore's rollback by mocking/blocking rename target as an empty directory right or testing travel/replace:
+    // Wait: readNotices checks `${projPath}.notices.json` first; let's verify BOTH:
+    // (a) corrupt/directory at `${projPath}.notices.json` refuses upfront without changing bytes, AND
+    // (b) a write failure inside atomicWrite(`${projPath}.notices.json`) AFTER `writeProjectAndManifest` rolls back `projPath`!
+    const noticesDirConflict = `${projPath}.notices.json`
+    await mkdir(noticesDirConflict)
+    await expect(store.replaceFromEngine(nextText, validNotices)).rejects.toThrow()
+    expect(store.bytes().equals(originalBytes)).toBe(true)
+    expect((await readFile(projPath)).equals(originalBytes)).toBe(true)
+    expect(store.snapshot().canUndo).toBe(false)
+    await rm(noticesDirConflict, { recursive: true, force: true })
+
+    // Now test write-phase failure AFTER writeProjectAndManifest has already written `nextText` to `projPath`:
+    // Create a read-only file at `${projPath}.notices.json` with valid initial notices content!
+    // readNotices() succeeds because it only reads the read-only file, writeProjectAndManifest() writes `projPath`,
+    // and then atomicWrite(`${projPath}.notices.json`) fails with EPERM/EACCES on Windows rename over read-only target!
+    const priorNotices = noticeBytes(originalBytes, { initial: true })
+    await writeFile(noticesDirConflict, priorNotices)
+    const { chmod, open: openFile } = await import('node:fs/promises')
+    await chmod(noticesDirConflict, 0o444)
+    const lockedReader = await openFile(noticesDirConflict, 'r')
+    try {
+      await expect(store.replaceFromEngine(nextText, validNotices)).rejects.toThrow()
+      // Verify full rollback of BOTH project file on disk AND in-memory ProjectStore after writeProjectAndManifest ran!
+      expect(store.bytes().equals(originalBytes)).toBe(true)
+      expect((await readFile(projPath)).equals(originalBytes)).toBe(true)
+      expect((await readFile(noticesDirConflict)).equals(priorNotices)).toBe(true)
+      expect(store.snapshot().canUndo).toBe(false)
+    } finally {
+      await lockedReader.close().catch(() => {})
+      await chmod(noticesDirConflict, 0o666).catch(() => {})
+      await rm(noticesDirConflict, { force: true }).catch(() => {})
+    }
+
+    // Finally verify clean transactional commit + Undo/Redo restoring BOTH project bytes AND notices sidecar existence!
+    await store.replaceFromEngine(nextText, validNotices)
+    expect(store.snapshot().text).toBe(nextText)
+    expect((await readNotices(projPath))?.equals(validNotices)).toBe(true)
+
+    await store.travel('undo')
+    expect(store.bytes().equals(originalBytes)).toBe(true)
+    expect(await readNotices(projPath)).toBeUndefined()
+
+    await store.travel('redo')
+    expect(store.snapshot().text).toBe(nextText)
+    expect((await readNotices(projPath))?.equals(validNotices)).toBe(true)
   })
 })

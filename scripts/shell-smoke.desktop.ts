@@ -60,6 +60,75 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     await page.getByRole('button', { name: '保存模型配置', exact: true }).click()
     await page.locator('.agent-provider-pill.ready').filter({ hasText: 'Ollama' }).waitFor()
     await page.locator('.inspector-switcher').getByRole('button', { name: '属性', exact: true }).click()
+    assert.equal(await page.locator('[data-agent-dock="ready"]').count(), 0)
+
+    // Verify background Agent simulation & analysis events still synchronize the central Design views while AgentDockPanel is unmounted on "属性"
+    const bgTaskId = '44444444-4444-4444-8444-444444444444'
+    const bgAnalysisId = '55555555-5555-4555-8555-555555555555'
+    await app.evaluate(({ BrowserWindow }, ids) => {
+      const win = BrowserWindow.getAllWindows()[0]!
+      win.webContents.send('agent:event', {
+        kind: 'calculation_completed',
+        report: {
+          taskId: ids.bgTaskId,
+          inputSha256: 'a'.repeat(64),
+          command: { executable: 'python', args: ['project', 'run'], cwd: '.', exitCode: 0, stdout: '{}', stderr: '', truncated: false },
+          summary: { status: 'PASS' },
+          science: {
+            'optical_scene.json': {
+              schema: 'opensci.optical_simulation_scene',
+              schema_version: '3.0',
+              elements: [
+                {
+                  element_id: 'L1',
+                  label: 'Fisheye front',
+                  pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] },
+                  geometry: { kind: 'OPTIC_BODY', shape: 'CYLINDER', diameter_mm: 12, z_min_mm: 0, z_max_mm: 2, edge_radius_mm: 6 },
+                },
+              ],
+              observation_planes: [
+                {
+                  observation_id: 'sensor',
+                  pose: { position_mm: [0, 0, 10], quaternion_wxyz: [1, 0, 0, 0] },
+                  aperture: { shape: 'rectangle', half_width_mm: 4.8, half_height_mm: 3.6 },
+                },
+              ],
+              beam_paths: [
+                {
+                  path_id: 'p0',
+                  chief_ray: { points_mm: [[0, 0, -5], [0, 0, 0], [0, 0, 10]] },
+                  pupil_rays: [],
+                },
+              ],
+            },
+          },
+          scienceErrors: [],
+        },
+      })
+    }, { bgTaskId })
+    await page.locator('#workspace-panel-opticalPath .optics-svg').waitFor()
+    assert.equal(await workspaceTabs.nth(1).getAttribute('aria-selected'), 'true')
+
+    await app.evaluate(({ BrowserWindow }, ids) => {
+      const win = BrowserWindow.getAllWindows()[0]!
+      win.webContents.send('agent:event', {
+        kind: 'analysis_completed',
+        analysis: {
+          analysisId: ids.bgAnalysisId,
+          taskId: ids.bgTaskId,
+          inputSha256: 'a'.repeat(64),
+          environment: null,
+          request: { taskId: ids.bgTaskId, kind: 'describe' },
+          settings: { taskId: ids.bgTaskId, kind: 'describe' },
+          command: { executable: 'python', args: ['results', 'describe'], cwd: '.', exitCode: 0, stdout: '{}', stderr: '', truncated: false },
+          data: { effective_focal_length_mm: 2.6, total_track_mm: 14.2 },
+          error: null,
+        },
+      })
+    }, { bgTaskId, bgAnalysisId })
+    await page.locator('#workspace-panel-analysis').getByText(bgAnalysisId, { exact: false }).waitFor()
+    assert.equal(await workspaceTabs.nth(2).getAttribute('aria-selected'), 'true')
+
     await page.screenshot({ path: join(profile, 'initial.png') })
     await page.getByRole('button', { name: '环境', exact: true }).click()
     await page.getByRole('heading', { name: '私有 Python 环境', exact: true }).waitFor()
