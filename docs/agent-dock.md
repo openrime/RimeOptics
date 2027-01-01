@@ -19,7 +19,7 @@ covers:
 
 ## 职责与上游身份
 
-RimeOptics 右侧 `AI 协同`（Agent Dock）内置智能体采用 [`openrime/RimeAgent`](https://github.com/openrime/RimeAgent) 领域中立运行时（`0.9.0`，固定修订 `d02c6744db72586b696a28ed93b7c6acda4edb34`，通过 HTTPS 不可变归档加 SHA-512 完整性锁定，并在 `electron-vite` 主进程构建中内联编译）。
+RimeOptics 右侧独立常驻的 `AI 协同`（Agent Dock）面板内置智能体采用 [`openrime/RimeAgent`](https://github.com/openrime/RimeAgent) 领域中立运行时（`0.9.0`，固定修订 `d02c6744db72586b696a28ed93b7c6acda4edb34`，通过 HTTPS 不可变归档加 SHA-512 完整性锁定，并在 `electron-vite` 主进程构建中内联编译）。
 
 - **Main 托管运行时**：`createAgentRuntime` 实例运行在 Electron `main` 进程（[agent-service.ts](../src/main/agent-service.ts)），直接同步读取 `ProjectStore` 的权威字节快照，不放宽 Renderer 的 `connect-src 'self'` CSP，也不向 Renderer 暴露 API 凭据或任意文件路径。
 - **窄 Preload IPC**：Renderer 仅通过冻结的 `window.project.agent(request)`（经 [agent.ts](../src/shared/agent.ts) 严格精确键校验）发送受控动作，并通过 `window.project.onAgentEvent` 订阅流式文本增量、工具状态与会话视图快照。
@@ -44,7 +44,7 @@ RimeOptics 右侧 `AI 协同`（Agent Dock）内置智能体采用 [`openrime/Ri
 1. **`HostSnapshot` 与乐观状态链（Fail-Closed）**：
    - 活动项目的 `ExternalStateBinding` 为 `{ scopeId, version: "<projectBytesSha256>@<activeEnvId>" }`。
    - `authoritativeContext` 自动汇集当前项目结构、选中实体、固定的处方/案例参考（`pinnedResource`）、目标光学规格简报（`DesignBrief`）以及最新计算 `inputSha256` 与当前字节的一致性（`CURRENT` vs `STALE`）；长会话触发上下文压缩时，`summarizeCompactedContext` 增量提取并保留用户原始光学约束、已完成工具结论、架构决策、失败工具与领域证据 ID 引用。
-   - 常驻的顶层 `WorkspaceApp` 直接订阅 `calculation_completed` 与 `analysis_completed` 流事件，即使用户在 Agent 后台运行期间切至“属性”面板或其他导航页，最新光路与像质分析仍实时同步至中央设计区。
+   - 常驻的顶层 `WorkspaceApp` 直接订阅 `calculation_completed` 与 `analysis_completed` 流事件，右侧 `AI 协同` 面板独占常驻，即使用户在 Agent 后台运行期间切至左侧“属性”视图或其他顶层导航页，最新光路与像质分析仍实时同步至中央设计区。
    - 当用户在 GUI 手动编辑处方、执行 `Undo/Redo` 或外部修改文件导致 `version` 变化时，未决修改提案会自动标记 `staleBindingConflict` 并拒绝放行，防止覆盖人工修改。
 2. **工具分级与审批策略**（[agent-tools.ts](../src/main/agent-tools.ts)）：
    - **自动执行（免审批）**：

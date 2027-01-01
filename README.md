@@ -55,7 +55,7 @@ npm run dev
 
 Once the desktop window opens (an internet connection is required on first setup to fetch official verified packages):
 
-- **Option A (One-click from chat)**: Switch to the right-side **AI Agent** tab, send a design or library search prompt, and click **Approve & install runtime** on the approval card to initialize automatically and continue the conversation.
+- **Option A (One-click from chat)**: In the right-side **AI Agent** panel, send a design or library search prompt, and click **Approve & install runtime** on the approval card to initialize automatically and continue the conversation.
 - **Option B (From the Environment tab)**: Click **Environment → Allow download & prepare** in the top navigation bar to install managed Python 3.12 and hash-locked `os-optics`, `os-optics-kit`, `os-optics-lens`, and `os-optics-lc` under `.runtime/` in development (or `runtime/` next to the packaged executable).
 
 ### 4. Common Development, Testing & Packaging Commands
