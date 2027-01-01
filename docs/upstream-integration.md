@@ -4,6 +4,11 @@ type: module-design
 title: 上游来源、能力映射与兼容边界
 status: draft
 parent: rimeoptics-architecture
+covers:
+  - resources/runtime/requirements.in
+  - resources/runtime/requirements.lock
+  - scripts/bootstrap-runtime.mjs
+  - scripts/validate-runtime.ts
 ---
 # 上游来源、能力映射与兼容边界
 

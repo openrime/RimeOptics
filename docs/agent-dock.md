@@ -5,6 +5,14 @@ status: active
 title: RimeAgent collaboration dock and durable execution contract
 parent: rimeoptics-architecture
 references: [rimeoptics-ui, rimeoptics-model-editing, rimeoptics-resources-interop]
+covers:
+  - src/main/agent-service.ts
+  - src/main/agent-tools.ts
+  - src/main/agent-store.ts
+  - src/main/agent-backend.ts
+  - src/renderer/agent-dock.tsx
+  - src/shared/agent.ts
+  - src/shared/agent-context.ts
 ---
 
 # RimeAgent 协同面板与持久化执行契约

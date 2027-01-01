@@ -4,6 +4,20 @@ type: architecture-design
 title: RimeOptics 系统架构设计
 status: draft
 parent: rimeoptics-goals
+references:
+  - rimeoptics-opensci-audit
+covers:
+  - src/main/index.ts
+  - src/main/engine.ts
+  - src/main/runtime-state.ts
+  - src/main/science.ts
+  - src/main/science-export.ts
+  - src/main/desktop-updater.ts
+  - src/main/operation-history.ts
+  - src/main/task-registry.ts
+  - src/main/optimization.ts
+  - src/preload/index.ts
+  - src/shared/contracts.ts
 ---
 # 系统架构设计
 

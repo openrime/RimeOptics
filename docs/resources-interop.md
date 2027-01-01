@@ -5,11 +5,21 @@ status: active
 title: Resource library and prescription interoperability contract
 parent: rimeoptics-architecture
 references: [rimeoptics-upstream, rimeoptics-model-editing]
+covers:
+  - src/main/interop.ts
+  - src/main/resource-notices.ts
+  - src/renderer/resource-panel.tsx
+  - src/renderer/resource-preview.tsx
+  - src/shared/interop.ts
 ---
 
 ## Responsibility
 
+管理 RimeOptics 对应用私有运行时内离线镜头处方库（`os-optics-lens`）与可复现工程案例库（`os-optics-kit cases`）的只读发现、多维检索、安全暂存预览及带归属存证（`.notices.json`）的新项目落地，并提供带审计与损失日志的顺序处方导入（`.zmx` / `.seq` / `.len`）与受限子集导出（`zmx` / `manufacturing`）。
+
 ## Boundary
+
+Renderer 仅传递受严格键模式约束的筛选条件与不透明预览令牌，绝不传递本地路径或命令行参数；未知玻璃牌号强制拒收（`--unknown-glass refuse`），索引缺失证据严格保留 `UNCONFIRMED` 语义（绝不折算为零），且所有导入导出均不覆盖当前已打开的活动项目文件，也不做第三方商业光学软件的兼容性认证宣称。
 
 ## Installed identity and discovery
 

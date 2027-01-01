@@ -23,7 +23,9 @@ Windows x64 新运行时验证 `2026-12-30T15-17-27-634Z` 记录 passed（uv 0.1
 
 用户要求不在首个闭环停止，继续全部设计功能直至最终统一验收。优化、更新/回退、完整处方、分析图、命令反向输入、取消、历史及其余已设计功能仍待实现，未取消；CODE V 约束已取消。当前闭环不代表产品完成，也不把 draft 技术提案自动转为已评审。详细运行方法及限制见 [根 README](../README.md)。
 
-官网网页仍未读取。静态原型中的处方与曲线仍是示意，不是运行证据。
+已读取并完成 [`https://opensci-optics.com/`](https://opensci-optics.com/) 全站及案例图谱对标审计（详见根规格 [../SPEC.md](../SPEC.md) 与 [OpenSci 对标审计与借鉴方案](opensci-audit.md)）。静态原型中的处方与曲线仍是示意，不是运行证据。
 
+- [Root system specification (`SPEC.md`)](../SPEC.md): enabled workspace `spec-graph` root covering process/security boundaries, scientific honesty invariants, implemented subsystem matrix and known capability gaps.
 - [Resources and format interop contract](resources-interop.md): installed four roots, Lens/cases preview/copy, audited import/export, origin notices and actual coverage/remaining boundaries.
 - [RimeAgent collaboration dock contract](agent-dock.md): Main-hosted `openrime/RimeAgent` runtime, `.rimeoptics/agent/` sidecar session/artifact/ledger persistence, BYOK (`openai_compatible` / `anthropic` / `ollama`) `safeStorage` boundary, auto-triggered simulations/analyses and diff-proposal approval gates.
+- [OpenSci (`opensci-optics.com`) benchmark audit & borrowing blueprint](opensci-audit.md): ecosystem gap matrix, true-scale `opensci.optical_section` Prototype Layout rendering architecture, seeded Monte Carlo Tolerance & Sensitivity SVG workflow, and P0–P3 implementation roadmap.

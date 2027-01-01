@@ -4,6 +4,16 @@ type: module-design
 title: Current native model editing and portable resource contracts
 status: active
 parent: rimeoptics-architecture
+covers:
+  - src/main/workspace.ts
+  - src/main/model-editor.ts
+  - src/main/native-edit.ts
+  - src/main/project-store.ts
+  - src/main/project-resources.ts
+  - src/main/portable-project.ts
+  - src/renderer/model-editor.tsx
+  - src/renderer/pose-projection.ts
+  - src/shared/model-editor.ts
 ---
 # Current native model editing and resource contracts
 
