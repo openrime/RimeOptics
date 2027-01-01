@@ -36,7 +36,9 @@ const emitAgentPacket = (packet: AgentStreamPacket) => {
 }
 const notifyAgentState = () => {
   if (!agentService || !window || window.isDestroyed()) return
-  void agentService.getState().then(view => emitAgentPacket({ kind: 'state', view })).catch(() => {})
+  void agentService.onExternalProjectSwitch().then(() => agentService?.getState()).then(view => {
+    if (view) emitAgentPacket({ kind: 'state', view })
+  }).catch(() => {})
 }
 const store = new ProjectStore()
 let appUrl = ''
@@ -284,6 +286,17 @@ void app.whenReady().then(async () => {
     emitPacket: emitAgentPacket,
     emitProjectChanged: result => { if (window && !window.isDestroyed()) window.webContents.send(channels.changed, result) },
     emitProgress: text => { if (window && !window.isDestroyed()) window.webContents.send(channels.progress, text) },
+    promptNewProjectPath: async suggestedFilename => {
+      if (!window || window.isDestroyed()) return null
+      const baseDir = store.path ? dirname(store.path) : homedir()
+      const chosen = await dialog.showSaveDialog(window, {
+        title: t('dialog.saveProject'),
+        defaultPath: suggestNewDestination(baseDir, suggestedFilename),
+        filters: [{ name: t('dialog.nativeProject'), extensions: ['json'] }],
+      })
+      if (chosen.canceled || !chosen.filePath) return null
+      return chosen.filePath
+    },
   })
   ipcMain.handle(channels.agent, async (event, ...args: unknown[]) => {
     if (!trusted(event) || args.length !== 1 || !agentService) return { status: 'error', message: t('error.denied') }

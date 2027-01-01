@@ -1,4 +1,6 @@
-import { dirname } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { link, mkdir, mkdtemp, open, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, extname, join } from 'node:path'
 import {
   computeProposalDigest,
   type ApprovalGate,
@@ -14,12 +16,15 @@ import { validateInterop } from '../shared/interop'
 import { reachableModels, type ModelEdit } from '../shared/model-editor'
 import { verificationPassed } from '../shared/optimization'
 import type { ProjectResult } from '../shared/contracts'
+import { execute, runtimeEnvironment } from './engine'
 import type { Interop } from './interop'
 import { planModelEdit } from './model-editor'
 import { validateEdit } from './native-edit'
 import type { OperationHistory } from './operation-history'
 import type { Optimization } from './optimization'
-import { inspectResources } from './project-resources'
+import { inspectResources, safeResourcePath } from './project-resources'
+import { assertNewProjectDestination, atomicWrite, inspectBytes } from './project-store'
+import { noticeBytes, readNotices } from './resource-notices'
 import { validateAnalysis } from './science'
 import type { Workspace } from './workspace'
 
@@ -32,6 +37,8 @@ export interface OpticalToolHost {
   onProgress(text: string): void
   onProjectMutated(result: ProjectResult): void
   onCalculationCompleted(report: unknown): void
+  onAnalysisCompleted?(analysis: unknown): void
+  promptNewProjectPath?(suggestedFilename: string): Promise<string | null>
 }
 
 function toJsonRecord(value: unknown): Record<string, unknown> {
@@ -94,6 +101,272 @@ function summarizeModelUsages(doc: any): Record<string, string[]> {
   return usages
 }
 
+export function formatFixedDecimal(num: number): string {
+  if (!Number.isFinite(num)) throw new Error('Scaled geometric quantity became non-finite.')
+  if (Object.is(num, 0) || Object.is(num, -0) || num === 0) return '0'
+  const sign = num < 0 ? '-' : ''
+  const abs = Math.abs(num)
+  const expStr = abs.toPrecision(12)
+  const [mantissaRaw, expPart] = expStr.toLowerCase().split('e')
+  if (!expPart) {
+    const trimmed = mantissaRaw.includes('.') ? mantissaRaw.replace(/\.?0+$/, '') : mantissaRaw
+    return trimmed === '0' ? '0' : `${sign}${trimmed}`
+  }
+  const exp = Number(expPart)
+  const digits = mantissaRaw.replace('.', '').replace(/0+$/, '') || '0'
+  if (digits === '0') return '0'
+  const pointPos = exp + 1
+  if (pointPos <= 0) return `${sign}0.${'0'.repeat(-pointPos)}${digits}`
+  if (pointPos >= digits.length) return `${sign}${digits}${'0'.repeat(pointPos - digits.length)}`
+  return `${sign}${digits.slice(0, pointPos)}.${digits.slice(pointPos)}`
+}
+
+function scaleMmPrimitive(value: unknown, scaleFactor: number): unknown {
+  if (typeof value === 'boolean' || value === null || value === undefined) return value
+  if (typeof value === 'number') {
+    const scaled = Number((value * scaleFactor).toPrecision(12))
+    if (!Number.isFinite(scaled)) throw new Error('Scaled numeric coordinate became non-finite.')
+    return scaled
+  }
+  if (typeof value === 'string') {
+    const num = Number(value)
+    if (!Number.isFinite(num)) return value
+    return formatFixedDecimal(num * scaleFactor)
+  }
+  if (Array.isArray(value)) return value.map(item => scaleMmPrimitive(item, scaleFactor))
+  return value
+}
+
+export function scaleNativeProjectGeometry(doc: any, scaleFactor: number): any {
+  if (typeof scaleFactor !== 'number' || !Number.isFinite(scaleFactor) || scaleFactor < 0.01 || scaleFactor > 100) {
+    throw new Error('scaleFactor must be a finite positive number between 0.01 and 100.')
+  }
+  if (Math.abs(scaleFactor - 1) <= 1e-12) return doc
+  if (Array.isArray(doc?.components) && doc.components.some((c: any) => c?.product?.optical_sku && !c?.optical_model_id)) {
+    throw new Error('Uniform geometric scaling cannot be applied to off-the-shelf catalog SKU components; convert catalog parts to declared optical models first.')
+  }
+  const visit = (node: unknown): unknown => {
+    if (Array.isArray(node)) return node.map(visit)
+    if (!node || typeof node !== 'object') return node
+    const out: Record<string, unknown> = {}
+    for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
+      if (key === 'aspheric_coefficients' && Array.isArray(val)) {
+        out[key] = val.map((coeff, idx) => {
+          const factor = scaleFactor ** -(2 * idx + 3)
+          if (typeof coeff === 'string') {
+            const num = Number(coeff)
+            if (!Number.isFinite(num)) throw new Error(`Invalid aspheric coefficient at index ${idx}.`)
+            return formatFixedDecimal(num * factor)
+          }
+          if (typeof coeff === 'number') {
+            const scaled = Number((coeff * factor).toPrecision(12))
+            if (!Number.isFinite(scaled)) throw new Error(`Scaled aspheric coefficient overflowed at index ${idx}.`)
+            return scaled
+          }
+          return coeff
+        })
+      } else if (key.endsWith('_mm') && key !== 'absorption_coefficient_per_mm') {
+        out[key] = scaleMmPrimitive(val, scaleFactor)
+      } else {
+        out[key] = visit(val)
+      }
+    }
+    return out
+  }
+  return visit(doc)
+}
+
+function applyObservationOverride(doc: any, args: Record<string, unknown>): void {
+  if (!Array.isArray(doc?.observations) || doc.observations.length === 0) return
+  const hw = typeof args.observationHalfWidthMm === 'number' && Number.isFinite(args.observationHalfWidthMm) && args.observationHalfWidthMm > 0
+    ? args.observationHalfWidthMm
+    : undefined
+  const hh = typeof args.observationHalfHeightMm === 'number' && Number.isFinite(args.observationHalfHeightMm) && args.observationHalfHeightMm > 0
+    ? args.observationHalfHeightMm
+    : undefined
+  const rad = typeof args.observationRadiusMm === 'number' && Number.isFinite(args.observationRadiusMm) && args.observationRadiusMm > 0
+    ? args.observationRadiusMm
+    : undefined
+  if (hw !== undefined && hh !== undefined) {
+    doc.observations[0].aperture = {
+      shape: 'rectangle',
+      half_width_mm: Number(hw.toPrecision(12)),
+      half_height_mm: Number(hh.toPrecision(12)),
+    }
+  } else if (rad !== undefined) {
+    doc.observations[0].aperture = {
+      shape: 'circle',
+      radius_mm: Number(rad.toPrecision(12)),
+      center_offset_mm: [0, 0],
+      obstruction_radius_mm: 0,
+    }
+  }
+}
+
+function summarizeProjectCounts(doc: any): string {
+  const comps = Array.isArray(doc?.components) ? doc.components.length : 0
+  const models = Array.isArray(doc?.optical_models) ? doc.optical_models.length : 0
+  let surfaces = 0
+  for (const m of doc?.optical_models ?? []) {
+    if (Array.isArray(m?.model?.surfaces)) surfaces += m.model.surfaces.length
+  }
+  const obs = Array.isArray(doc?.observations) ? doc.observations.length : 0
+  return `${comps} component(s), ${models} model(s), ${surfaces} surface(s), ${obs} observation(s)`
+}
+
+function sanitizeSuggestedFilename(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback
+  const base = basename(raw.trim()).replace(/[<>:"/\\|?*\x00-\x1f]+/g, '-').replace(/^\.+/, '')
+  if (!base) return fallback
+  return extname(base).toLowerCase() === '.json' ? base : `${base}.json`
+}
+
+async function createInteropStageDir(host: OpticalToolHost): Promise<string> {
+  const root = join(host.workspace.engine.root, 'interop')
+  await mkdir(root, { recursive: true })
+  return mkdtemp(join(root, 'agent-design-'))
+}
+
+function formatKitDiagnostic(stdout: string, stderr: string, fallback: string): string {
+  for (const raw of [stdout.trim(), stderr.trim()]) {
+    if (!raw) continue
+    try {
+      const parsed = JSON.parse(raw)
+      const err = parsed?.error
+      if (err && typeof err === 'object') {
+        const code = typeof err.code === 'string' ? err.code : 'ERROR'
+        const message = typeof err.message === 'string' ? err.message : fallback
+        const problems = Array.isArray(err.problems) && err.problems.length > 0
+          ? ` Problems: ${JSON.stringify(err.problems.slice(0, 6))}`
+          : ''
+        return `Kit refused (${code}): ${message}${problems}`
+      }
+      if (parsed?.status === 'REFUSED' || parsed?.ok === false) {
+        return `Engine/Kit refused: ${raw.slice(0, 2000)}`
+      }
+    } catch {
+      // fall through to raw text
+    }
+  }
+  return (stderr.trim() || stdout.trim() || fallback).slice(0, 2400)
+}
+
+async function verifyAndCommitNativeDesign(
+  host: OpticalToolHost,
+  before: ExternalStateBinding | undefined,
+  candidateDoc: unknown,
+  options: { suggestedFilename: string; originEvidence?: unknown },
+): Promise<
+  | { ok: true; project: Awaited<ReturnType<typeof host.workspace.store.load>>; action: 'opened' | 'saved'; projectHash: string; stateChange?: { before: ExternalStateBinding; after: ExternalStateBinding } }
+  | { ok: false; error: string }
+> {
+  if (!candidateDoc || typeof candidateDoc !== 'object' || Array.isArray(candidateDoc)) {
+    return { ok: false, error: 'Project design must be a valid JSON object.' }
+  }
+  const obj = candidateDoc as Record<string, unknown>
+  if (obj.schema !== 'opensci.project' || String(obj.project_schema_version ?? '') !== '2.0') {
+    return { ok: false, error: 'Project design must declare schema="opensci.project" and project_schema_version="2.0".' }
+  }
+  const formattedText = `${JSON.stringify(obj, null, 2)}\n`
+  const candidateBytes = Buffer.from(formattedText, 'utf8')
+  try {
+    inspectBytes(candidateBytes)
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : 'Invalid UTF-8 project JSON.' }
+  }
+
+  await host.workspace.engine.doctor()
+  const stageDir = await createInteropStageDir(host)
+  let projectHash = ''
+  try {
+    const stagedFile = join(stageDir, 'candidate.json')
+    await writeFile(stagedFile, candidateBytes, { flag: 'wx' })
+    const store = host.workspace.store
+    const patternDir = store.loaded && store.path ? dirname(store.path) : stageDir
+    const check = await host.workspace.engine.command(
+      ['project', 'check', stagedFile, '--pattern-dir', patternDir],
+      patternDir,
+      text => host.onProgress(text),
+    )
+    if (check.truncated) {
+      return { ok: false, error: 'os-optics project check output exceeded safety bounds.' }
+    }
+    let checkJson: any = null
+    try { checkJson = JSON.parse(check.stdout) } catch { checkJson = null }
+    if (check.exitCode !== 0 || typeof checkJson?.project_hash !== 'string' || !checkJson.project_hash) {
+      const diag = check.stdout.trim() || check.stderr.trim() || 'Unknown Engine schema/geometry error.'
+      return { ok: false, error: `os-optics project check refused this design: ${diag.slice(0, 2400)}` }
+    }
+    projectHash = checkJson.project_hash
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+  }
+
+  const store = host.workspace.store
+  if (store.loaded && store.path) {
+    const activePath = store.path
+    const project = await store.replaceFromEngine(formattedText)
+    if (options.originEvidence !== undefined) {
+      let existingOriginPayload: unknown = undefined
+      try {
+        const existingBuf = await readNotices(activePath)
+        if (existingBuf) existingOriginPayload = JSON.parse(existingBuf.toString('utf8'))?.payload
+      } catch {
+        existingOriginPayload = undefined
+      }
+      const combinedEvidence = existingOriginPayload
+        ? { previousOrigin: existingOriginPayload, adoptedOrigin: options.originEvidence }
+        : options.originEvidence
+      await atomicWrite(`${activePath}.notices.json`, noticeBytes(candidateBytes, combinedEvidence))
+    }
+    host.onProjectMutated({ status: 'ok', project, action: 'saved' })
+    if (before) {
+      const after = host.getBinding()
+      if (!after) throw new Error('Project binding disappeared after design update.')
+      return { ok: true, project, action: 'saved', projectHash, stateChange: { before, after } }
+    }
+    return { ok: true, project, action: 'saved', projectHash }
+  }
+
+  if (!host.promptNewProjectPath) {
+    return { ok: false, error: 'No native project is currently open and interactive Save As dialog is unavailable.' }
+  }
+  const chosen = await host.promptNewProjectPath(options.suggestedFilename)
+  if (!chosen) {
+    return { ok: false, error: 'Save dialog was cancelled by user; no project file was created.' }
+  }
+  if (extname(chosen).toLowerCase() !== '.json') {
+    return { ok: false, error: 'Choose a .json filename for the native project.' }
+  }
+  await safeResourcePath(dirname(chosen), basename(chosen))
+  await assertNewProjectDestination(chosen)
+
+  const tempStage = await mkdtemp(join(dirname(chosen), '.rimeoptics-agent-save-'))
+  const linked: string[] = []
+  try {
+    const stagedProj = join(tempStage, 'project.json')
+    const f = await open(stagedProj, 'wx', 0o600)
+    try { await f.writeFile(candidateBytes); await f.sync() } finally { await f.close() }
+    if (options.originEvidence !== undefined) {
+      const stagedNotices = join(tempStage, 'notices.json')
+      await writeFile(stagedNotices, noticeBytes(candidateBytes, options.originEvidence), { flag: 'wx' })
+      await link(stagedNotices, `${chosen}.notices.json`)
+      linked.push(`${chosen}.notices.json`)
+    }
+    await link(stagedProj, chosen)
+    linked.push(chosen)
+  } catch (e) {
+    for (const p of linked) await unlink(p).catch(() => {})
+    throw e
+  } finally {
+    await rm(tempStage, { recursive: true, force: true }).catch(() => {})
+  }
+
+  const project = await store.load(chosen)
+  host.onProjectMutated({ status: 'ok', project, action: 'opened' })
+  return { ok: true, project, action: 'opened', projectHash }
+}
+
 export function buildMutatingToolProposal(host: OpticalToolHost, toolName: string, args: Record<string, unknown> | null): AgentProposalPayload {
   if (toolName === 'prepare_private_runtime') {
     return {
@@ -108,18 +381,128 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
     }
   }
   const store = host.workspace.store
+  let currentDoc: any = null
+  if (store.loaded) {
+    try { currentDoc = JSON.parse(store.snapshot().text) } catch { currentDoc = null }
+  }
+
+  if (toolName === 'load_library_resource_to_workspace') {
+    const kind = args?.kind === 'case' ? 'case' : 'lens'
+    const id = typeof args?.id === 'string' && args.id.trim() ? args.id.trim() : '?'
+    const cfg = typeof args?.configuration === 'string' && args.configuration.trim() ? args.configuration.trim() : null
+    const scale = typeof args?.scaleFactor === 'number' && Number.isFinite(args.scaleFactor) ? args.scaleFactor : undefined
+    const suggested = sanitizeSuggestedFilename(args?.suggestedFilename, `${id}.json`)
+    const fields: AgentProposalFieldDiff[] = [
+      {
+        label: 'Target workspace project',
+        before: store.loaded ? `${store.snapshot().name} (${summarizeProjectCounts(currentDoc)})` : '(no open project)',
+        after: store.loaded ? `Replace active ${store.snapshot().name} (with Undo backup)` : `Save & open new ${suggested}`,
+      },
+      {
+        label: 'Library starting point',
+        before: store.loaded ? 'current prescription' : 'empty workbench',
+        after: `${kind}:${id}${cfg ? ` [${cfg}]` : ''}`,
+      },
+    ]
+    if (scale !== undefined && Math.abs(scale - 1) > 1e-12) {
+      fields.push({
+        label: 'Uniform geometric scaleFactor',
+        before: '1.0× (library nominal)',
+        after: `${Number(scale.toPrecision(6))}× (scales _mm & aspheres)`,
+      })
+    }
+    const hw = typeof args?.observationHalfWidthMm === 'number' ? args.observationHalfWidthMm : undefined
+    const hh = typeof args?.observationHalfHeightMm === 'number' ? args.observationHalfHeightMm : undefined
+    const rad = typeof args?.observationRadiusMm === 'number' ? args.observationRadiusMm : undefined
+    if (hw !== undefined && hh !== undefined) {
+      fields.push({ label: 'Sensor aperture', before: 'library default', after: `rectangle ${hw * 2} × ${hh * 2} mm` })
+    } else if (rad !== undefined) {
+      fields.push({ label: 'Sensor image circle', before: 'library default', after: `circle radius ${rad} mm (Ø ${rad * 2} mm)` })
+    }
+    let warning: string | undefined
+    if (scale !== undefined && (!Number.isFinite(scale) || scale < 0.01 || scale > 100)) {
+      warning = 'scaleFactor must be between 0.01 and 100.'
+    }
+    return {
+      kind: 'load_resource',
+      toolName,
+      summary: `Load verified ${kind === 'case' ? 'Kit engineering case' : 'lens prescription'} ${id} into workspace`,
+      fields,
+      scopeNote: store.loaded
+        ? 'Validates via os-optics project check, creates .backup-<uuid>, preserves Ctrl+Z Undo and origin attribution notices, and synchronizes the left Design views.'
+        : 'Validates via os-optics project check, prompts for a new .json save path, writes origin attribution notices, and opens the project in the Design views.',
+      ...(warning ? { warning } : {}),
+    }
+  }
+
+  if (toolName === 'apply_native_project_design') {
+    const summaryText = typeof args?.summary === 'string' && args.summary.trim()
+      ? args.summary.trim().slice(0, 200)
+      : 'Apply Engine-validated optical system design to workspace'
+    const suggested = sanitizeSuggestedFilename(args?.suggestedFilename, 'optical-design.json')
+    const hasZmx = typeof args?.zmxPrescription === 'string' && args.zmxPrescription.trim().length > 0
+    const hasEdits = Array.isArray(args?.kitEdits) && args!.kitEdits.length > 0
+    const hasJson = args?.projectJson !== undefined && args?.projectJson !== null
+    let warning: string | undefined
+    let afterDesc = 'opensci.project 2.0'
+    if (hasZmx) {
+      const surfMatches = String(args!.zmxPrescription).match(/^\s*SURF\s+\d+/gm)
+      afterDesc = `Sequential prescription (${surfMatches?.length ?? '?'} SURF blocks → opensci.project 2.0)`
+    } else if (hasEdits) {
+      afterDesc = `${(args!.kitEdits as unknown[]).length} atomic os-optics-kit edit operation(s)`
+      if (!store.loaded) warning = 'kitEdits requires an already-open project; use zmxPrescription or load_library_resource_to_workspace when starting without an open project.'
+    } else if (hasJson) {
+      try {
+        const parsed = typeof args!.projectJson === 'string' ? JSON.parse(args!.projectJson) : args!.projectJson
+        afterDesc = `opensci.project 2.0 (${summarizeProjectCounts(parsed)})`
+      } catch {
+        warning = 'projectJson is not valid JSON.'
+      }
+    } else {
+      warning = 'Provide zmxPrescription, kitEdits, or projectJson.'
+    }
+    const fields: AgentProposalFieldDiff[] = [
+      {
+        label: 'Target workspace project',
+        before: store.loaded ? `${store.snapshot().name} (${summarizeProjectCounts(currentDoc)})` : '(no open project)',
+        after: store.loaded ? `Update ${store.snapshot().name} (with Undo backup)` : `Save & open new ${suggested}`,
+      },
+      {
+        label: 'Design payload',
+        before: store.loaded ? summarizeProjectCounts(currentDoc) : 'empty workbench',
+        after: afterDesc,
+      },
+    ]
+    if (typeof args?.scaleFactor === 'number' && Number.isFinite(args.scaleFactor) && Math.abs(args.scaleFactor - 1) > 1e-12) {
+      fields.push({
+        label: 'Uniform geometric scaleFactor',
+        before: '1.0×',
+        after: `${Number(args.scaleFactor.toPrecision(6))}×`,
+      })
+    }
+    return {
+      kind: 'apply_design',
+      toolName,
+      summary: summaryText,
+      fields,
+      scopeNote: store.loaded
+        ? 'Verified by real os-optics project check before commit; preserves .backup-<uuid> and Ctrl+Z Undo history, and immediately updates the left Project Explorer and Native Components.'
+        : 'Verified by real os-optics project check before prompting for a new .json destination, then opens directly into the left Project Explorer and Native Components.',
+      ...(warning ? { warning } : {}),
+    }
+  }
+
   if (!store.loaded) {
     return {
       kind: toolName === 'adopt_optimization_candidate' ? 'adopt_optimization' : toolName === 'edit_component_pose' ? 'pose_edit' : 'model_edit',
       toolName,
       summary: 'No active project is currently open.',
       fields: [],
-      warning: 'Open a native JSON project before applying edits.',
+      warning: 'Open a native JSON project first, or use load_library_resource_to_workspace / apply_native_project_design to create and load one.',
     }
   }
 
-  let doc: any = null
-  try { doc = JSON.parse(store.snapshot().text) } catch { doc = null }
+  const doc = currentDoc
 
   if (toolName === 'edit_component_pose') {
     const instanceId = typeof args?.instanceId === 'string' ? args.instanceId : '?'
@@ -690,7 +1073,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
     async execute() {
       const before = host.getBinding()
-      if (!store.loaded || !before) return failResult('Open a native project before running a simulation.')
+      if (!store.loaded) return failResult('Open or load a native project before running a simulation.')
       try {
         const report = await host.operations.run('run', () => host.workspace.run(text => host.onProgress(text)))
         host.onCalculationCompleted(report)
@@ -747,7 +1130,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
     async execute(args) {
       const before = host.getBinding()
-      if (!store.loaded || !before) return failResult('Open and run a project before requesting analysis.')
+      if (!store.loaded) return failResult('Open and run a project before requesting analysis.')
       try {
         const cleanArgs: Record<string, unknown> = {}
         for (const [k, v] of Object.entries(args)) {
@@ -765,6 +1148,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
             receipt: { operationId: String(answer.analysisId) },
           }
         }
+        host.onAnalysisCompleted?.(answer)
         let compactData: unknown = answer.data
         const serialized = JSON.stringify(compactData ?? null)
         if (serialized.length > 24000 && compactData && typeof compactData === 'object' && !Array.isArray(compactData)) {
@@ -811,7 +1195,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
     async execute(args) {
       const before = host.getBinding()
-      if (!store.loaded || !before) return failResult('Open the optimization project first.')
+      if (!store.loaded) return failResult('Open the optimization project first.')
       try {
         if (args.action === 'load_template') {
           const spec = await host.operations.run('optimization:load', () => host.optimization.load())
@@ -875,20 +1259,24 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
     async execute(args) {
       const before = host.getBinding()
-      if (!store.loaded || !before) return failResult('Open a project first.')
+      if (!store.loaded) return failResult('Open a project first.')
       try {
         const validated = validateEdit({ instanceId: args.instanceId, position: args.position })
         const project = await host.workspace.edit(validated)
-        const after = host.getBinding()
-        if (!after) throw new Error('Project binding disappeared after pose edit.')
         host.onProjectMutated({ status: 'ok', project, action: 'saved' })
+        let receipt: DurableToolExecution['receipt']
+        if (before) {
+          const after = host.getBinding()
+          if (!after) throw new Error('Project binding disappeared after pose edit.')
+          receipt = { stateChange: { before, after } }
+        }
         return {
           result: {
             success: true,
             message: `Updated ${validated.instanceId} absolute pose to [${validated.position.join(', ')}] mm. Previous calculations are now stale; run_simulation to evaluate.`,
             data: toJsonRecord({ instanceId: validated.instanceId, positionMm: validated.position }),
           },
-          receipt: { stateChange: { before, after } },
+          ...(receipt ? { receipt } : {}),
         }
       } catch (e) {
         if (!sameBinding(before, host.getBinding())) throw e
@@ -913,20 +1301,24 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
     async execute(args) {
       const before = host.getBinding()
-      if (!store.loaded || !before) return failResult('Open a project first.')
+      if (!store.loaded) return failResult('Open a project first.')
       const payload = (args.edit && typeof args.edit === 'object' && !Array.isArray(args.edit) ? args.edit : args) as ModelEdit
       try {
         const project = await host.workspace.editModel(payload)
-        const after = host.getBinding()
-        if (!after) throw new Error('Project binding disappeared after model edit.')
         host.onProjectMutated({ status: 'ok', project, action: 'saved' })
+        let receipt: DurableToolExecution['receipt']
+        if (before) {
+          const after = host.getBinding()
+          if (!after) throw new Error('Project binding disappeared after model edit.')
+          receipt = { stateChange: { before, after } }
+        }
         return {
           result: {
             success: true,
             message: `Committed native model edit (${payload.kind}) with Engine forward + inverse verification. Previous calculations are cleared as stale.`,
             data: toJsonRecord({ edit: payload, projectName: project.name }),
           },
-          receipt: { stateChange: { before, after } },
+          ...(receipt ? { receipt } : {}),
         }
       } catch (e) {
         if (!sameBinding(before, host.getBinding())) throw e
@@ -948,24 +1340,221 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
     async execute(args) {
       const before = host.getBinding()
-      if (!store.loaded || !before) return failResult('Open a project first.')
+      if (!store.loaded) return failResult('Open a project first.')
       const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
       try {
         const project = await host.operations.run('optimization:adopt', () => host.optimization.adopt(taskId), false)
-        const after = host.getBinding()
-        if (!after) throw new Error('Project binding disappeared after optimization adoption.')
         host.onProjectMutated({ status: 'ok', project, action: 'saved' })
+        let receipt: DurableToolExecution['receipt'] = { operationId: taskId }
+        if (before) {
+          const after = host.getBinding()
+          if (!after) throw new Error('Project binding disappeared after optimization adoption.')
+          receipt = { operationId: taskId, stateChange: { before, after } }
+        }
         return {
           result: {
             success: true,
             message: `Adopted verified optimization candidate ${taskId} into ${project.name}.`,
             data: toJsonRecord({ taskId, projectName: project.name }),
           },
-          receipt: { operationId: taskId, stateChange: { before, after } },
+          receipt,
         }
       } catch (e) {
         if (!sameBinding(before, host.getBinding())) throw e
         return failResult(e instanceof Error ? e.message : 'Optimization candidate adoption refused.')
+      }
+    },
+  }
+
+  const loadLibraryResourceTool: DurableAgentTool = {
+    name: 'load_library_resource_to_workspace',
+    description: 'Materialize a matched os-optics-lens prescription (kind="lens", id) or os-optics-kit engineering case (kind="case", id) directly into the active RimeOptics Design workspace (replaces active open project with Undo backup, or prompts Save As if no project is open). Supports optional uniform focal-length scaling (scaleFactor = targetEfl / libraryEfl, preserving F/# and FOV while scaling _mm geometry & aspheric coefficients) and sensor observation aperture sizing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['lens', 'case'], description: '"lens" for os-optics-lens record_id or "case" for os-optics-kit case name.' },
+        id: { type: 'string', description: 'Lens record_id (e.g. "lens-00219ae7141e") or Kit case name.' },
+        configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration lenses.' },
+        scaleFactor: { type: 'number', description: 'Optional uniform geometric scale factor (0.01..100), e.g. targetEflMm / libraryEflMm (2.6 / 8.15 = 0.3190184) to hit an exact focal length while preserving F/# and FOV.' },
+        observationHalfWidthMm: { type: 'number', description: 'Optional rectangular sensor half-width in mm (e.g. 4.8 for a 9.6×7.2 mm 1/1.3" sensor); provide together with observationHalfHeightMm.' },
+        observationHalfHeightMm: { type: 'number', description: 'Optional rectangular sensor half-height in mm (e.g. 3.6 for a 9.6×7.2 mm 1/1.3" sensor).' },
+        observationRadiusMm: { type: 'number', description: 'Optional circular image-plane radius in mm (e.g. 6.0 for Ø12.0 mm image circle) when rectangular half-widths are not used.' },
+        suggestedFilename: { type: 'string', description: 'Suggested .json filename when saving a new project (e.g. "fisheye-2p6mm.json").' },
+      },
+      required: ['kind', 'id'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
+    async execute(args) {
+      const before = host.getBinding()
+      try {
+        const kind = args.kind === 'case' ? 'case' : args.kind === 'lens' ? 'lens' : ''
+        const id = typeof args.id === 'string' ? args.id.trim() : ''
+        if (!kind || !id) return failResult('Provide valid kind ("lens" or "case") and resource id.')
+        const cfg = typeof args.configuration === 'string' && args.configuration.trim() ? args.configuration.trim() : null
+        const preview = kind === 'case'
+          ? await host.interop.case(id)
+          : await host.interop.lens(id, cfg)
+        let candidateDoc = JSON.parse(preview.native)
+        if (args.scaleFactor !== undefined && args.scaleFactor !== null) {
+          if (typeof args.scaleFactor !== 'number' || !Number.isFinite(args.scaleFactor)) {
+            return failResult('scaleFactor must be a finite positive number.')
+          }
+          candidateDoc = scaleNativeProjectGeometry(candidateDoc, args.scaleFactor)
+        }
+        applyObservationOverride(candidateDoc, args)
+        const suggestedFilename = sanitizeSuggestedFilename(args.suggestedFilename, `${id}.json`)
+        const committed = await verifyAndCommitNativeDesign(host, before, candidateDoc, {
+          suggestedFilename,
+          originEvidence: preview.notices,
+        })
+        if (!committed.ok) return failResult(committed.error)
+        return {
+          result: {
+            success: true,
+            message: `Loaded ${kind} ${id}${typeof args.scaleFactor === 'number' ? ` (scaled ${Number(args.scaleFactor.toPrecision(6))}×)` : ''} into workspace project ${committed.project.name} (${summarizeProjectCounts(candidateDoc)}; Engine project_hash=${committed.projectHash.slice(0, 12)}…). Call run_simulation now to synchronize the Optical Path and Analysis views.`,
+            data: toJsonRecord({
+              projectName: committed.project.name,
+              action: committed.action,
+              projectHash: committed.projectHash,
+              sourceKind: kind,
+              sourceId: id,
+              scaleFactor: typeof args.scaleFactor === 'number' ? args.scaleFactor : 1,
+              summary: summarizeProjectCounts(candidateDoc),
+            }),
+          },
+          ...(committed.stateChange ? { receipt: { stateChange: committed.stateChange } } : {}),
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(formatToolError(e, 'Failed to load library resource into workspace.'))
+      }
+    },
+  }
+
+  const applyNativeDesignTool: DurableAgentTool = {
+    name: 'apply_native_project_design',
+    description: 'Author, compile, or batch-update a complete optical system and synchronize it directly into the active RimeOptics Design workspace (requires user approval and passes real os-optics project check). Choose ONE of: (1) zmxPrescription: standard sequential .zmx/.seq text (VERS, MODE SEQ, UNIT MM, ENPD, FTYP, XFLN/YFLN, FWGN, WAVM, PWAV, SURF 0..N with CURV, DISZ, GLAS <catalog_name> or "GLAS ___BLANK 1 0 <nd> <vd>", DIAM semi-diameter, STOP, CONI, PARM) compiled by os-optics-kit import-prescription into opensci.project 2.0; (2) kitEdits: atomic batch array of os-optics-kit edit operations on the open project (set_component_pose, set_observation_pose, set_observation, set_source_model, set_target, set_optical_model_value, transform); or (3) projectJson: complete opensci.project 2.0 JSON.',
+    parameters: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string', description: 'Concise engineering summary shown on the user approval card.' },
+        zmxPrescription: { type: 'string', description: 'Sequential .zmx (or .seq) prescription text to compile into a complete opensci.project 2.0 native system. Note: in .zmx, DIAM is semi-diameter (clear_radius_mm) and every curved surface must satisfy |1/CURV| >= element max semi-diameter unless MEMA is set.' },
+        prescriptionFormat: { type: 'string', enum: ['zmx', 'seq'], description: 'Format of zmxPrescription (default "zmx").' },
+        kitEdits: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Batch of os-optics-kit edit operations against the currently open project, e.g. [{"op":"set_optical_model_value","model_id":"LENS-L1","path":"/surfaces/0/radius_mm","value":12.4}, {"op":"set_observation","observation_id":"image_plane","changes":{"aperture":{"shape":"rectangle","half_width_mm":4.8,"half_height_mm":3.6}}}].',
+        },
+        projectJson: {
+          description: 'Complete opensci.project 2.0 JSON object (or serialized JSON string).',
+        },
+        scaleFactor: { type: 'number', description: 'Optional uniform geometric scaleFactor (0.01..100) applied after compiling/parsing.' },
+        observationHalfWidthMm: { type: 'number', description: 'Optional rectangular sensor half-width in mm (provide with observationHalfHeightMm).' },
+        observationHalfHeightMm: { type: 'number', description: 'Optional rectangular sensor half-height in mm.' },
+        observationRadiusMm: { type: 'number', description: 'Optional circular observation radius in mm.' },
+        suggestedFilename: { type: 'string', description: 'Suggested .json filename when no project is currently open (e.g. "fisheye-2p6mm.json").' },
+      },
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: true },
+    async execute(args) {
+      const before = host.getBinding()
+      try {
+        await host.workspace.engine.doctor()
+        let candidateDoc: any = null
+
+        if (typeof args.zmxPrescription === 'string' && args.zmxPrescription.trim()) {
+          const ext = args.prescriptionFormat === 'seq' ? '.seq' : '.zmx'
+          const stageDir = await createInteropStageDir(host)
+          try {
+            const srcFile = join(stageDir, `design${ext}`)
+            const outFile = join(stageDir, 'compiled.project.json')
+            await writeFile(srcFile, args.zmxPrescription, { encoding: 'utf8', flag: 'wx' })
+            const r = await execute(
+              host.workspace.engine.python,
+              ['-I', '-m', 'os_optics_kit', 'import-prescription', srcFile, '--out', outFile, '--audit', '--unknown-glass', 'substitute_any_maker'],
+              stageDir,
+              runtimeEnvironment(host.workspace.engine.root),
+              text => host.onProgress(text),
+            )
+            if (r.truncated) return failResult('Prescription import output exceeded safety bounds.')
+            if (r.exitCode !== 0) {
+              return failResult(formatKitDiagnostic(r.stdout, r.stderr, 'Prescription compilation failed.'))
+            }
+            candidateDoc = JSON.parse(await readFile(outFile, 'utf8'))
+          } finally {
+            await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+          }
+        } else if (Array.isArray(args.kitEdits) && args.kitEdits.length > 0) {
+          if (!store.loaded) {
+            return failResult('kitEdits requires an active open project. Use zmxPrescription or load_library_resource_to_workspace when no project is open.')
+          }
+          const stageDir = await createInteropStageDir(host)
+          try {
+            const baseFile = join(stageDir, 'base.json')
+            const editsFile = join(stageDir, 'edits.json')
+            const outFile = join(stageDir, 'edited.json')
+            await writeFile(baseFile, store.bytes(), { flag: 'wx' })
+            const normalizedOps = args.kitEdits.map((item: any) => {
+              if (item && typeof item === 'object' && !Array.isArray(item) && typeof item.kind === 'string' && item.op === undefined) {
+                const { kind, ...rest } = item
+                return { op: kind, ...rest }
+              }
+              return item
+            })
+            await writeFile(editsFile, JSON.stringify(normalizedOps, null, 2), { encoding: 'utf8', flag: 'wx' })
+            const r = await execute(
+              host.workspace.engine.python,
+              ['-I', '-m', 'os_optics_kit', 'edit', baseFile, '--edits', editsFile, '--out', outFile],
+              stageDir,
+              runtimeEnvironment(host.workspace.engine.root),
+              text => host.onProgress(text),
+            )
+            if (r.truncated) return failResult('os-optics-kit edit output exceeded safety bounds.')
+            if (r.exitCode !== 0) {
+              return failResult(formatKitDiagnostic(r.stdout, r.stderr, 'Batch edit refused by os-optics-kit.'))
+            }
+            candidateDoc = JSON.parse(await readFile(outFile, 'utf8'))
+          } finally {
+            await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+          }
+        } else if (args.projectJson !== undefined && args.projectJson !== null) {
+          try {
+            candidateDoc = typeof args.projectJson === 'string' ? JSON.parse(args.projectJson) : JSON.parse(JSON.stringify(args.projectJson))
+          } catch (e) {
+            return failResult(`Invalid projectJson: ${e instanceof Error ? e.message : 'JSON parse error'}`)
+          }
+        } else {
+          return failResult('Provide one of zmxPrescription, kitEdits, or projectJson.')
+        }
+
+        if (args.scaleFactor !== undefined && args.scaleFactor !== null) {
+          if (typeof args.scaleFactor !== 'number' || !Number.isFinite(args.scaleFactor)) {
+            return failResult('scaleFactor must be a finite positive number.')
+          }
+          candidateDoc = scaleNativeProjectGeometry(candidateDoc, args.scaleFactor)
+        }
+        applyObservationOverride(candidateDoc, args)
+
+        const suggestedFilename = sanitizeSuggestedFilename(args.suggestedFilename, 'optical-design.json')
+        const committed = await verifyAndCommitNativeDesign(host, before, candidateDoc, { suggestedFilename })
+        if (!committed.ok) return failResult(committed.error)
+
+        return {
+          result: {
+            success: true,
+            message: `Applied and verified native optical design in ${committed.project.name} (${summarizeProjectCounts(candidateDoc)}; Engine project_hash=${committed.projectHash.slice(0, 12)}…). Call run_simulation now to synchronize the Optical Path and Analysis views.`,
+            data: toJsonRecord({
+              projectName: committed.project.name,
+              action: committed.action,
+              projectHash: committed.projectHash,
+              summary: summarizeProjectCounts(candidateDoc),
+            }),
+          },
+          ...(committed.stateChange ? { receipt: { stateChange: committed.stateChange } } : {}),
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(formatToolError(e, 'Applying optical design failed.'))
       }
     },
   }
@@ -976,6 +1565,8 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     prepareRuntimeTool,
     searchLensTool,
     inspectResourceTool,
+    loadLibraryResourceTool,
+    applyNativeDesignTool,
     listTasksTool,
     runSimulationTool,
     analyzeSimulationTool,

@@ -21,6 +21,7 @@ export interface AgentDockPanelProps {
   onMatchBrief: () => void
   onCopyPrompt: () => void
   onCalculationReport: (report: unknown) => void
+  onAnalysisReport?: (analysis: unknown) => void
   onLog: (message: string) => void
 }
 
@@ -36,6 +37,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
     onMatchBrief,
     onCopyPrompt,
     onCalculationReport,
+    onAnalysisReport,
     onLog,
   } = props
   const { t } = useI18n()
@@ -92,6 +94,8 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
         setStreamingCalls(packet.calls)
       } else if (packet.kind === 'calculation_completed') {
         onCalculationReport(packet.report)
+      } else if (packet.kind === 'analysis_completed') {
+        onAnalysisReport?.(packet.analysis)
       } else if (packet.kind === 'state') {
         setView(packet.view)
         if (packet.view.state !== 'running') {
@@ -100,7 +104,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
         }
       }
     })
-  }, [bridge, onCalculationReport])
+  }, [bridge, onCalculationReport, onAnalysisReport])
 
   useEffect(() => {
     if (!bridge?.agent) return
@@ -476,11 +480,23 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
         {view?.pendingApproval && (
           <section
             className="agent-approval-card"
-            aria-label={t(view.pendingApproval.proposal?.kind === 'prepare_runtime' ? 'agent.approvalRuntimeTitle' : 'agent.approvalTitle')}
+            aria-label={t(
+              view.pendingApproval.proposal?.kind === 'prepare_runtime'
+                ? 'agent.approvalRuntimeTitle'
+                : view.pendingApproval.proposal?.kind === 'load_resource' || view.pendingApproval.proposal?.kind === 'apply_design'
+                  ? 'agent.approvalDesignTitle'
+                  : 'agent.approvalTitle',
+            )}
           >
             <div className="agent-approval-head">
               <strong>
-                {t(view.pendingApproval.proposal?.kind === 'prepare_runtime' ? 'agent.approvalRuntimeTitle' : 'agent.approvalTitle')}
+                {t(
+                  view.pendingApproval.proposal?.kind === 'prepare_runtime'
+                    ? 'agent.approvalRuntimeTitle'
+                    : view.pendingApproval.proposal?.kind === 'load_resource' || view.pendingApproval.proposal?.kind === 'apply_design'
+                      ? 'agent.approvalDesignTitle'
+                      : 'agent.approvalTitle',
+                )}
               </strong>
               <code>{view.pendingApproval.toolName}</code>
             </div>
@@ -523,7 +539,13 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
                 disabled={isRunning || view.staleBindingConflict}
                 onClick={() => void handleApproval('allow')}
               >
-                {t(view.pendingApproval.proposal?.kind === 'prepare_runtime' ? 'agent.approveRuntime' : 'agent.approve')}
+                {t(
+                  view.pendingApproval.proposal?.kind === 'prepare_runtime'
+                    ? 'agent.approveRuntime'
+                    : !projectName && (view.pendingApproval.proposal?.kind === 'load_resource' || view.pendingApproval.proposal?.kind === 'apply_design')
+                      ? 'agent.approveNewProject'
+                      : 'agent.approve',
+                )}
               </button>
               <button
                 type="button"
