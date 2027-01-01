@@ -101,6 +101,8 @@ export type AgentStreamPacket =
   | { kind: 'calculation_completed'; report: unknown }
   | { kind: 'analysis_completed'; analysis: unknown }
   | { kind: 'tolerance_completed'; report: unknown }
+  | { kind: 'dfx_completed'; report: unknown }
+  | { kind: 'sweep_completed'; report: unknown }
 
 export type AgentRequest =
   | { kind: 'getState' }

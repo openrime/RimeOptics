@@ -53,6 +53,11 @@ export type ExportAnalysisRequest =
       theme?: 'light' | 'dark'
       showCompensated?: boolean
     }
+  | {
+      kind: 'sweepSvg'
+      taskId: string
+      theme?: 'light' | 'dark'
+    }
 
 export interface ProjectBridge {
   getLocale(): Promise<import('./i18n').Locale>

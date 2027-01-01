@@ -61,6 +61,8 @@ export function WorkspaceApp() {
   const [result, setResult] = useState<any>(null)
   const [externalAnalysis, setExternalAnalysis] = useState<any>(null)
   const [externalTolerance, setExternalTolerance] = useState<any>(null)
+  const [externalDfx, setExternalDfx] = useState<any>(null)
+  const [externalSweep, setExternalSweep] = useState<any>(null)
   const [panels] = useState(false)
   const [resources, setResources] = useState<any[]>([])
 
@@ -112,6 +114,8 @@ export function WorkspaceApp() {
       setResult(null)
       setExternalAnalysis(null)
       setExternalTolerance(null)
+      setExternalDfx(null)
+      setExternalSweep(null)
       setWizardOpen(false)
       setWizardError(null)
       setWizardRuntimeMissing(false)
@@ -172,6 +176,19 @@ export function WorkspaceApp() {
       const tr = toleranceReport as any
       if (tr?.taskId) log(t('science.returned', { taskId: String(tr.taskId) }))
     },
+    onDfx: (dfxReport: unknown) => {
+      setExternalDfx(dfxReport)
+      setTab('workspace')
+      setWorkspaceTab('analysis')
+      const dr = dfxReport as any
+      if (dr?.taskId) log(t('science.returned', { taskId: String(dr.taskId) }))
+    },
+    onSweep: (sweepReport: unknown) => {
+      setExternalSweep(sweepReport)
+      setTab('optimization')
+      const sr = sweepReport as any
+      if (sr?.taskId) log(t('science.returned', { taskId: String(sr.taskId) }))
+    },
   })
   agentSyncRef.current = {
     onCalculation: (report: unknown) => {
@@ -197,6 +214,19 @@ export function WorkspaceApp() {
       setWorkspaceTab('analysis')
       const tr = toleranceReport as any
       if (tr?.taskId) log(t('science.returned', { taskId: String(tr.taskId) }))
+    },
+    onDfx: (dfxReport: unknown) => {
+      setExternalDfx(dfxReport)
+      setTab('workspace')
+      setWorkspaceTab('analysis')
+      const dr = dfxReport as any
+      if (dr?.taskId) log(t('science.returned', { taskId: String(dr.taskId) }))
+    },
+    onSweep: (sweepReport: unknown) => {
+      setExternalSweep(sweepReport)
+      setTab('optimization')
+      const sr = sweepReport as any
+      if (sr?.taskId) log(t('science.returned', { taskId: String(sr.taskId) }))
     },
   }
 
@@ -233,6 +263,10 @@ export function WorkspaceApp() {
         agentSyncRef.current.onAnalysis(packet.analysis)
       } else if (packet.kind === 'tolerance_completed') {
         agentSyncRef.current.onTolerance(packet.report)
+      } else if (packet.kind === 'dfx_completed') {
+        agentSyncRef.current.onDfx(packet.report)
+      } else if (packet.kind === 'sweep_completed') {
+        agentSyncRef.current.onSweep(packet.report)
       }
     })
   }, [bridge])
@@ -604,6 +638,8 @@ export function WorkspaceApp() {
                 projectKey={project?.sessionId}
                 projectName={project?.name}
                 projectText={project?.text}
+                externalDfx={externalDfx}
+                externalSweep={externalSweep}
                 bridge={bridge}
                 theme={theme === 'light' ? 'light' : 'dark'}
                 busy={busy}
@@ -714,6 +750,7 @@ export function WorkspaceApp() {
                     report={result}
                     externalAnalysis={externalAnalysis}
                     externalTolerance={externalTolerance}
+                    externalDfx={externalDfx}
                     bridge={bridge}
                     theme={theme === 'light' ? 'light' : 'dark'}
                     busy={busy}

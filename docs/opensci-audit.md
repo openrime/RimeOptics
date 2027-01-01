@@ -12,6 +12,11 @@ covers:
   - src/main/tolerance.ts
   - src/renderer/prototype-layout-view.tsx
   - src/renderer/tolerance-view.tsx
+  - src/main/engineering-suite.ts
+  - src/shared/engineering-ledger.ts
+  - src/shared/wave-aberration.ts
+  - src/renderer/wave-aberration-view.tsx
+  - src/renderer/dfx-sweep-view.tsx
 ---
 
 # OpenSci (opensci-optics.com) 对标审计与 Prototype Layout / 公差分析借鉴方案
@@ -174,18 +179,18 @@ flowchart TD
 2. **多构型（变焦/浮动对焦）同轴对齐并排剖面（Small Multiples）**（`MultiConfigStackCanvas`）：多构型项目统一按共享传感器像面 $Z=0$ 对齐叠排，自动识别并高亮位移运动镜组，支持独立导出多构型对齐 SVG。
 3. **灵敏度与蒙特卡洛公差工作区**（`src/shared/tolerance.ts`、`src/main/tolerance.ts`、`src/renderer/tolerance-view.tsx`、`src/main/interop.ts`、`src/main/agent-tools.ts`）：支持原生声明目标（`os-optics-kit sensitivity / tolerance`）与成像镜头双密度收敛最差视场复色 MTF（`sensor-mtf`）双模式，内置 `Standard / Precision / Alignment` 三档自动预算生成与 `As-Built → Focus-Shim Compensated` 调焦垫片补偿对比；交付带 `target bounds` 合格区间阴影带、`plotted K of M` 异常样本独立分母槽及最差样本误差下钻的原生 SVG 直方图与灵敏度龙卷风图，打通 `tolerance-report` 审计导出，并向 `RimeAgent` 开放 `run_sensitivity_analysis` 与 `run_tolerance_study` 实时联动工具。
 
-### Phase P1：解锁「第一性原理可制造性账单 + 通用镜头优化/扫描 + 核心像质扩展」
+### Phase P1：解锁「第一性原理可制造性账单 + 通用镜头优化/扫描 + 核心像质扩展 + 动态技能知识库」（已落地交付 ✅）
 
-1. **第一性原理工程账单与 DFX 筛查卡片**：
-   - 调用 `inspect_optical_solids`（`os-optics project solids`）与 `os-optics-kit dfx check`，在组件页与分析页展示逐片中心厚度、边缘最小厚度、相邻最小净隙、最陡面倾角（标记 $D/2R > 1$ 超半球面）以及基于真实矢高回转体积积分的**裸玻璃/毛坯质量账单**。
-2. **解除 `OptimizationPanel` 的单案例硬编码锁**：
-   - 重构 `src/main/optimization.ts`，支持任意 `opensci.project` 2.0 项目从表面曲率、顶点位置、非球面系数或组件位姿勾选优化变量与边界，配置目标/MTF 约束运行 `os-optics-kit optimize` 与 1D/2D `os-optics-kit sweep` 参数扫描（配 SVG 扫描曲线与二参数热力图）。
-3. **核心波动像质与杂光分析补齐**：
-   - 在 `ScienceAnalysis` 快捷图标栏接入 Engine `results imaging`（衍射 PSF 热力图、衍射 vs 几何 MTF、包围能量 $D_{80}$）、`through-focus-imaging`（离焦 MTF 曲线）、`os-optics-kit fans` & `field`（标准子午/弧矢光线像差扇图 Ray Fan、场曲像散图）以及 `results ghosts`（双反射鬼像焦点位置与能量上界表）。
+1. **第一性原理工程账单与 DFX 筛查工作台**（`src/shared/engineering-ledger.ts`、`src/main/engineering-suite.ts`、`src/renderer/dfx-sweep-view.tsx`）：
+   - 已接入复合辛普森旋转曲面数值积分裸片/毛坯圆柱体积与诚实质量基准（严格区分 `DECLARED_DENSITY` 与 `CATEGORY_REFERENCE_ESTIMATE`）、逐片中心厚度/边缘厚度/最小厚度、相邻轴向空气净隙、最陡面倾角与 $D/2R$ 陡度告警，并整合 Engine `inspect_optical_solids` 与 `os-optics-kit dfx check`（`public-screening` `PUBLIC_SCREENING` DFM/DFA/DFT 规则集）及 `RimeAgent` `screen_dfx_manufacturability` 联动工具。
+2. **1D/2D 参数扫描与通用多变量有界优化**（`src/shared/engineering-ledger.ts`、`src/main/engineering-suite.ts`、`src/renderer/dfx-sweep-view.tsx`、`src/renderer/optimization-panel.tsx`）：
+   - 在完整保留既有 `interop-optimization` 扩束器夹具向后兼容性的基础上，开放面向任意 `opensci.project` 2.0 的表面曲率半径、局部顶点 Z、圆锥系数及组件位姿自由度发现器，支持 `kit-targets`（`os-optics-kit sweep`）与 `sensor-mtf` 双密度收敛最差视场 MTF 的 1D 响应曲线与 2D 热力图扫描（含 `sweepSvg` 出版级导出，完整保留 `OUT_OF_MODEL` 网格点），以及面向任意含声明目标项目的通用多变量 `os-optics-kit optimize`（强制校验 `REPRODUCED` + `dense` 双重验证门与 `os-optics project check` 复核采纳）及 `RimeAgent` `run_parameter_sweep` / `run_kit_optimization(action="run_generic")` 工具。
+3. **核心波动衍射像质、扇形像差与二次反射鬼像分析补齐**（`src/shared/wave-aberration.ts`、`src/renderer/wave-aberration-view.tsx`、`src/main/workspace.ts`、`src/main/science-export.ts`）：
+   - 已在 `ScienceAnalysis` 快捷图标栏、`Workspace.analyze`、`analysisSvg` 导出与 `RimeAgent` `analyze_simulation` 中接入 Engine `results imaging`（Strehl 比、像方 NA、2D 衍射 PSF 热力图、衍射 vs 衍射极限 MTF、圈入能量 $R_{50}/D_{80}$ 曲线，严格省略非 `KNOWN` 量并分块均值降采样 PSF 核防止超节点上限）、`os-optics-kit fans`（子午与弧矢横向光线像差与波前 OPD 扇形图）以及 `results ghosts`（二次反射鬼像焦点偏移与辐照度风险分布图及反射对台账）；并为 `RimeAgent` 挂载只读 `consult_optical_skill` 工具以实时查阅 `.runtime` 内置 `os-optics-kit skills list/show` 手册。
 
-### Phase P2：升级「AI 智能体技能挂载、设计树（Design Tree）与并行多方案对比」
+### Phase P2：升级「设计树（Design Tree）、高阶公差分组与并行多方案对比」
 
-1. **动态挂载 `os-optics-kit skills` 知识库**：为 `RimeAgent` 增加只读 `consult_optical_skill` 工具（按需读取 `.runtime` 中 `os-optics-kit skills list/show` 的最新命令与工作流规范），消除模型记忆漂移；同步修正代码与文案中硬编码的 `"2,803"` 为动态读取快照记录数（随 `os-optics-lens` 升级自动更新为 `2,805+`），并补齐 CSV 处方表导入与 `os-optics-lens compare` 多处方对比表。
+1. **高阶公差分组、CSV 处方表导入与多处方并排对比**：开放 `physical_groups`（同炉玻璃折射率 `shared`、二维径向偏心 `radial`、面形 `surface_pv`）与 `sensitivity --intervene` 干预归因；补齐 CSV 处方表导入、`through-focus-imaging` / `focal-field` / `os-optics-kit field & image` 实景卷积成像以及 `os-optics-lens compare` 多处方对比表。
 2. **接入 `os-optics-kit node` 设计树与沙箱自主迭代模式**：
    - 引入「用户主导（逐步审批）」与「分支自主探索（在 `.rimeoptics/` 沙箱设计树分支上自动连续完成检索 → 缩放 → 局部优化 → DFX/公差自检，仅在检出 `checkout` 合并回主项目文件时触发最终 Diff 审批卡）」双模式，可视化展示多方案分支（如宇瞳杯方案 A / B / C）指标对比表。
 

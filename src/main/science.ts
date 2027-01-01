@@ -21,7 +21,7 @@ export async function readScientific(resources: string, directory: string, name:
   return scientificJson(await readFile(path, 'utf8'))
 }
 
-export type AnalysisKind = 'describe' | 'power-budget' | 'targets' | 'rays' | 'wavefront' | 'readings' | 'sensor-imaging' | 'chromatic-aberration'
+export type AnalysisKind = 'describe' | 'power-budget' | 'targets' | 'rays' | 'wavefront' | 'readings' | 'sensor-imaging' | 'chromatic-aberration' | 'imaging' | 'ray-fans' | 'ghosts'
 
 export interface AnalysisRequest {
   taskId: string
@@ -39,7 +39,7 @@ export interface AnalysisRequest {
   chromatic?: ChromaticRequest
 }
 
-const ANALYSIS_KINDS: readonly AnalysisKind[] = ['describe', 'power-budget', 'targets', 'rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration']
+const ANALYSIS_KINDS: readonly AnalysisKind[] = ['describe', 'power-budget', 'targets', 'rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts']
 
 export function validateAnalysis(value: unknown): AnalysisRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid analysis request.')
@@ -54,13 +54,14 @@ export function validateAnalysis(value: unknown): AnalysisRequest {
     'taskId',
     'kind',
     'configuration',
-    ...(['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration'].includes(String(r.kind)) ? ['monitor'] : []),
+    ...(['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(String(r.kind)) ? ['monitor'] : []),
     ...(['rays', 'wavefront'].includes(String(r.kind)) ? ['path', 'crossing'] : []),
+    ...(r.kind === 'ray-fans' ? ['path'] : []),
     ...(r.kind === 'sensor-imaging' ? ['wavelength', 'angle', 'frequency', 'samples', 'stop', 'sensor'] : []),
     ...(r.kind === 'chromatic-aberration' ? ['wavelength', 'stop', 'chromatic'] : []),
   ]
   if (Object.keys(r).some(k => !allowed.includes(k))) throw new Error('Option not supported for this analysis.')
-  if (['wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration'].includes(String(r.kind)) && !r.monitor || r.kind === 'wavefront' && !r.path) throw new Error('Select a monitor and, for wavefront, a path.')
+  if (['wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(String(r.kind)) && !r.monitor || r.kind === 'wavefront' && !r.path) throw new Error('Select a monitor and, for wavefront, a path.')
   if (r.sensor !== undefined) validateSensor(r.sensor)
   if (r.chromatic !== undefined) validateChromatic(r.chromatic)
   return r as unknown as AnalysisRequest

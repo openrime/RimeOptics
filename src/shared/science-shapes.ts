@@ -1,3 +1,8 @@
+import {
+  validDiffractionImagingResult,
+  validGhostPathsResult,
+  validRayFansResult,
+} from './wave-aberration'
 // Validate fields consumed by scientific plots; bounded JSON alone is not a schema.
 export const record = (v: any): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v)
 export const vector = (v: any, n: number) => Array.isArray(v) && v.length === n && v.every(Number.isFinite)
@@ -74,8 +79,14 @@ export function assertPlotShape(kind: string, data: any) {
     ? !validSensorResult(data)
     : kind === 'chromatic-aberration'
       ? !validChromaticResult(data)
-      : ['rays', 'wavefront'].includes(kind)
-        ? !validRayResult(data, kind === 'wavefront')
-        : false
+      : kind === 'imaging'
+        ? !validDiffractionImagingResult(data)
+        : kind === 'ray-fans'
+          ? !validRayFansResult(data)
+          : kind === 'ghosts'
+            ? !validGhostPathsResult(data)
+            : ['rays', 'wavefront'].includes(kind)
+              ? !validRayResult(data, kind === 'wavefront')
+              : false
   if (bad) throw new Error(`Malformed ${kind} scientific fields; plot unavailable.`)
 }

@@ -10,6 +10,53 @@ import { Engine, runArgs, type CommandRecord } from './engine'
 import { ProjectStore, atomicWrite, inspectBytes } from './project-store'
 import { assertEquivalent, assertOnlyPoseChanged, poseOperation, validateEdit } from './native-edit'
 import { planModelEdit, assertPlannedResult, preserveNativeOmissions } from './model-editor'
+const DIFFRACTION_IMAGING_PYTHON = `
+import json, sys
+import os_optics.results as ores
+
+run_dir = sys.argv[1]
+monitor = sys.argv[2]
+try:
+    rr = ores.load_run(run_dir, verify=True)
+    raw_ans = rr.imaging(monitor)
+    doc = raw_ans.model_dump(mode='json', by_alias=True) if hasattr(raw_ans, 'model_dump') else (raw_ans.dict(by_alias=True) if hasattr(raw_ans, 'dict') else raw_ans)
+except Exception as exc:
+    code = getattr(exc, 'code', None) or exc.__class__.__name__
+    sys.stdout.write(json.dumps({'ok': False, 'error': {'code': str(code), 'message': str(exc)}}, ensure_ascii=True))
+    sys.exit(1)
+
+arrays = doc.get('arrays') if isinstance(doc, dict) else None
+if isinstance(arrays, dict):
+    for key, val in list(arrays.items()):
+        if not key.endswith('.psf') or not isinstance(val, dict):
+            continue
+        kernel = val.get('kernel')
+        if not isinstance(kernel, list) or len(kernel) <= 64 or not isinstance(kernel[0], list):
+            continue
+        n = len(kernel)
+        m = 64
+        down = []
+        for r in range(m):
+            r0 = (r * n) // m
+            r1 = max(r0 + 1, ((r + 1) * n) // m)
+            row_out = []
+            for c in range(m):
+                c0 = (c * n) // m
+                c1 = max(c0 + 1, ((c + 1) * n) // m)
+                total = 0.0
+                cnt = 0
+                for rr_i in range(r0, r1):
+                    krow = kernel[rr_i]
+                    for cc_i in range(c0, c1):
+                        total += float(krow[cc_i])
+                        cnt += 1
+                row_out.append(round(total / max(1, cnt), 8))
+            down.append(row_out)
+        val['native_samples'] = int(val.get('samples') or n)
+        val['kernel'] = down
+
+sys.stdout.write(json.dumps(doc, ensure_ascii=True))
+`
 const CHROMATIC_ANALYSIS_PYTHON = `
 import json, math, sys
 import os_optics.results as ores
@@ -622,6 +669,37 @@ export class Workspace {
         { envId: run.envId, root: run.root },
         () => this.engine.pythonCommand(['-c', CHROMATIC_ANALYSIS_PYTHON, targetDirectory, file], run.resources, progress, signal),
       )
+    } else if (request.kind === 'imaging') {
+      command = await this.engine.inEnvironment(
+        { envId: run.envId, root: run.root },
+        () => this.engine.pythonCommand(['-X', 'utf8', '-c', DIFFRACTION_IMAGING_PYTHON, targetDirectory, request.monitor!], run.resources, progress, signal),
+      )
+    } else if (request.kind === 'ray-fans') {
+      const outFile = join(directory, 'fans.json')
+      await assertSafeTaskWrite(run.resources, outFile)
+      const fanArgs = [
+        '-X',
+        'utf8',
+        '-m',
+        'os_optics_kit',
+        'fans',
+        targetDirectory,
+        '--monitor',
+        request.monitor!,
+        ...(request.path ? ['--path', request.path] : []),
+        '--out',
+        outFile,
+      ]
+      command = await this.engine.inEnvironment(
+        { envId: run.envId, root: run.root },
+        () => this.engine.pythonCommand(fanArgs, run.resources, progress, signal),
+      )
+      if (!command.cancelled && !command.truncated && command.exitCode === 0 && existsSync(outFile)) {
+        const stat = await lstat(outFile)
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 8 * 1024 * 1024) {
+          command = { ...command, stdout: await readFile(outFile, 'utf8') }
+        }
+      }
     } else {
       const args = ['results', request.kind, targetDirectory]
       if (request.monitor && request.kind !== 'readings' && request.kind !== 'sensor-imaging') args.push('--monitor', request.monitor)

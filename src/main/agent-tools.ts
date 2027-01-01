@@ -16,8 +16,14 @@ import { validateInterop } from '../shared/interop'
 import { reachableModels, type ModelEdit } from '../shared/model-editor'
 import { verificationPassed } from '../shared/optimization'
 import { buildDefaultToleranceConfig, TOLERANCE_TIERS, type ToleranceTier } from '../shared/tolerance'
+import {
+  buildDefaultGenericOptimizeConfig,
+  buildDefaultSweepConfig,
+  discoverProjectTunableParameters,
+} from '../shared/engineering-ledger'
 import type { ProjectResult } from '../shared/contracts'
 import { execute, runtimeEnvironment } from './engine'
+import type { EngineeringSuiteService } from './engineering-suite'
 import type { Interop } from './interop'
 import { planModelEdit } from './model-editor'
 import { validateEdit } from './native-edit'
@@ -36,6 +42,7 @@ export interface OpticalToolHost {
   readonly interop: Interop
   readonly optimization: Optimization
   readonly tolerance?: ToleranceService
+  readonly engineering?: EngineeringSuiteService
   getBinding(): ExternalStateBinding | undefined
   getSignal?(): AbortSignal | undefined
   onRuntimePrepared?(): Promise<void> | void
@@ -44,6 +51,8 @@ export interface OpticalToolHost {
   onCalculationCompleted(report: unknown): void
   onAnalysisCompleted?(analysis: unknown): void
   onToleranceCompleted?(report: unknown): void
+  onDfxCompleted?(report: unknown): void
+  onSweepCompleted?(report: unknown): void
   promptNewProjectPath?(suggestedFilename: string): Promise<string | null>
 }
 
@@ -832,25 +841,47 @@ export function createOpticalApprovalGate(host: OpticalToolHost): ApprovalGate {
       }
       if (name === 'adopt_optimization_candidate' && typeof args?.taskId === 'string' && host.workspace.store.loaded) {
         try {
-          const report = await host.optimization.read(args.taskId)
-          const sep = report.result?.best?.candidate?.separation
-          const currentL2 = JSON.parse(host.workspace.store.snapshot().text)?.components?.find((c: any) => c.instance_id === 'L2')?.nominal_pose?.position_mm?.[0]
+          let report: Awaited<ReturnType<typeof host.optimization.read>> | null = null
+          let isGeneric = false
+          if (host.engineering) {
+            try {
+              report = await host.engineering.readGenericOptimize(args.taskId)
+              isGeneric = true
+            } catch {
+              report = null
+            }
+          }
+          if (!report) {
+            report = await host.optimization.read(args.taskId)
+          }
+          const candidateObj = report.result?.best?.candidate
+          const fields: AgentProposalFieldDiff[] = isGeneric && candidateObj && typeof candidateObj === 'object'
+            ? Object.entries(candidateObj as Record<string, unknown>).slice(0, 12).map(([k, val]) => ({
+                label: `Variable ${k}`,
+                before: 'nominal',
+                after: String(val),
+              }))
+            : (() => {
+                const sep = report.result?.best?.candidate?.separation
+                const currentL2 = JSON.parse(host.workspace.store.snapshot().text)?.components?.find((c: any) => c.instance_id === 'L2')?.nominal_pose?.position_mm?.[0]
+                return [
+                  {
+                    label: 'L2 X position (mm)',
+                    before: currentL2 !== undefined ? String(currentL2) : '—',
+                    after: Number.isFinite(sep) ? String(100 + sep) : 'candidate',
+                  },
+                ]
+              })()
+          fields.push({
+            label: 'Verification gate',
+            before: String(report.result?.status ?? 'unknown'),
+            after: report.verified ? 'REPRODUCED & dense-feasible' : 'UNVERIFIED (adoption will be refused)',
+          })
           proposal = {
             kind: 'adopt_optimization',
             toolName: name,
             summary: `Adopt Kit optimization candidate (${report.verified ? 'VERIFIED' : 'UNVERIFIED'})`,
-            fields: [
-              {
-                label: 'L2 X position (mm)',
-                before: currentL2 !== undefined ? String(currentL2) : '—',
-                after: Number.isFinite(sep) ? String(100 + sep) : 'candidate',
-              },
-              {
-                label: 'Verification gate',
-                before: String(report.result?.status ?? 'unknown'),
-                after: report.verified ? 'REPRODUCED & dense-feasible' : 'UNVERIFIED (adoption will be refused)',
-              },
-            ],
+            fields,
             ...(!report.verified ? { warning: 'Candidate has NOT passed reproduction + dense verification gates.' } : {}),
           }
         } catch (e) {
@@ -1320,15 +1351,15 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const analyzeSimulationTool: DurableAgentTool = {
     name: 'analyze_simulation',
-    description: 'Run an explicit os-optics scientific analysis on a completed run taskId in this session: describe, power-budget, targets, readings, rays, wavefront, sensor-imaging (MTF, Distortion & 2D Grid Distortion, Relative Illumination), or chromatic-aberration (Longitudinal CA & Lateral CA).',
+    description: 'Run an explicit os-optics / os-optics-kit scientific analysis on a completed run taskId in this session: describe, power-budget, targets, readings, rays, wavefront, sensor-imaging (MTF, Distortion & 2D Grid Distortion, Relative Illumination), chromatic-aberration (Longitudinal CA & Lateral CA), imaging (Diffraction 2D PSF, Strehl ratio, Diffraction vs Diffraction-Limited MTF, Encircled Energy), ray-fans (Tangential & Sagittal Transverse Ray & Wavefront OPD Aberration Fans), or ghosts (Double-Reflection Ghost Focus & Irradiance Hazard Ledger).',
     parameters: {
       type: 'object',
       properties: {
         taskId: { type: 'string', description: 'UUID of a run_simulation task executed in this session.' },
-        kind: { type: 'string', enum: ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration'] },
+        kind: { type: 'string', enum: ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'] },
         configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration runs.' },
-        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging, chromatic-aberration; optional for rays).' },
-        path: { type: 'string', description: 'Optical path ID from optical_scene (required for wavefront; optional for rays).' },
+        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging, chromatic-aberration, imaging, ray-fans, ghosts; optional for rays).' },
+        path: { type: 'string', description: 'Optical path ID from optical_scene (required for wavefront; optional for rays and ray-fans).' },
         crossing: { type: 'integer', description: 'Optional crossing index 0..100 for rays/wavefront.' },
         wavelength: { type: 'number', description: 'Reference wavelength in nm for quick sensor-imaging or chromatic-aberration (100..20000).' },
         angle: { type: 'number', description: 'Field angle in deg for quick sensor-imaging (0..30).' },
@@ -1400,14 +1431,16 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const runOptimizationTool: DurableAgentTool = {
     name: 'run_kit_optimization',
-    description: 'Load or execute bounded os-optics-kit local optimization for the supported beam-expander optimization fixture without overwriting the active project JSON.',
+    description: 'Load or execute bounded os-optics-kit local optimization without overwriting the active project JSON. Supports both the beam-expander optimization fixture (action="load_template"|"run") and generic multi-variable optimization on any project declaring targets (action="run_generic").',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['load_template', 'run'], description: '"load_template" inspects the bound Kit spec; "run" executes Kit optimization and verifies reproduction + dense gates.' },
-        method: { type: 'string', enum: ['trf', 'slsqp'], description: 'Optional solver method override when action="run".' },
-        maxEvaluations: { type: 'integer', description: 'Optional evaluation budget 1..500 when action="run".' },
-        boundsMm: { type: 'array', items: { type: 'number' }, description: 'Optional [min, max] separation bounds within 150..250 mm.' },
+        action: { type: 'string', enum: ['load_template', 'run', 'run_generic'], description: '"load_template" inspects the bound expander spec; "run" executes the expander fixture; "run_generic" runs multi-variable bounded optimization on any project declaring targets.' },
+        method: { type: 'string', enum: ['trf', 'slsqp'], description: 'Optional solver method override ("trf" or "slsqp").' },
+        maxEvaluations: { type: 'integer', description: 'Optional evaluation budget 1..200.' },
+        boundsMm: { type: 'array', items: { type: 'number' }, description: 'Optional [min, max] separation bounds within 150..250 mm for action="run".' },
+        objectiveTargetId: { type: 'string', description: 'Optional target_id to optimize when action="run_generic".' },
+        objectiveGoal: { type: 'number', description: 'Optional target goal value when action="run_generic" (default 0).' },
       },
       required: ['action'],
     },
@@ -1416,6 +1449,44 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       const before = host.getBinding()
       if (!store.loaded) return failResult('Open the optimization project first.')
       try {
+        if (args.action === 'run_generic') {
+          if (!host.engineering) return failResult('Generic optimization service is unavailable.')
+          const cfg = buildDefaultGenericOptimizeConfig(store.snapshot().text)
+          if (typeof args.objectiveTargetId === 'string' && args.objectiveTargetId.trim()) {
+            cfg.objectiveTargetId = args.objectiveTargetId.trim()
+          }
+          if (typeof args.objectiveGoal === 'number' && Number.isFinite(args.objectiveGoal)) {
+            cfg.objectiveGoal = args.objectiveGoal
+          }
+          if (typeof args.method === 'string' && (args.method === 'trf' || args.method === 'slsqp')) {
+            cfg.method = args.method
+          }
+          if (typeof args.maxEvaluations === 'number' && Number.isInteger(args.maxEvaluations)) {
+            cfg.maxEvaluations = Math.max(4, Math.min(200, args.maxEvaluations))
+          }
+          const report = await host.operations.run('optimization:genericOptimizeRun', () =>
+            host.engineering!.runGenericOptimize(cfg, text => host.onProgress(text), host.getSignal?.()),
+          )
+          return {
+            result: {
+              success: report.execution === 'completed' && !report.error,
+              message: report.error
+                ? `Generic optimization failed: ${report.error}`
+                : `Generic optimization task ${report.taskId} completed (status=${report.result?.status}, verified=${report.verified}). Candidate is NOT applied until adopt_optimization_candidate is approved.`,
+              data: toJsonRecord({
+                taskId: report.taskId,
+                execution: report.execution,
+                exitCode: report.exitCode,
+                verified: report.verified,
+                candidateAvailable: report.candidateAvailable,
+                best: report.result?.best ?? null,
+                verification: report.result?.verification ?? null,
+                error: report.error,
+              }),
+            },
+            receipt: { operationId: report.taskId },
+          }
+        }
         if (args.action === 'load_template') {
           const spec = await host.operations.run('optimization:load', () => host.optimization.load())
           return okResult('Loaded bound Kit optimization specification.', { spec })
@@ -1548,7 +1619,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const adoptOptimizationTool: DurableAgentTool = {
     name: 'adopt_optimization_candidate',
-    description: 'Adopt a verified Kit optimization candidate (from run_kit_optimization taskId) into the active project as a reversible native transaction (requires user approval and passing reproduction + dense verification gates).',
+    description: 'Adopt a verified Kit optimization candidate (from run_kit_optimization taskId, either fixture or generic) into the active project as a reversible native transaction (requires user approval and passing reproduction + dense verification gates).',
     parameters: {
       type: 'object',
       properties: {
@@ -1562,7 +1633,20 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       if (!store.loaded) return failResult('Open a project first.')
       const taskId = typeof args.taskId === 'string' ? args.taskId.trim() : ''
       try {
-        const project = await host.operations.run('optimization:adopt', () => host.optimization.adopt(taskId), false)
+        let isGeneric = false
+        if (host.engineering) {
+          try {
+            await host.engineering.readGenericOptimize(taskId)
+            isGeneric = true
+          } catch {
+            isGeneric = false
+          }
+        }
+        const project = await host.operations.run(
+          isGeneric ? 'optimization:genericOptimizeAdopt' : 'optimization:adopt',
+          () => (isGeneric ? host.engineering!.adoptGenericOptimize(taskId) : host.optimization.adopt(taskId)),
+          false,
+        )
         host.onProjectMutated({ status: 'ok', project, action: 'saved' })
         let receipt: DurableToolExecution['receipt'] = { operationId: taskId }
         if (before) {
@@ -1903,9 +1987,191 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     },
   }
 
+  const consultOpticalSkillTool: DurableAgentTool = {
+    name: 'consult_optical_skill',
+    description: 'Read official os-optics-kit domain skill documentation installed in the private Python runtime (schema rules, sequential prescription import/export caveats, DFX public-screening rules, optimization & sweep contracts, tolerancing, ray-fans, diffraction imaging). Omit reference (or pass "list") to list available skill guides, or pass a guide path (e.g. "SKILL.md" or a reference page from the list).',
+    parameters: {
+      type: 'object',
+      properties: {
+        reference: { type: 'string', description: 'Optional skill reference name (e.g. "list", "SKILL.md", or a topic file returned by "list").' },
+      },
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'parallel' },
+    async execute(args) {
+      if (!host.engineering) return failResult('Engineering skill consultation service is unavailable.')
+      try {
+        const ref = typeof args.reference === 'string' ? args.reference : undefined
+        const ans = await host.engineering.consultSkill(ref, host.getSignal?.())
+        return okResult(
+          ans.mode === 'list' ? 'Listed installed os-optics-kit skill guides.' : `Loaded optical skill reference ${ans.reference}.`,
+          ans,
+        )
+      } catch (e) {
+        return failResult(formatToolError(e, 'Optical skill consultation failed.'))
+      }
+    },
+  }
+
+  const screenDfxTool: DurableAgentTool = {
+    name: 'screen_dfx_manufacturability',
+    description: 'Run first-principles optical solids extraction (exact sag-revolution bare & cylindrical blank volumes, honest optical mass basis, center/edge/min thicknesses, steepness D/2R & rim slope angle, axial air clearances) combined with os-optics-kit dfx check (PUBLIC_SCREENING DFM/DFA/DFT rules) on the active project without mutating project JSON. Synchronizes the Solids & DFX view in the workbench.',
+    parameters: {
+      type: 'object',
+      properties: {
+        configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration projects.' },
+      },
+    },
+    annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded) return failResult('Open or load a native project before running DFX manufacturability screening.')
+      if (!host.engineering) return failResult('DFX manufacturability service is unavailable.')
+      try {
+        const cfg = typeof args.configuration === 'string' && args.configuration.trim() ? args.configuration.trim() : undefined
+        const report = await host.operations.run('optimization:dfxRun', () =>
+          host.engineering!.runDfx(cfg, text => host.onProgress(text), host.getSignal?.()),
+        )
+        if (report.execution === 'failed' || report.error) {
+          return failResult(report.error ?? 'DFX manufacturability screening failed.', { taskId: report.taskId, ledger: report.ledger })
+        }
+        host.onDfxCompleted?.(report)
+        return {
+          result: {
+            success: true,
+            message: `Completed solids & DFX screening (${report.profileId} ${report.profileVersion}, worst=${report.worstStatus}, elements=${report.ledger.elementCount}, bareVolume=${report.ledger.totals.bareVolumeCm3} cm³, bareMass=${report.ledger.totals.bareMassG} g).`,
+            data: toJsonRecord({
+              taskId: report.taskId,
+              configurationId: report.configurationId,
+              profileStatus: report.profileStatus,
+              worstStatus: report.worstStatus,
+              counts: report.counts,
+              notices: report.notices,
+              ledgerTotals: report.ledger.totals,
+              elements: report.ledger.elements,
+              airGaps: report.ledger.airGaps,
+              findings: report.findings.slice(0, 24),
+            }),
+          },
+          receipt: { operationId: report.taskId },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(formatToolError(e, 'DFX screening failed.'))
+      }
+    },
+  }
+
+  const runParameterSweepTool: DurableAgentTool = {
+    name: 'run_parameter_sweep',
+    description: 'Run a 1D response curve or 2D heatmap parameter sweep across surface radii, local vertex_z_mm, conic constants, or component pose DOFs without mutating project JSON. Supports both declared project targets (os-optics-kit sweep) and worst-field polychromatic sensor MTF, preserving out-of-model grid points.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['kit-targets', 'sensor-mtf'], description: 'Optional evaluation mode override.' },
+        axis1Name: { type: 'string', description: 'Optional tunable parameter identifier for Sweep Axis 1 (from default candidates, e.g. surface radius or component dz).' },
+        axis1Start: { type: 'number', description: 'Optional Axis 1 start value.' },
+        axis1Stop: { type: 'number', description: 'Optional Axis 1 stop value.' },
+        axis1Count: { type: 'integer', description: 'Optional Axis 1 grid sample count (2..49 for 1D, 2..9 for 2D).' },
+        axis2Name: { type: 'string', description: 'Optional tunable parameter identifier for Sweep Axis 2 (enables 2D heatmap sweep).' },
+        axis2Start: { type: 'number', description: 'Optional Axis 2 start value.' },
+        axis2Stop: { type: 'number', description: 'Optional Axis 2 stop value.' },
+        axis2Count: { type: 'integer', description: 'Optional Axis 2 grid sample count (2..9).' },
+        frequencyCycPerMm: { type: 'number', description: 'Optional spatial frequency in lp/mm for sensor-mtf mode.' },
+        targetId: { type: 'string', description: 'Optional target_id for kit-targets mode.' },
+      },
+    },
+    annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded) return failResult('Open or load a native project before running a parameter sweep.')
+      if (!host.engineering) return failResult('Parameter sweep service is unavailable.')
+      try {
+        const text = store.snapshot().text
+        const discovered = discoverProjectTunableParameters(text)
+        const cfg = buildDefaultSweepConfig(text)
+        if (args.mode === 'kit-targets' || args.mode === 'sensor-mtf') cfg.mode = args.mode
+        if (typeof args.frequencyCycPerMm === 'number' && Number.isFinite(args.frequencyCycPerMm) && args.frequencyCycPerMm > 0) {
+          cfg.mtf.frequencyCycPerMm = args.frequencyCycPerMm
+        }
+        if (typeof args.targetId === 'string' && args.targetId.trim()) cfg.targetId = args.targetId.trim()
+
+        const buildAxisFromCand = (candName: string, defaultCount: number) => {
+          const c = discovered.candidates.find(item => item.name === candName)
+          if (!c) return null
+          return {
+            name: c.name,
+            label: c.label,
+            unit: c.unit,
+            kind: c.kind,
+            start: c.kind.startsWith('component_') ? -0.5 : c.min,
+            stop: c.kind.startsWith('component_') ? 0.5 : c.max,
+            count: defaultCount,
+            ...(c.modelId !== undefined ? { modelId: c.modelId } : {}),
+            ...(c.surfaceIndex !== undefined ? { surfaceIndex: c.surfaceIndex } : {}),
+            ...(c.kind.startsWith('surface_') ? { nominalValue: c.nominal } : {}),
+            ...(c.instanceId !== undefined ? { instanceId: c.instanceId } : {}),
+          }
+        }
+
+        if (typeof args.axis1Name === 'string' && args.axis1Name.trim()) {
+          const found = buildAxisFromCand(args.axis1Name.trim(), 9)
+          if (!found) {
+            return failResult(`Unknown Axis 1 parameter '${args.axis1Name}'. Available parameters: ${discovered.candidates.map(c => c.name).slice(0, 16).join(', ')}`)
+          }
+          cfg.axes[0] = found
+        }
+        if (cfg.axes[0]) {
+          if (typeof args.axis1Start === 'number' && Number.isFinite(args.axis1Start)) cfg.axes[0].start = args.axis1Start
+          if (typeof args.axis1Stop === 'number' && Number.isFinite(args.axis1Stop)) cfg.axes[0].stop = args.axis1Stop
+          if (typeof args.axis1Count === 'number' && Number.isInteger(args.axis1Count)) cfg.axes[0].count = args.axis1Count
+        }
+        if (typeof args.axis2Name === 'string' && args.axis2Name.trim()) {
+          const found2 = buildAxisFromCand(args.axis2Name.trim(), 5)
+          if (!found2) {
+            return failResult(`Unknown Axis 2 parameter '${args.axis2Name}'. Available parameters: ${discovered.candidates.map(c => c.name).slice(0, 16).join(', ')}`)
+          }
+          cfg.axes[1] = found2
+          if (typeof args.axis2Start === 'number' && Number.isFinite(args.axis2Start)) cfg.axes[1].start = args.axis2Start
+          if (typeof args.axis2Stop === 'number' && Number.isFinite(args.axis2Stop)) cfg.axes[1].stop = args.axis2Stop
+          if (typeof args.axis2Count === 'number' && Number.isInteger(args.axis2Count)) cfg.axes[1].count = args.axis2Count
+          if (cfg.axes[0] && cfg.axes[0].count > 9) cfg.axes[0].count = 7
+        }
+
+        const report = await host.operations.run('optimization:sweepRun', () =>
+          host.engineering!.runSweep(cfg, textOut => host.onProgress(textOut), host.getSignal?.()),
+        )
+        host.onSweepCompleted?.(report)
+        return {
+          result: {
+            success: true,
+            message: `Completed ${report.dimensions}D parameter sweep (${report.metricLabel}; evaluated ${report.evaluatedSamples}/${report.requestedSamples} grid points${report.bestSample ? `, best=${report.bestSample.value}` : ''}).`,
+            data: toJsonRecord({
+              taskId: report.taskId,
+              mode: report.mode,
+              dimensions: report.dimensions,
+              metricLabel: report.metricLabel,
+              unit: report.unit,
+              requestedSamples: report.requestedSamples,
+              evaluatedSamples: report.evaluatedSamples,
+              counts: report.counts,
+              axes: report.axes,
+              bestSample: report.bestSample,
+              samples: report.samples,
+            }),
+          },
+          receipt: { operationId: report.taskId },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(formatToolError(e, 'Parameter sweep failed.'))
+      }
+    },
+  }
+
   return [
     inspectProjectTool,
     inspectModelTool,
+    consultOpticalSkillTool,
     prepareRuntimeTool,
     searchLensTool,
     inspectResourceTool,
@@ -1914,6 +2180,8 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     listTasksTool,
     runSimulationTool,
     analyzeSimulationTool,
+    screenDfxTool,
+    runParameterSweepTool,
     runSensitivityTool,
     runToleranceTool,
     runOptimizationTool,

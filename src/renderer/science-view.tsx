@@ -11,6 +11,9 @@ import { JsonFold } from './json-fold'
 import { buildMultiConfigStack, buildPrototypeLayout } from '../shared/prototype-layout'
 import type { ProjectBridge } from '../shared/contracts'
 import type { ToleranceNormalizedReport } from '../shared/tolerance'
+import { DiffractionImagingResult, GhostPathsResult, RayFansResult } from './wave-aberration-view'
+import { SolidsAndDfxWorkbench } from './dfx-sweep-view'
+import type { DfxNormalizedReport } from '../shared/engineering-ledger'
 // Upstream fields are retained verbatim; absent quantities are never coerced to zero.
 type Data = Record<string, any>
 export interface ElementShapePart { id: string; title: string; kind: 'outline' | 'envelope'; points: number[][] }
@@ -1035,6 +1038,7 @@ export function ScienceAnalysis({
   report,
   externalAnalysis,
   externalTolerance,
+  externalDfx,
   bridge,
   theme = 'dark',
   busy,
@@ -1048,6 +1052,7 @@ export function ScienceAnalysis({
   report: Data | null
   externalAnalysis?: Data | null
   externalTolerance?: ToleranceNormalizedReport | null
+  externalDfx?: DfxNormalizedReport | null
   bridge?: ProjectBridge
   theme?: 'light' | 'dark'
   busy: boolean
@@ -1063,7 +1068,7 @@ export function ScienceAnalysis({
   const [crossing, setCrossing] = useState(0)
   const [analysis, setAnalysis] = useState<Data | null>(null)
   const [pinState, setPinState] = useState<{ key?: string; values: Data[] }>({ values: [] })
-  const [view, setView] = useState(() => (externalTolerance?.taskId ? 'tolerance' : 'overview'))
+  const [view, setView] = useState(() => (externalDfx?.taskId ? 'dfx' : externalTolerance?.taskId ? 'tolerance' : 'overview'))
   const [sensor, setSensor] = useState(defaultSensor)
   const [chromatic, setChromatic] = useState(defaultChromatic)
   const [sensorFocus, setSensorFocus] = useState<SensorChartFocus>('all')
@@ -1092,6 +1097,11 @@ export function ScienceAnalysis({
     setView('tolerance')
   }, [externalTolerance])
 
+  useEffect(() => {
+    if (!externalDfx || !externalDfx.taskId) return
+    setView('dfx')
+  }, [externalDfx])
+
   const runConfigs: string[] = Array.isArray(report?.runConfigurations) ? report.runConfigurations : []
   const selectedRunConfig = runConfigs.includes(runConfig) ? runConfig : (report?.activeConfiguration ?? runConfigs[0] ?? '')
   const activeScience = (selectedRunConfig && report?.configurationScience?.[selectedRunConfig]) || report?.science
@@ -1116,7 +1126,7 @@ export function ScienceAnalysis({
     return () => { active = false; clearTimeout(retry) }
   }, [bridge, projectKey, readHistory])
 
-  const needsMonitor = ['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration'].includes(kind)
+  const needsMonitor = ['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(kind)
   const scene = activeScience?.['optical_scene.json']
   const { monitors, paths, selectedMonitor, selectedPath, validCrossing } = resolveSelection(scene, monitor, path, crossing)
   const selectionValid = (!needsMonitor || !!selectedMonitor) && (!['rays', 'wavefront'].includes(kind) || (!!selectedPath && validCrossing))
@@ -1139,7 +1149,7 @@ export function ScienceAnalysis({
       const tScience = (tConfig && targetReport?.configurationScience?.[tConfig]) || targetReport?.science
       const tScene = tScience?.['optical_scene.json']
       const resolved = resolveSelection(tScene, monitor, path, crossing)
-      const tNeedsMonitor = ['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration'].includes(targetKind)
+      const tNeedsMonitor = ['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(targetKind)
       const tValid = (!tNeedsMonitor || !!resolved.selectedMonitor) && (!['rays', 'wavefront'].includes(targetKind) || (!!resolved.selectedPath && resolved.validCrossing))
       if (!tValid) return
 
@@ -1198,6 +1208,10 @@ export function ScienceAnalysis({
       setView('tolerance')
       return
     }
+    if (nextKind === 'dfx') {
+      setView('dfx')
+      return
+    }
     setView('query')
     if (nextKind === 'sensor-imaging' && current?.request?.kind === 'sensor-imaging' && !current.error) {
       setKind('sensor-imaging')
@@ -1216,7 +1230,7 @@ export function ScienceAnalysis({
     }
   }
 
-  const analysisOptions = ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration'] as const
+  const analysisOptions = ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'] as const
   const kindLabelKeys = {
     describe: 'science.describe',
     'power-budget': 'science.powerBudget',
@@ -1226,18 +1240,21 @@ export function ScienceAnalysis({
     wavefront: 'science.wavefront',
     'sensor-imaging': 'science.sensorImaging',
     'chromatic-aberration': 'science.chromaticAberration',
+    imaging: 'science.imaging',
+    'ray-fans': 'science.rayFans',
+    ghosts: 'science.ghosts',
   } as const
-  const hasVisualPlot = current && ['sensor-imaging', 'chromatic-aberration', 'rays', 'wavefront'].includes(current.request.kind)
-  const svgExportSupported = current && ['sensor-imaging', 'chromatic-aberration'].includes(current.request.kind)
+  const hasVisualPlot = current && ['sensor-imaging', 'chromatic-aberration', 'rays', 'wavefront', 'imaging', 'ray-fans', 'ghosts'].includes(current.request.kind)
+  const svgExportSupported = current && ['sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts'].includes(current.request.kind)
   const stopCandidates = stopCandidatesFromScene(scene)
   const showStopSuggestions = !!current?.error && ['sensor-imaging', 'chromatic-aberration'].includes(current.request.kind) && !stop && stopCandidates.length > 0 && /stop/i.test(String(current.error))
 
   return (
     <>
       <div className="tabs" role="tablist">
-        {(['overview', 'query', 'tolerance', 'compare', 'results'] as const).map(v => (
+        {(['overview', 'query', 'tolerance', 'dfx', 'compare', 'results'] as const).map(v => (
           <button type="button" role="tab" key={v} onClick={() => setView(v)} aria-selected={view === v}>
-            {t(({ overview: 'science.overview', query: 'science.query', tolerance: 'science.quickTolerance', compare: 'science.compareTab', results: 'science.results' } as const)[v])}
+            {t(({ overview: 'science.overview', query: 'science.query', tolerance: 'science.quickTolerance', dfx: 'science.quickDfx', compare: 'science.compareTab', results: 'science.results' } as const)[v])}
           </button>
         ))}
       </div>
@@ -1253,9 +1270,11 @@ export function ScienceAnalysis({
           {ANALYSIS_QUICK_SHORTCUTS.map(item => {
             const active = item.kind === 'tolerance'
               ? view === 'tolerance'
-              : view !== 'tolerance' && (item.kind === 'sensor-imaging'
-                  ? (kind === 'sensor-imaging' && (sensorFocus === item.sensorFocus || (sensorFocus === 'all' && item.id === 'mtf')))
-                  : kind === item.kind)
+              : item.kind === 'dfx'
+                ? view === 'dfx'
+                : view !== 'tolerance' && view !== 'dfx' && (item.kind === 'sensor-imaging'
+                    ? (kind === 'sensor-imaging' && (sensorFocus === item.sensorFocus || (sensorFocus === 'all' && item.id === 'mtf')))
+                    : kind === item.kind)
             return (
               <button key={item.id} type="button" className="analysis-icon-btn" disabled={busy} aria-pressed={active} onClick={() => selectQuickShortcut(item.kind, item.sensorFocus)}>
                 <OpticalAnalysisIcon icon={item.id} />
@@ -1334,6 +1353,17 @@ export function ScienceAnalysis({
             onBusy={onBusy}
             onLog={onLog}
           />
+        ) : view === 'dfx' ? (
+          <SolidsAndDfxWorkbench
+            key={projectKey ?? 'no-project'}
+            projectKey={projectKey}
+            projectText={projectText}
+            externalDfx={externalDfx}
+            bridge={bridge}
+            busy={busy}
+            onBusy={onBusy}
+            onLog={onLog}
+          />
         ) : view === 'results' ? (
           report ? <JsonFold label={t('json.calculationReport')} value={report} resetKey={report.taskId} /> : <p>{t('science.noCalculation')} </p>
         ) : view === 'compare' ? (
@@ -1360,7 +1390,15 @@ export function ScienceAnalysis({
                 <span>{t('science.analysisIdentity', { id: current.analysisId, exit: current.command.exitCode ?? t('common.unknown') })}</span>
                 <div className="actions">
                   <button onClick={() => void exportResult('json')}>{t('science.exportJson')} </button>
-                  <button disabled={!svgExportSupported} onClick={() => void exportResult('svg')}>{t(current.request.kind === 'chromatic-aberration' ? 'science.exportCaSvg' : 'science.exportSvg')} </button>
+                  <button disabled={!svgExportSupported} onClick={() => void exportResult('svg')}>
+                    {t(
+                      current.request.kind === 'chromatic-aberration'
+                        ? 'science.exportCaSvg'
+                        : current.request.kind === 'sensor-imaging'
+                          ? 'science.exportSvg'
+                          : 'science.exportPlotSvg',
+                    )}{' '}
+                  </button>
                 </div>
               </div>
               {current.error && <p className="warning">{current.error}</p>}
@@ -1378,6 +1416,9 @@ export function ScienceAnalysis({
               )}
               {current.data && current.request.kind === 'sensor-imaging' && <SensorResult data={current.data} focus={sensorFocus} onFocusChange={setSensorFocus} />}
               {current.data && current.request.kind === 'chromatic-aberration' && <ChromaticResult data={current.data} />}
+              {current.data && current.request.kind === 'imaging' && <DiffractionImagingResult data={current.data} />}
+              {current.data && current.request.kind === 'ray-fans' && <RayFansResult data={current.data} />}
+              {current.data && current.request.kind === 'ghosts' && <GhostPathsResult data={current.data} />}
               {current.data && ['rays', 'wavefront'].includes(current.request.kind) && <RayPlot data={current.data} wave={current.request.kind === 'wavefront'} />}
               {hasVisualPlot ? (
                 <details className="analysis-raw-drawer">
