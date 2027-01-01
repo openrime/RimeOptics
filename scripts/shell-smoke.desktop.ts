@@ -16,6 +16,7 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     const page = await app.firstWindow()
     const failures: string[] = []
     page.on('pageerror', error => failures.push(error.message))
+    page.on('console', msg => { if (msg.type() === 'error') failures.push(msg.text()) })
     await page.getByRole('heading', { name: '原生组件', exact: true }).waitFor()
     await page.getByRole('button', { name: '设计', exact: true }).waitFor()
     await page.getByText('项目资源管理器', { exact: true }).waitFor()
@@ -114,8 +115,16 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
               schema_version: '3.0',
               elements: [
                 {
+                  element_id: 'SRC',
+                  label: 'Far collimated source',
+                  optical_role: 'source',
+                  pose: { position_mm: [0, 0, -5000], quaternion_wxyz: [1, 0, 0, 0] },
+                  geometry: { kind: 'OPTIC_BODY', emitter_radius_mm: 4 },
+                },
+                {
                   element_id: 'L1',
                   label: 'Fisheye front',
+                  optical_role: 'lens',
                   pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] },
                   geometry: { kind: 'OPTIC_BODY', shape: 'CYLINDER', diameter_mm: 12, z_min_mm: 0, z_max_mm: 2, edge_radius_mm: 6 },
                 },
@@ -130,7 +139,7 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
               beam_paths: [
                 {
                   path_id: 'p0',
-                  chief_ray: { points_mm: [[0, 0, -5], [0, 0, 0], [0, 0, 10]] },
+                  chief_ray: { points_mm: [[0, 0, -5000], [0, 0, 0], [0, 0, 10]] },
                   pupil_rays: [],
                 },
               ],
@@ -140,8 +149,141 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
         },
       })
     }, { bgTaskId })
-    await page.locator('#workspace-panel-opticalPath .optics-svg').waitFor()
+    const opticsSvg = page.locator('#workspace-panel-opticalPath .optics-svg')
+    await opticsSvg.waitFor()
     assert.equal(await workspaceTabs.nth(1).getAttribute('aria-selected'), 'true')
+
+    // Verify 3D pan, far-source Focus optics, wheel zoom, centered orbit, click selection, and zero drag text selection
+    await page.locator('#workspace-panel-opticalPath').getByLabel('光路投影', { exact: true }).selectOption('3D')
+    const orbitBtn = page.locator('#workspace-panel-opticalPath').getByRole('button', { name: '旋转', exact: true })
+    const panBtn = page.locator('#workspace-panel-opticalPath').getByRole('button', { name: '平移', exact: true })
+    assert.equal(await orbitBtn.getAttribute('aria-pressed'), 'true')
+    assert.equal(await panBtn.getAttribute('aria-pressed'), 'false')
+
+    const sensorPoly = opticsSvg.locator('.layout-element').filter({ hasText: 'sensor' }).locator('polyline')
+    const readSensorCenter = async () => {
+      const raw = await sensorPoly.getAttribute('points')
+      assert.ok(raw)
+      const pts = raw.trim().split(/\s+/).slice(0, 4).map(pair => pair.split(',').map(Number))
+      return [
+        pts.reduce((s, p) => s + p[0], 0) / pts.length,
+        pts.reduce((s, p) => s + p[1], 0) / pts.length,
+      ] as [number, number]
+    }
+    const readSensorSpan = async () => {
+      const raw = await sensorPoly.getAttribute('points')
+      assert.ok(raw)
+      const xs = raw.trim().split(/\s+/).map(pair => Number(pair.split(',')[0]))
+      return Math.max(...xs) - Math.min(...xs)
+    }
+
+    const spanBeforeFocus = await readSensorSpan()
+    await page.locator('#workspace-panel-opticalPath').getByRole('button', { name: '聚焦光组', exact: true }).click()
+    const spanAfterFocus = await readSensorSpan()
+    assert.ok(spanAfterFocus > spanBeforeFocus * 20, `Expected Focus optics to enlarge compact optics (before=${spanBeforeFocus}, after=${spanAfterFocus})`)
+
+    const svgBox = await opticsSvg.boundingBox()
+    assert.ok(svgBox)
+    const cx = svgBox.x + svgBox.width / 2
+    const cy = svgBox.y + svgBox.height / 2
+
+    // Wheel zoom without passive-listener console errors
+    await page.mouse.move(cx, cy)
+    await page.mouse.wheel(0, -120)
+    const spanAfterWheel = await readSensorSpan()
+    assert.ok(spanAfterWheel > spanAfterFocus, `Expected wheel zoom in to enlarge sensor (before=${spanAfterFocus}, after=${spanAfterWheel})`)
+
+    // Right-mouse drag pans in 3D even while toolbar is in Orbit mode, and selects zero text
+    const centerBeforeRightPan = await readSensorCenter()
+    await page.mouse.move(cx, cy)
+    await page.mouse.down({ button: 'right' })
+    await page.mouse.move(cx + 60, cy + 25, { steps: 4 })
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString() ?? ''), '')
+    await page.mouse.up({ button: 'right' })
+    const centerAfterRightPan = await readSensorCenter()
+    assert.ok(centerAfterRightPan[0] > centerBeforeRightPan[0] + 20, 'Expected right-drag to pan right in 3D')
+    assert.ok(centerAfterRightPan[1] > centerBeforeRightPan[1] + 8, 'Expected right-drag to pan down in 3D')
+
+    // Toolbar Pan mode left-drag across SVG labels and outside SVG into surrounding headings/notes selects zero text
+    await panBtn.click()
+    assert.equal(await panBtn.getAttribute('aria-pressed'), 'true')
+    await page.mouse.move(svgBox.x + 40, svgBox.y + 30)
+    await page.mouse.down({ button: 'left' })
+    await page.mouse.move(svgBox.x + svgBox.width - 20, svgBox.y + svgBox.height + 40, { steps: 6 })
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString() ?? ''), '')
+    await page.mouse.up({ button: 'left' })
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString() ?? ''), '')
+
+    // Switch back to Orbit mode, re-focus optics, and verify 3D left-drag rotation keeps compact optics inside viewport despite z=-5000 SRC
+    await orbitBtn.click()
+    await page.locator('#workspace-panel-opticalPath').getByRole('button', { name: '聚焦光组', exact: true }).click()
+    await page.mouse.move(cx, cy)
+    await page.mouse.down({ button: 'left' })
+    await page.mouse.move(cx + 80, cy - 30, { steps: 5 })
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString() ?? ''), '')
+    await page.mouse.up({ button: 'left' })
+    const centerAfterOrbit = await readSensorCenter()
+    assert.ok(centerAfterOrbit[0] > 50 && centerAfterOrbit[0] < 750 && centerAfterOrbit[1] > 20 && centerAfterOrbit[1] < 280, `Expected optics to stay centered inside viewport after 3D orbit, got ${JSON.stringify(centerAfterOrbit)}`)
+
+    // Shift + left-drag also pans in 3D even while toolbar is in Orbit mode, without selecting text
+    const centerBeforeShiftPan = await readSensorCenter()
+    await page.keyboard.down('Shift')
+    await page.mouse.move(cx, cy)
+    await page.mouse.down({ button: 'left' })
+    await page.mouse.move(cx - 50, cy - 20, { steps: 4 })
+    assert.equal(await page.evaluate(() => window.getSelection()?.toString() ?? ''), '')
+    await page.mouse.up({ button: 'left' })
+    await page.keyboard.up('Shift')
+    const centerAfterShiftPan = await readSensorCenter()
+    assert.ok(centerAfterShiftPan[0] < centerBeforeShiftPan[0] - 15, 'Expected Shift+left-drag to pan left in 3D')
+
+    // Edge-exit before 3px capture threshold + release outside SVG must clean up window selectstart guard and not leave a stale drag
+    const centerBeforeEdgeExit = await readSensorCenter()
+    await page.mouse.move(cx, svgBox.y + svgBox.height - 1)
+    await page.mouse.down({ button: 'left' })
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), false)
+    await page.mouse.move(cx, svgBox.y + svgBox.height + 1)
+    await page.mouse.up({ button: 'left' })
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), true)
+
+    // Surrounding workbench text remains selectable after edge-exit release
+    const noteLocator = page.locator('#workspace-panel-opticalPath .source-note')
+    await noteLocator.scrollIntoViewIfNeeded()
+    const noteBox = await noteLocator.boundingBox()
+    assert.ok(noteBox)
+    await page.mouse.move(noteBox.x + 8, noteBox.y + 8)
+    await page.mouse.down({ button: 'left' })
+    await page.mouse.move(noteBox.x + 120, noteBox.y + 8, { steps: 4 })
+    await page.mouse.up({ button: 'left' })
+    const noteSelection = await page.evaluate(() => {
+      const text = window.getSelection()?.toString() ?? ''
+      window.getSelection()?.removeAllRanges()
+      return text
+    })
+    assert.ok(noteSelection.length > 0, 'Expected surrounding workbench text selection to work after edge-exit release')
+    await page.locator('#workspace-panel-opticalPath').evaluate(el => { el.scrollTop = 0 })
+
+    // Moving cursor back across SVG with no button held must not resume a stale drag
+    await page.mouse.move(cx - 70, cy - 35, { steps: 5 })
+    assert.deepEqual(await readSensorCenter(), centerBeforeEdgeExit)
+
+    // Also verify buttons===0 self-heal if an OS pointerup outside the window were ever dropped
+    await page.evaluate(() => {
+      const svg = document.querySelector<SVGSVGElement>('#workspace-panel-opticalPath .optics-svg')!
+      const r = svg.getBoundingClientRect()
+      svg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, clientX: r.left + 10, clientY: r.top + 10 }))
+    })
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), false)
+    await page.mouse.move(cx + 40, cy + 20)
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), true)
+    assert.deepEqual(await readSensorCenter(), centerBeforeEdgeExit)
+
+    // Clicking an element without dragging still selects it in the left-panel Inspector
+    await leftSwitcher.getByRole('button', { name: '属性', exact: true }).click()
+    assert.notEqual(await page.locator('.project-panel .inspector-hint').innerText(), '已选择')
+    await opticsSvg.locator('.layout-element').filter({ hasText: 'sensor' }).locator('text').click()
+    assert.equal(await page.locator('.project-panel .inspector-hint').innerText(), '已选择')
+    await leftSwitcher.getByRole('button', { name: '项目资源管理器', exact: true }).click()
 
     await app.evaluate(({ BrowserWindow }, ids) => {
       const win = BrowserWindow.getAllWindows()[0]!
