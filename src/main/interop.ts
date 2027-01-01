@@ -469,15 +469,72 @@ export class Interop {
    return destination
   }catch(e){for(const p of created)await rm(p,{force:true});throw e}finally{await rm(directory,{recursive:true,force:true})}
  }
- async exportProject(project:string,bytes:Buffer,destination:string,format:'zmx'|'manufacturing',configuration:string|null){
+ async exportProject(
+  project:string,
+  bytes:Buffer,
+  destination:string,
+  format:'zmx'|'manufacturing'|'tolerance-report',
+  configuration:string|null,
+  toleranceCtx?:{
+   mode:'kit-targets'|'sensor-mtf'
+   report:import('../shared/tolerance').ToleranceNormalizedReport
+   studyDir:string
+   sensitivityStudyDir?:string
+   samplesCsv:Buffer|null
+   histogramSvg:string
+  },
+ ){
   validateInterop({kind:'export',format,configuration})
   await safeResourcePath(dirname(destination),basename(destination))
   try{await lstat(destination);throw Object.assign(new Error('Export requires a NEW directory.'),{code:'EEXIST'})}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
   const stage=await mkdtemp(join(dirname(destination),'.rimeoptics-export-'))
   try{
    const input=join(stage,'input.json');await writeFile(input,bytes,{flag:'wx'})
-   const output=join(stage,'output'),reply=await this.command('os_optics_kit',['export',format,input,'--out',output,...(configuration?['--configuration',configuration]:[])],stage,true)
-   const loss=JSON.parse(await readFile(join(output,'loss-log.json'),'utf8'))
+   const output=join(stage,'output')
+   let reply:any
+   let loss:any
+   if(format==='tolerance-report'){
+    if(!toleranceCtx)throw new Error('Run a Monte Carlo tolerance study first before exporting a tolerance report.')
+    if(toleranceCtx.mode==='kit-targets'){
+     const args=['export','tolerance-report',input,'--tolerance',toleranceCtx.studyDir,...(toleranceCtx.sensitivityStudyDir?['--sensitivity',toleranceCtx.sensitivityStudyDir]:[]),'--out',output]
+     reply=await this.command('os_optics_kit',args,stage,true)
+     loss=JSON.parse(await readFile(join(output,'loss-log.json'),'utf8'))
+     await writeFile(join(output,'tolerance-histogram.svg'),toleranceCtx.histogramSvg,'utf8')
+     if(toleranceCtx.samplesCsv)await writeFile(join(output,'samples.csv'),toleranceCtx.samplesCsv)
+    }else{
+     await mkdir(output,{recursive:true})
+     const rep=toleranceCtx.report
+     loss={
+      schema:'rimeoptics.tolerance_export_audit',
+      export:'tolerance-report',
+      status:'EXPORTED',
+      mode:'sensor-mtf',
+      note:'Evaluated via deterministic PCG64 sensor_imaging worst-field polychromatic MTF; excludes ghost reflections and scattering.',
+      entries:[],
+     }
+     const mdLines=[
+      `# Tolerance Yield Report — ${rep.metricLabel}`,
+      '',
+      `- **Budget Tier**: \`${rep.tier}\``,
+      `- **PCG64 Seed**: \`${rep.seed}\``,
+      `- **Sample Denominator**: plotted ${rep.evaluatedSamples} of ${rep.requestedSamples} values (PASS=${rep.counts.pass}, FAIL=${rep.counts.fail}, OUT_OF_MODEL=${rep.counts.outOfModel}, ERROR=${rep.counts.error})`,
+      `- **Target Bounds**: [${rep.bounds.minimum ?? '—'}, ${rep.bounds.maximum ?? '—'}]`,
+      `- **Nominal Value**: ${rep.nominalValue ?? '—'}`,
+      `- **As-Built Yield**: ${rep.asBuilt?.passCount ?? 0} / ${rep.requestedSamples} (${((rep.asBuilt?.passFraction ?? 0) * 100).toFixed(1)}%), Q05=${rep.asBuilt?.quantiles.p05 ?? '—'}, Q50=${rep.asBuilt?.quantiles.p50 ?? '—'}`,
+      ...(rep.compensated ? [`- **Focus-Shim Compensated Yield**: ${rep.compensated.passCount} / ${rep.requestedSamples} (${(rep.compensated.passFraction * 100).toFixed(1)}%), Q05=${rep.compensated.quantiles.p05 ?? '—'}, Q50=${rep.compensated.quantiles.p50 ?? '—'}`] : []),
+      '',
+     ]
+     reply={ok:true,status:'EXPORTED',mode:'sensor-mtf',taskId:rep.taskId}
+     await writeFile(join(output,'tolerance-report.json'),JSON.stringify(rep,null,2),'utf8')
+     await writeFile(join(output,'tolerance-report.md'),mdLines.join('\n'),'utf8')
+     await writeFile(join(output,'tolerance-histogram.svg'),toleranceCtx.histogramSvg,'utf8')
+     if(toleranceCtx.samplesCsv)await writeFile(join(output,'samples.csv'),toleranceCtx.samplesCsv)
+     await writeFile(join(output,'loss-log.json'),JSON.stringify(loss,null,2),'utf8')
+    }
+   }else{
+    reply=await this.command('os_optics_kit',['export',format,input,'--out',output,...(configuration?['--configuration',configuration]:[])],stage,true)
+    loss=JSON.parse(await readFile(join(output,'loss-log.json'),'utf8'))
+   }
    if(!['REFUSED','EXACT','DEGRADED','EXPORTED','INVALID'].includes(loss.status)&&!loss.entries)throw new Error('Missing conversion loss audit.')
    const notices=await readNotices(project)
    if(notices)await writeFile(join(output,'origin.notices.json'),notices)

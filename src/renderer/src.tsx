@@ -60,6 +60,7 @@ export function WorkspaceApp() {
   const [environment, setEnvironment] = useState<unknown>(null)
   const [result, setResult] = useState<any>(null)
   const [externalAnalysis, setExternalAnalysis] = useState<any>(null)
+  const [externalTolerance, setExternalTolerance] = useState<any>(null)
   const [panels] = useState(false)
   const [resources, setResources] = useState<any[]>([])
 
@@ -110,6 +111,7 @@ export function WorkspaceApp() {
       setProject(response.project)
       setResult(null)
       setExternalAnalysis(null)
+      setExternalTolerance(null)
       setWizardOpen(false)
       setWizardError(null)
       setWizardRuntimeMissing(false)
@@ -163,6 +165,13 @@ export function WorkspaceApp() {
       const a = analysisReport as any
       if (a?.taskId) log(t('science.returned', { taskId: String(a.taskId) }))
     },
+    onTolerance: (toleranceReport: unknown) => {
+      setExternalTolerance(toleranceReport)
+      setTab('workspace')
+      setWorkspaceTab('analysis')
+      const tr = toleranceReport as any
+      if (tr?.taskId) log(t('science.returned', { taskId: String(tr.taskId) }))
+    },
   })
   agentSyncRef.current = {
     onCalculation: (report: unknown) => {
@@ -181,6 +190,13 @@ export function WorkspaceApp() {
       setWorkspaceTab('analysis')
       const a = analysisReport as any
       if (a?.taskId) log(t('science.returned', { taskId: String(a.taskId) }))
+    },
+    onTolerance: (toleranceReport: unknown) => {
+      setExternalTolerance(toleranceReport)
+      setTab('workspace')
+      setWorkspaceTab('analysis')
+      const tr = toleranceReport as any
+      if (tr?.taskId) log(t('science.returned', { taskId: String(tr.taskId) }))
     },
   }
 
@@ -215,6 +231,8 @@ export function WorkspaceApp() {
         agentSyncRef.current.onCalculation(packet.report)
       } else if (packet.kind === 'analysis_completed') {
         agentSyncRef.current.onAnalysis(packet.analysis)
+      } else if (packet.kind === 'tolerance_completed') {
+        agentSyncRef.current.onTolerance(packet.report)
       }
     })
   }, [bridge])
@@ -581,7 +599,18 @@ export function WorkspaceApp() {
             ) : tab === 'updates' ? (
               <UpdatesPanel busy={busy} onBusy={setBusy} onLog={log} bridge={bridge} />
             ) : tab === 'optimization' ? (
-              <OptimizationPanel key={project?.sessionId} projectName={project?.name} busy={busy} onBusy={setBusy} onProject={receive} />
+              <OptimizationPanel
+                key={project?.sessionId}
+                projectKey={project?.sessionId}
+                projectName={project?.name}
+                projectText={project?.text}
+                bridge={bridge}
+                theme={theme === 'light' ? 'light' : 'dark'}
+                busy={busy}
+                onBusy={setBusy}
+                onProject={receive}
+                onLog={log}
+              />
             ) : tab === 'resources' ? (
               <ResourcePanel
                 bridge={bridge}
@@ -667,10 +696,31 @@ export function WorkspaceApp() {
                 </section>
                 <section id="workspace-panel-opticalPath" role="tabpanel" aria-labelledby="workspace-tab-opticalPath" className="optical-path workspace-tab-panel" hidden={workspaceTab !== 'opticalPath'}>
                   <div className="section-title"><h1>{t('workspace.opticalPath')}</h1></div>
-                  <OpticalLayout report={result} onSelect={setSelected} />
+                  <OpticalLayout
+                    report={result}
+                    projectText={project?.text}
+                    selectedId={selected}
+                    bridge={bridge}
+                    theme={theme === 'light' ? 'light' : 'dark'}
+                    onSelect={setSelected}
+                    onLog={log}
+                  />
                 </section>
                 <section id="workspace-panel-analysis" role="tabpanel" aria-labelledby="workspace-tab-analysis" className="analysis-area workspace-tab-panel" hidden={workspaceTab !== 'analysis'}>
-                  <ScienceAnalysis projectKey={project?.sessionId} hasProject={!!project} report={result} externalAnalysis={externalAnalysis} bridge={bridge} busy={busy} onBusy={setBusy} onLog={log} onEnsureReport={ensureCalculatedForAnalysis} />
+                  <ScienceAnalysis
+                    projectKey={project?.sessionId}
+                    projectText={project?.text}
+                    hasProject={!!project}
+                    report={result}
+                    externalAnalysis={externalAnalysis}
+                    externalTolerance={externalTolerance}
+                    bridge={bridge}
+                    theme={theme === 'light' ? 'light' : 'dark'}
+                    busy={busy}
+                    onBusy={setBusy}
+                    onLog={log}
+                    onEnsureReport={ensureCalculatedForAnalysis}
+                  />
                 </section>
               </>
             )}

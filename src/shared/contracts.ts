@@ -35,6 +35,25 @@ export interface UpdateStatus {
   source: string
   install: string
 }
+export type ExportAnalysisRequest =
+  | { id: string; format: 'json' | 'svg' }
+  | {
+      kind: 'layoutSvg'
+      taskId?: string
+      configuration?: string
+      multiConfig?: boolean
+      theme?: 'light' | 'dark'
+      showDimensions?: boolean
+      showCallouts?: boolean
+      showRays?: boolean
+    }
+  | {
+      kind: 'toleranceSvg'
+      taskId: string
+      theme?: 'light' | 'dark'
+      showCompensated?: boolean
+    }
+
 export interface ProjectBridge {
   getLocale(): Promise<import('./i18n').Locale>
   setLocale(locale: import('./i18n').Locale): Promise<import('./i18n').Locale>
@@ -58,7 +77,7 @@ export interface ProjectBridge {
   taskExport(id:string): Promise<ServiceResult<{exported:boolean}>>
   history(): Promise<ServiceResult>
   pin(id: string): Promise<ServiceResult>
-  exportAnalysis(value: { id: string; format: 'json' | 'svg' }): Promise<ServiceResult>
+  exportAnalysis(value: ExportAnalysisRequest): Promise<ServiceResult>
   createImaging(): Promise<ProjectResult>
   create(template?: ProjectTemplateId): Promise<ProjectResult>
   edit(value: { instanceId: string; position: [number, number, number] }): Promise<ProjectResult>

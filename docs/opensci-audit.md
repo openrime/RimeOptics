@@ -6,6 +6,12 @@ status: active
 parent: rimeoptics-architecture
 references: [rimeoptics-goals, rimeoptics-ui, rimeoptics-model-editing, rimeoptics-resources-interop, rimeoptics-agent-dock, rimeoptics-upstream]
 tags: [audit, opensci-optics, prototype-layout, tolerance-analysis, roadmap]
+covers:
+  - src/shared/prototype-layout.ts
+  - src/shared/tolerance.ts
+  - src/main/tolerance.ts
+  - src/renderer/prototype-layout-view.tsx
+  - src/renderer/tolerance-view.tsx
 ---
 
 # OpenSci (opensci-optics.com) 对标审计与 Prototype Layout / 公差分析借鉴方案
@@ -159,11 +165,14 @@ flowchart TD
 
 结合开发成本、`.runtime` 现有成熟度与对用户体验的拉动效应，建议按 **P0 → P1 → P2 → P3** 四个阶段推进：
 
-### Phase P0：补齐「真比例 Prototype Layout + 蒙特卡洛公差/灵敏度闭环」（最高优先级）
+### Phase P0：补齐「真比例 Prototype Layout + 蒙特卡洛公差/灵敏度闭环」（已落地交付 ✅）
 
-1. **真比例 2D 光学剖面图（Prototype Layout）**：接入 Engine `optical_section` 1.0，实现精确曲面矢高闭合填充、材质/功能组配色、标准光阑挡板、分色多视场子午光线、顶部防碰撞引线标注、物理比例尺、`TTL`/`BFL` 尺寸线与矢量 SVG 导出；在 `ResourcePreview` 增加 10 ms 级处方 2D 结构预览页签。
-2. **多构型（变焦/浮动对焦）同轴对齐并排剖面（Small Multiples）**：支持多构型项目按共享像面 $Z=0$ 轴叠排对比运动群位移。
-3. **灵敏度与蒙特卡洛公差工作区**：封装 `os-optics-kit sensitivity`、`os-optics-kit tolerance` 与 `export tolerance-report`，交付带 `target bounds` 验收带、`plotted N of M` 分母审计及 `As-Built vs Compensated` 对比的原生 SVG 直方图与灵敏度龙卷风图，并向 `RimeAgent` 开放对应工具。
+> [!IMPORTANT]
+> 本阶段全部核心能力已在当前分支完成代码落地、单元/运行时集成测试与 `spec-graph` 同步：
+
+1. **真比例 2D 光学剖面图（Prototype Layout）**（`src/shared/prototype-layout.ts`、`src/renderer/prototype-layout-view.tsx`、`src/main/workspace.ts`、`src/main/science-export.ts`）：已接入 Engine `opensci.optical_section` 1.0 与 `inspect_optical_solids` 1.0，并配套毫秒级纯 TypeScript 精确球面/圆锥面/偶次非球面矢高与子午 Snell 折射预览器；支持冕牌/火石/聚合物/平板盖片/反射镜/运动群组语义双主题着色、标准光阑 T 型挡板、靶面半高、按视场分色子午光线束、顶部防碰撞折线引线标注、随缩放联动物理比例尺、`TTL`/`BFL` 尺寸线、离轴元件如实投影提示以及主进程受验出版级 SVG 导出；`ResourcePreview` 已内置即时 `2D 光学剖面` 预览与专属页签。
+2. **多构型（变焦/浮动对焦）同轴对齐并排剖面（Small Multiples）**（`MultiConfigStackCanvas`）：多构型项目统一按共享传感器像面 $Z=0$ 对齐叠排，自动识别并高亮位移运动镜组，支持独立导出多构型对齐 SVG。
+3. **灵敏度与蒙特卡洛公差工作区**（`src/shared/tolerance.ts`、`src/main/tolerance.ts`、`src/renderer/tolerance-view.tsx`、`src/main/interop.ts`、`src/main/agent-tools.ts`）：支持原生声明目标（`os-optics-kit sensitivity / tolerance`）与成像镜头双密度收敛最差视场复色 MTF（`sensor-mtf`）双模式，内置 `Standard / Precision / Alignment` 三档自动预算生成与 `As-Built → Focus-Shim Compensated` 调焦垫片补偿对比；交付带 `target bounds` 合格区间阴影带、`plotted K of M` 异常样本独立分母槽及最差样本误差下钻的原生 SVG 直方图与灵敏度龙卷风图，打通 `tolerance-report` 审计导出，并向 `RimeAgent` 开放 `run_sensitivity_analysis` 与 `run_tolerance_study` 实时联动工具。
 
 ### Phase P1：解锁「第一性原理可制造性账单 + 通用镜头优化/扫描 + 核心像质扩展」
 

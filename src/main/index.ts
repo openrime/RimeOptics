@@ -1,4 +1,5 @@
 import { Optimization } from './optimization'
+import { ToleranceService } from './tolerance'
 import { validateOptimizeRequest } from '../shared/optimization'
 import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
@@ -7,9 +8,10 @@ import { extractAgentErrorMessage, validateAgentRequest, type AgentStreamPacket 
 import { DesktopUpdaterService, createElectronNetTransport, resolveReleaseAdvisoryConfig } from './desktop-updater'
 import { validateAppUpdateRequest, type AppUpdateEvent } from '../shared/release-advisory'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, session, shell } from 'electron'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
-import { analysisSvg } from './science-export'
+import { analysisSvg, prototypeLayoutSvg, toleranceStudySvg } from './science-export'
 import { join, dirname, basename, extname } from 'node:path'
 import { defaultTemplateFilename, validateTemplateId, type ProjectTemplateId } from '../shared/project'
 import { exportPortable, validatePortable, validateSaveAsManifest, saveAsWithResources } from './portable-project'
@@ -201,13 +203,19 @@ void app.whenReady().then(async () => {
   workspace = new Workspace(store, new Engine(packagedExecutable, process.resourcesPath, !app.isPackaged, process.cwd(), !app.isPackaged ? process.env.RIMEOPTICS_DEV_RUNTIME : undefined, electronFetch))
   operations = new OperationHistory(store, workspace.engine)
   const optimization=new Optimization(workspace)
+  const tolerance=new ToleranceService(workspace)
   ipcMain.handle(channels.optimize,async(event,...args:unknown[])=>{
     if(!window||!isTrustedInvocation(event.sender.id,window.webContents.id,event.senderFrame===window.webContents.mainFrame,event.senderFrame?.url??'',appUrl,[])||args.length!==1)return {status:'error',message:t('error.denied')}
     if(busy)return {status:'error',code:'BUSY',message:'Another operation is in progress.'}
     busy=true
+    const progress=(text:string)=>{if(window&&!window.isDestroyed())window.webContents.send(channels.progress,text)}
     try{
       const v=validateOptimizeRequest(args[0])
+      if(v.kind==='toleranceDefault')return {status:'ok' as const,value:tolerance.defaultConfig(v.tier)}
+      if(v.kind==='toleranceRead')return {status:'ok' as const,value:await tolerance.read(v.taskId)}
       return await operations.run(`optimization:${v.kind}`,async()=>{
+        if(v.kind==='sensitivityRun')return {status:'ok' as const,value:await tolerance.runSensitivity(v.config,progress)}
+        if(v.kind==='toleranceRun')return {status:'ok' as const,value:await tolerance.runTolerance(v.config,progress)}
         if(v.kind==='adopt')return {status:'ok' as const,project:await optimization.adopt(v.taskId),action:'saved' as const}
         if(v.kind==='studyCandidates')return {status:'ok' as const,value:await optimization.studyCandidates(v.candidates,v.targets,v.planOnly)}
         if(v.kind==='studyRun')return {status:'ok' as const,value:await optimization.studyRun(v.studyId,v.workers,v.resume)}
@@ -255,9 +263,10 @@ void app.whenReady().then(async () => {
       if(!store.loaded)throw new Error(t('error.openProject'))
       const doc=JSON.parse(store.snapshot().text)
       if(v.configuration&&!doc.configurations?.some((c:any)=>c.configuration_id===v.configuration))throw new Error('Unknown native configuration.')
+      const tolCtx=v.format==='tolerance-report'?await tolerance.resolveStudyForExport(v.toleranceTaskId,v.sensitivityTaskId):undefined
       const chosen=await dialog.showSaveDialog(window,{title:'Export subset + loss audit to NEW directory',defaultPath:suggestNewDestination(dirname(store.path!),`export-${v.format}`)})
       if(chosen.canceled||!chosen.filePath)return {status:'cancelled'}
-      return {status:'ok',value:await interop.exportProject(store.path!,store.bytes(),chosen.filePath,v.format,v.configuration)}
+      return {status:'ok',value:await interop.exportProject(store.path!,store.bytes(),chosen.filePath,v.format,v.configuration,tolCtx)}
     }catch(e){
       const code=(e as NodeJS.ErrnoException)?.code
       if(code)return {status:'error',message:formatFileError(e,t).message}
@@ -284,6 +293,7 @@ void app.whenReady().then(async () => {
     operations,
     interop,
     optimization,
+    tolerance,
     providerConfigPath: join(app.getPath('userData'), 'agent-providers.json'),
     cipher: {
       isAvailable: () => safeStorage.isEncryptionAvailable(),
@@ -391,7 +401,49 @@ void app.whenReady().then(async () => {
         }
         if (action === 'exportAnalysis') {
           const v=args[0] as any
-          if(!v||Object.keys(v).some(k=>!['id','format'].includes(k))||!['json','svg'].includes(v.format)) throw new Error('Invalid export request.')
+          if(!v||typeof v!=='object'||Array.isArray(v)) throw new Error('Invalid export request.')
+          if(v.kind==='layoutSvg'){
+            const allowed=new Set(['kind','taskId','configuration','multiConfig','theme','showDimensions','showCallouts','showRays'])
+            if(Object.keys(v).some(k=>!allowed.has(k))) throw new Error('Invalid layout SVG export request.')
+            if(!store.loaded) throw new Error(t('error.openProject'))
+            if(v.theme!==undefined&&v.theme!=='light'&&v.theme!=='dark') throw new Error('Invalid SVG theme.')
+            if(v.configuration!==undefined&&(typeof v.configuration!=='string'||v.configuration.length>128||/[\x00-\x1f/\\]/.test(v.configuration))) throw new Error('Invalid configuration.')
+            const snap=store.snapshot()
+            const inputSha256=createHash('sha256').update(store.bytes()).digest('hex')
+            const content=prototypeLayoutSvg({
+              projectText:snap.text,
+              projectName:snap.name,
+              inputSha256,
+              runReport:workspace.currentRunReport(),
+              configuration:v.configuration,
+              multiConfig:v.multiConfig===true,
+              theme:v.theme??'light',
+              showDimensions:v.showDimensions!==false,
+              showCallouts:v.showCallouts!==false,
+              showRays:v.showRays!==false,
+            })
+            const stem=(snap.name.replace(/\.json$/i,'')||'optical-layout')+(v.multiConfig?'-multiconfig':'-prototype')
+            const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportLayoutSvg'),defaultPath:suggestNewDestination(store.path?dirname(store.path):undefined,`${stem}.svg`),filters:[{name:'SVG',extensions:['svg']}]})
+            if(!chosen.canceled&&chosen.filePath){
+              try{const stat=await lstat(chosen.filePath);if(stat.isSymbolicLink()||!stat.isFile())throw Error(t('dialog.destinationRegular'))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
+              await atomicWrite(chosen.filePath,Buffer.from(content,'utf8'))
+            }
+            return {status:'ok',value:{exported:!chosen.canceled}}
+          }
+          if(v.kind==='toleranceSvg'){
+            const allowed=new Set(['kind','taskId','theme','showCompensated'])
+            if(Object.keys(v).some(k=>!allowed.has(k))||typeof v.taskId!=='string'||!/^[a-f0-9-]{36}$/.test(v.taskId)) throw new Error('Invalid tolerance SVG export request.')
+            if(v.theme!==undefined&&v.theme!=='light'&&v.theme!=='dark') throw new Error('Invalid SVG theme.')
+            const rep=await tolerance.read(v.taskId)
+            const content=toleranceStudySvg(rep,{theme:v.theme??'light',showCompensated:v.showCompensated!==false})
+            const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportToleranceSvg'),defaultPath:suggestNewDestination(store.path?dirname(store.path):undefined,`${rep.kind}-${v.taskId.slice(0,8)}.svg`),filters:[{name:'SVG',extensions:['svg']}]})
+            if(!chosen.canceled&&chosen.filePath){
+              try{const stat=await lstat(chosen.filePath);if(stat.isSymbolicLink()||!stat.isFile())throw Error(t('dialog.destinationRegular'))}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
+              await atomicWrite(chosen.filePath,Buffer.from(content,'utf8'))
+            }
+            return {status:'ok',value:{exported:!chosen.canceled}}
+          }
+          if(Object.keys(v).some(k=>!['id','format'].includes(k))||!['json','svg'].includes(v.format)) throw new Error('Invalid export request.')
           const answer=await workspace.analysisById(v.id)
           const content=v.format==='json'?JSON.stringify(answer,null,2):analysisSvg(answer)
           const chosen=await dialog.showSaveDialog(window,{title:t('dialog.exportAnalysis'),defaultPath:`analysis-${v.id}.${v.format}`,filters:[{name:'Analysis',extensions:[v.format]}]})

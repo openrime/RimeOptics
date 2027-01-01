@@ -25,6 +25,8 @@ const dictionary = {
   'dialog.auditDetail': ['请先在“资源”中查看完整审计。未知证据为未确认。不作第三方兼容性声明。不会覆盖当前文件。', 'Review the full audit in Resources first. Unknown evidence is UNCONFIRMED. No third-party compatibility claim. The current file is never overwritten.'],
   'dialog.copyResource': ['复制到新原生项目 JSON', 'Copy to NEW native Project JSON'],
   'dialog.exportAnalysis': ['导出分析', 'Export analysis'], 'dialog.analysis': ['分析', 'Analysis'],
+  'dialog.exportLayoutSvg': ['导出光学剖面 SVG', 'Export optical layout SVG'],
+  'dialog.exportToleranceSvg': ['导出公差/灵敏度 SVG', 'Export tolerance/sensitivity SVG'],
   'dialog.exportTask': ['导出脱敏任务诊断', 'Export sanitized task diagnostic'], 'dialog.json': ['JSON', 'JSON'],
   'dialog.destinationRegular': ['目标必须是常规文件。', 'Destination must be a regular file.'],
   'error.busyFile': ['另一个文件操作正在进行。', 'Another file operation is in progress.'],

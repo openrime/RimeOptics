@@ -15,6 +15,7 @@ import { extractAgentErrorMessage, type AgentProposalFieldDiff, type AgentPropos
 import { validateInterop } from '../shared/interop'
 import { reachableModels, type ModelEdit } from '../shared/model-editor'
 import { verificationPassed } from '../shared/optimization'
+import { buildDefaultToleranceConfig, TOLERANCE_TIERS, type ToleranceTier } from '../shared/tolerance'
 import type { ProjectResult } from '../shared/contracts'
 import { execute, runtimeEnvironment } from './engine'
 import type { Interop } from './interop'
@@ -22,6 +23,7 @@ import { planModelEdit } from './model-editor'
 import { validateEdit } from './native-edit'
 import type { OperationHistory } from './operation-history'
 import type { Optimization } from './optimization'
+import type { ToleranceService } from './tolerance'
 import { inspectResources, safeResourcePath } from './project-resources'
 import { assertNewProjectDestination, inspectBytes } from './project-store'
 import { noticeBytes, readNotices } from './resource-notices'
@@ -33,6 +35,7 @@ export interface OpticalToolHost {
   readonly operations: OperationHistory
   readonly interop: Interop
   readonly optimization: Optimization
+  readonly tolerance?: ToleranceService
   getBinding(): ExternalStateBinding | undefined
   getSignal?(): AbortSignal | undefined
   onRuntimePrepared?(): Promise<void> | void
@@ -40,6 +43,7 @@ export interface OpticalToolHost {
   onProjectMutated(result: ProjectResult): void
   onCalculationCompleted(report: unknown): void
   onAnalysisCompleted?(analysis: unknown): void
+  onToleranceCompleted?(report: unknown): void
   promptNewProjectPath?(suggestedFilename: string): Promise<string | null>
 }
 
@@ -1765,6 +1769,140 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     },
   }
 
+  const runSensitivityTool: DurableAgentTool = {
+    name: 'run_sensitivity_analysis',
+    description: 'Run a finite-difference parameter sensitivity ranking (Taylor impact |D|·s + ½|f″|·s², flagging NEAR_EXTREMUM second-order sensitive parameters) on the active project without mutating project JSON. Supports both declared project targets (os-optics-kit sensitivity) and imaging-lens worst-field polychromatic MTF. Synchronizes the Sensitivity Tornado chart in the workbench.',
+    parameters: {
+      type: 'object',
+      properties: {
+        tier: { type: 'string', enum: ['standard', 'precision', 'alignment'], description: 'Tolerance scale preset (default "standard").' },
+        frequencyCycPerMm: { type: 'number', description: 'Optional spatial frequency in lp/mm for sensor-mtf imaging lenses (default 30).' },
+        targetId: { type: 'string', description: 'Optional target_id when evaluating declared project targets.' },
+      },
+    },
+    annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded) return failResult('Open or load a native project before running sensitivity analysis.')
+      if (!host.tolerance) return failResult('Tolerance & sensitivity service is unavailable.')
+      try {
+        const tier: ToleranceTier = typeof args.tier === 'string' && (TOLERANCE_TIERS as readonly string[]).includes(args.tier)
+          ? (args.tier as ToleranceTier)
+          : 'standard'
+        const cfg = buildDefaultToleranceConfig(store.snapshot().text, tier)
+        if (typeof args.frequencyCycPerMm === 'number' && Number.isFinite(args.frequencyCycPerMm) && args.frequencyCycPerMm > 0) {
+          cfg.mtf.frequencyCycPerMm = args.frequencyCycPerMm
+        }
+        if (typeof args.targetId === 'string' && args.targetId.trim()) {
+          cfg.targetId = args.targetId.trim()
+        }
+        const report = await host.operations.run('sensitivity', () => host.tolerance!.runSensitivity(cfg, text => host.onProgress(text), host.getSignal?.()))
+        if (report.execution === 'failed' || report.error) {
+          return failResult(report.error ?? 'Sensitivity analysis failed.', { taskId: report.taskId })
+        }
+        host.onToleranceCompleted?.(report)
+        const topRows = (report.sensitivityRows ?? []).slice(0, 12)
+        return {
+          result: {
+            success: true,
+            message: `Completed sensitivity ranking for ${report.metricLabel} (nominal=${report.nominalValue ?? 'unknown'} ${report.unit}; ranked ${report.sensitivityRows?.length ?? 0} DOFs).`,
+            data: toJsonRecord({
+              taskId: report.taskId,
+              mode: report.mode,
+              tier: report.tier,
+              metricLabel: report.metricLabel,
+              nominalValue: report.nominalValue,
+              topSensitiveParameters: topRows,
+            }),
+          },
+          receipt: { operationId: report.taskId },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(formatToolError(e, 'Sensitivity analysis failed.'))
+      }
+    },
+  }
+
+  const runToleranceTool: DurableAgentTool = {
+    name: 'run_tolerance_study',
+    description: 'Run a deterministic PCG64 Monte Carlo manufacturing & alignment tolerance yield study on the active project without mutating project JSON. Evaluates complete sample denominators (PASS/FAIL/OUT_OF_MODEL/ERROR, never hiding failed samples or 0/N yield) and optional focus-shim compensation (As-Built vs Compensated), updating the workbench Tolerance Yield Histogram live.',
+    parameters: {
+      type: 'object',
+      properties: {
+        tier: { type: 'string', enum: ['standard', 'precision', 'alignment'], description: 'Tolerance budget tier: "standard" commercial, "precision" shop/aligned, or "alignment" bench (default "standard").' },
+        samples: { type: 'integer', description: 'Number of Monte Carlo trials 4..128 (default 24).' },
+        seed: { type: 'integer', description: 'Deterministic PCG64 seed (default 20260601).' },
+        frequencyCycPerMm: { type: 'number', description: 'Spatial frequency in lp/mm for imaging lens MTF mode (default 30).' },
+        minimumMtf: { type: 'number', description: 'Acceptance lower bound 0..1 for worst-field MTF (default 0.45).' },
+        enableCompensation: { type: 'boolean', description: 'Enable focus-shim refocus compensation stage (default true).' },
+        focusShimMm: { type: 'number', description: 'Symmetric focus-shim travel +/- mm (default 0.2).' },
+      },
+    },
+    annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded) return failResult('Open or load a native project before running a tolerance study.')
+      if (!host.tolerance) return failResult('Tolerance study service is unavailable.')
+      try {
+        const tier: ToleranceTier = typeof args.tier === 'string' && (TOLERANCE_TIERS as readonly string[]).includes(args.tier)
+          ? (args.tier as ToleranceTier)
+          : 'standard'
+        const cfg = buildDefaultToleranceConfig(store.snapshot().text, tier)
+        if (typeof args.samples === 'number' && Number.isInteger(args.samples) && args.samples >= 4 && args.samples <= 128) {
+          cfg.samples = args.samples
+        }
+        if (typeof args.seed === 'number' && Number.isInteger(args.seed) && args.seed >= 1) {
+          cfg.seed = args.seed
+        }
+        if (typeof args.frequencyCycPerMm === 'number' && Number.isFinite(args.frequencyCycPerMm) && args.frequencyCycPerMm > 0) {
+          cfg.mtf.frequencyCycPerMm = args.frequencyCycPerMm
+        }
+        if (typeof args.minimumMtf === 'number' && Number.isFinite(args.minimumMtf) && args.minimumMtf >= 0 && args.minimumMtf <= 1) {
+          cfg.mtf.minimumMtf = args.minimumMtf
+        }
+        if (typeof args.enableCompensation === 'boolean') {
+          cfg.compensation.enabled = args.enableCompensation
+        }
+        if (typeof args.focusShimMm === 'number' && Number.isFinite(args.focusShimMm) && args.focusShimMm > 0 && args.focusShimMm <= 20) {
+          cfg.compensation.focusShimBoundsMm = [-args.focusShimMm, args.focusShimMm]
+        }
+        const report = await host.operations.run('tolerance', () => host.tolerance!.runTolerance(cfg, text => host.onProgress(text), host.getSignal?.()))
+        if (report.execution === 'failed' || report.error) {
+          return failResult(report.error ?? 'Monte Carlo tolerance study failed.', { taskId: report.taskId })
+        }
+        host.onToleranceCompleted?.(report)
+        const asY = report.asBuilt ? `${report.asBuilt.passCount}/${report.requestedSamples} (${(report.asBuilt.passFraction * 100).toFixed(1)}%)` : 'n/a'
+        const compY = report.compensated ? `${report.compensated.passCount}/${report.requestedSamples} (${(report.compensated.passFraction * 100).toFixed(1)}%)` : null
+        return {
+          result: {
+            success: true,
+            message: `Tolerance study (${report.tier}, seed=${report.seed}, plotted ${report.evaluatedSamples} of ${report.requestedSamples} values) finished: As-Built yield ${asY}${compY ? ` → Compensated yield ${compY}` : ''}.`,
+            data: toJsonRecord({
+              taskId: report.taskId,
+              mode: report.mode,
+              tier: report.tier,
+              seed: report.seed,
+              metricLabel: report.metricLabel,
+              bounds: report.bounds,
+              nominalValue: report.nominalValue,
+              requestedSamples: report.requestedSamples,
+              evaluatedSamples: report.evaluatedSamples,
+              counts: report.counts,
+              asBuilt: report.asBuilt ? { passCount: report.asBuilt.passCount, passFraction: report.asBuilt.passFraction, quantiles: report.asBuilt.quantiles } : null,
+              compensated: report.compensated ? { passCount: report.compensated.passCount, passFraction: report.compensated.passFraction, quantiles: report.compensated.quantiles } : null,
+              worstSamples: report.worstSamples ?? [],
+            }),
+          },
+          receipt: { operationId: report.taskId },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(formatToolError(e, 'Tolerance study failed.'))
+      }
+    },
+  }
+
   return [
     inspectProjectTool,
     inspectModelTool,
@@ -1776,6 +1914,8 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     listTasksTool,
     runSimulationTool,
     analyzeSimulationTool,
+    runSensitivityTool,
+    runToleranceTool,
     runOptimizationTool,
     editPoseTool,
     editModelTool,

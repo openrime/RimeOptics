@@ -1,5 +1,6 @@
 import { validateTemplateId, type ProjectTemplateId } from '../shared/project'
 import { assertPlotShape } from '../shared/science-shapes'
+import { existsSync } from 'node:fs'
 import { readFile, writeFile, readdir, lstat, unlink, open } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
@@ -292,9 +293,47 @@ out_doc = {
 sys.stdout.write(json.dumps(out_doc))
 `
 
+const PROTOTYPE_SECTION_PYTHON = `
+import json, sys
+from os_optics.local.json_api import call_method
+
+input_path = sys.argv[1]
+targets = json.loads(sys.argv[2])
+with open(input_path, 'r', encoding='utf-8') as fh:
+    doc = json.load(fh)
+
+solids = None
+try:
+    sol_ans, _ = call_method('inspect_optical_solids', {'document': doc})
+    if isinstance(sol_ans, dict) and sol_ans.get('ok') is not False:
+        solids = sol_ans
+except Exception:
+    solids = None
+
+out = {}
+for key, run_dir in targets:
+    entry = {'schema': 'rimeoptics.prototype_section', 'schema_version': '1.0', 'section': None, 'other_axes': [], 'solids': solids}
+    try:
+        sec_ans, _ = call_method('optical_section', {'document_or_run': run_dir, 'instance_id': 'ALL', 'plane': 'XZ', 'svg': False})
+        if isinstance(sec_ans, dict) and sec_ans.get('ok'):
+            entry['section'] = sec_ans.get('section')
+            entry['other_axes'] = sec_ans.get('other_axes') or []
+    except Exception:
+        pass
+    out[key] = entry
+
+sys.stdout.write(json.dumps(out, ensure_ascii=True))
+`
+
 export class Workspace {
   private runs = new Map<string, { directory: string; resources: string; inputSha256: string; envId: string; root: string; configurations?: Record<string, string> }>()
+  private latestRunReport: any = null
   constructor(readonly store: ProjectStore, readonly engine: Engine) {}
+  currentRunReport(): any | null {
+    if (!this.latestRunReport || !this.store.loaded) return null
+    const currentHash = createHash('sha256').update(this.store.bytes()).digest('hex')
+    return this.latestRunReport.inputSha256 === currentHash ? this.latestRunReport : null
+  }
   private async task(path = this.store.path, bytes = this.store.bytes()) {
     if (!path) throw new Error('Open a project first.')
     const environment = this.engine.currentEnvironment() ?? await this.engine.activeEnvironment()
@@ -477,10 +516,40 @@ export class Workspace {
     const inputSha256 = createHash('sha256').update(await readFile(task.input)).digest('hex')
     const validRunExit = !result.cancelled && typeof result.exitCode === 'number' && [0, 1, 2, 3].includes(result.exitCode)
     if (validRunExit) {
+      try {
+        const pythonPath = join(task.environmentRoot, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+        if (existsSync(pythonPath)) {
+          const targets = runConfigurations.length > 0
+            ? runConfigurations.map(cfgId => [cfgId, configurationDirectories[cfgId]])
+            : [['__root__', output]]
+          const secCmd = await this.engine.inEnvironment(
+            { envId: task.environmentId, root: task.environmentRoot },
+            () => this.engine.pythonCommand(['-c', PROTOTYPE_SECTION_PYTHON, task.input, JSON.stringify(targets)], task.resources, undefined, signal),
+          )
+          if (!secCmd.cancelled && !secCmd.truncated && secCmd.exitCode === 0 && secCmd.stdout.trim()) {
+            const parsedSec = scientificJson(secCmd.stdout) as Record<string, unknown>
+            if (runConfigurations.length > 0) {
+              for (const cfgId of runConfigurations) {
+                if (parsedSec?.[cfgId]) {
+                  configurationScience[cfgId]['prototype_section.json'] = parsedSec[cfgId]
+                }
+              }
+              if (activeConfiguration && configurationScience[activeConfiguration]?.['prototype_section.json']) {
+                science['prototype_section.json'] = configurationScience[activeConfiguration]['prototype_section.json']
+              }
+            } else if (parsedSec?.__root__) {
+              science['prototype_section.json'] = parsedSec.__root__
+            }
+          }
+        }
+      } catch {
+        // Optional section/solids enrichment never blocks primary simulation results
+      }
       if (this.runs.size >= 32) this.runs.delete(this.runs.keys().next().value!)
       this.runs.set(taskId, { directory: output, resources: task.resources, inputSha256, envId: task.environmentId, root: task.environmentRoot, ...(runConfigurations.length ? { configurations: configurationDirectories } : {}) })
     }
     const report = { taskId, createdAt: new Date().toISOString(), environmentId: task.environmentId, environmentRoot: task.environmentRoot, science, scienceErrors, ...(runConfigurations.length ? { runConfigurations, activeConfiguration, configurationScience } : {}), taskDirectory: task.directory, inputSha256, artifactDisplayLimits: 'At most 256 files, depth 8, 32 MiB/file, 64 MiB total hashed; scientific JSON 8 MiB/file; omissions do not imply absent physics.', command: result, summary, artifacts }
+    if (validRunExit) this.latestRunReport = report
     await assertSafeTaskWrite(task.resources, join(task.directory, 'report.json'))
     await atomicWrite(join(task.directory, 'report.json'), Buffer.from(JSON.stringify(report, null, 2)))
     return report

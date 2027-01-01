@@ -16,6 +16,9 @@ covers:
   - src/renderer/json-fold.tsx
   - src/renderer/i18n.tsx
   - src/shared/i18n.ts
+  - src/renderer/prototype-layout-view.tsx
+  - src/renderer/tolerance-view.tsx
+  - src/renderer/style.css
 ---
 # 界面与交互设计
 
@@ -27,13 +30,13 @@ covers:
 
 ### 已实现科学视图与固定比较
 
-- 光路为 Engine scene v3 原生 chief/pupil 追迹点，支持 XY/XZ 等比例投影、缩放/平移，以及支持旋转与三维空间平移的 3D 正交线框：三维视图提供工具栏「旋转 / 平移」模式切换，同时支持鼠标右键、中键及 `Shift`+左键直接拖拽平移，支持以鼠标光标为锚点的滚轮动态高倍率缩放（自动按场景尺度放宽最大倍率上限），并在平移或局部放大后将三维旋转枢轴深度无跳变对齐至当前视口内的可视光学元件/光束截面，且提供一键「聚焦光组」忽略远距离平行光源与长入射光束直接居中框选光学元件与观察面。拖拽交互采用 `3px` 阈值延迟指针捕获、默认行为拦截、`selectstart`/`user-select: none` 双重隔离以及 `window` 级 `pointermove`/`pointerup`/`pointercancel`/`blur`/`visibilitychange` 与 `buttons === 0` 自愈回收：既杜绝拖拽跨越画布内外触发页面文本框选，又确保捕获前在画布边缘移出释放或窗口失焦时及时卸载全局选区拦截且不残留悬空拖拽状态，同时保留单击元件精准选中属性面板的能力。轮廓按原生位姿/四元数投影口径与实体截面：观察面矩形/圆形及偏心、单体组件（`OPTIC_BODY` 圆/矩/圆柱/盒体/凸多面体及光源 `emitter_radius_mm`），以及 `OPTICAL_UNIT` 复合组件（默认展开投影内部各 `members` 元件，避免外筒遮挡与撑大视图，用户亦可通过工具栏开关叠加虚线外包络；画布仅标顶层组件 ID，成员身份置于悬停提示）；真正缺失或上游占位形状明确标 placeholder，不把矩形传感器画成圆。不是曲面 sag 重建、实体 CAD、光真实渲染或衍射传播，source marker 可能是上游占位。
-- 显式分析包含 describe、power-budget、targets、readings、rays、wavefront、sensor-imaging 与 chromatic-aberration，并在分析页顶部提供带专属光学 SVG 图标的快捷切换栏（MTF、CA 色差、畸变、相对照度、点列图、波前 OPD、功率预算、目标判定）：点击任意快捷图标会自动切换到“查询”视图并触发所需的基础追迹与专项分析，将 SVG 图表直接置顶渲染在首屏（参数配置与底层标量字段表收纳于可折叠抽屉）。monitor/path 来自当前有效 scene，切换报告后无效选择回退；crossing 必须为 0–100 整数。射线图是几何交点（mm），wavefront 是 pupil 采样与 OPD waves、RMS/PV，不称为衍射 PSF。
+- 光路面板（`OpticalLayout`）同时支持 **`Prototype 2D` 真比例光学剖面**（含计算前弦差 `<= 0.002 mm` 自适应曲面细分与元件局部三维坐标系旋转曲面精确求交/矢量 Snell 折射预览，以及计算后优先采用 Engine `opensci.optical_section` 1.0 `CLEAR_APERTURE`/`RIM` 点列 + `inspect_optical_solids` 心厚/边厚校验：精确绘制球面、圆锥面与偶次非球面矢高闭合截面、机械止口平台与通光刻度、双胶合无缝贴合面、冕牌/火石/聚合物/平板盖片/反射镜/运动群组语义双主题着色、标准孔径光阑 T 型挡板、靶面真实半高、按视场分色子午光线束、顶部防重叠折线引线标注、严格按实际 `px/mm` 无独立像素钳制的物理毫米比例尺以及 `TTL`/`BFL` 双箭头尺寸线，并对离轴/倾斜元件按全局子午面如实投影并显式提示）、**`Multi-Config` 多构型对齐叠排视图**（当 `configurations.length > 1` 时按共享传感器像面 $Z=0$ 对齐叠排，自动高亮位移变焦/对焦群组）以及 Engine scene v3 原生 chief/pupil 追迹点的 **XY/XZ 等比例投影与支持旋转及三维空间平移的 3D 正交线框**：三维视图提供工具栏「旋转 / 平移」模式切换，同时支持鼠标右键、中键及 `Shift`+左键直接拖拽平移，支持以鼠标光标为锚点的滚轮动态高倍率缩放（自动按场景尺度放宽最大倍率上限），并在平移或局部放大后将三维旋转枢轴深度无跳变对齐至当前视口内的可视光学元件/光束截面，且提供一键「聚焦光组」忽略远距离平行光源与长入射光束直接居中框选光学元件与观察面；拖拽交互采用 `3px` 阈值延迟指针捕获、默认行为拦截、`selectstart`/`user-select: none` 双重隔离以及 `window` 级监听自愈回收，杜绝拖拽文本框选并保留单击元件选中属性面板能力。资源库预览面板（`ResourcePreview`）同步内置即时 `2D 光学剖面` 预览卡片与独立标签页。
+- 显式分析包含 describe、power-budget、targets、readings、rays、wavefront、sensor-imaging 与 chromatic-aberration，并在分析页顶部快捷切换栏（MTF、CA 色差、畸变、相对照度、点列图、波前 OPD、功率预算、目标判定、公差良率、灵敏度龙卷风图）、子标签页及“优化”工作区集成按 `sessionId` 会话隔离的**蒙特卡洛公差良率与有限差分灵敏度工作台**（`ToleranceWorkbench`）：支持原生声明目标（`os-optics-kit tolerance / sensitivity`）与成像镜头双密度收敛最差视场复色 MTF（`sensor-mtf`）双模式，提供 `Standard / Precision / Alignment` 三档自动公差预算（严格 `<= 64` 字符无冲突标识符与分类定位字段校验）、PCG64 固定种子、严格限制于配置行程内的 `As-Built → Focus-Shim Compensated` 调焦垫片补偿对比、带 `target bounds` 合格阴影带与 `plotted K of M` 异常样本独立分母槽的良率直方图（`ToleranceHistogramPlot`）、按 `|D|·s + ½|f″|·s²` 排序并标记 `NEAR_EXTREMUM` 的灵敏度龙卷风图（`SensitivityTornadoPlot`）、直方图与龙卷风图各自独立的 SVG 导出按钮以及最差样本误差扰动下钻表。monitor/path 来自当前有效 scene，切换报告后无效选择回退；crossing 必须为 0–100 整数；射线图是几何交点（mm），wavefront 是 pupil 采样与 OPD waves、RMS/PV，不称为衍射 PSF。
 - sensor-imaging 提供远物多视场（含径向 5 视场与 3×3 二维网格 9 视场快捷预设）、多波长及权重、频率网格、递增 pupil 密度、可选收敛容差与可选玻璃内部体吸收开关（`bulk_loss` 默认关闭以兼容不含吸收率表的专利模型玻璃）编辑；当前工作台上限为 16 视场、8 光谱线、32 频率、4 密度（16–257）。支持按子视图筛选或同时显示原生 meridional/sagittal MTF 曲线、F-Tanθ 畸变率曲线、2D 视场网格畸变图（支持 1×/10×/50× 偏移矢量放大检视）、已收敛认证的相对照度曲线，以及焦距、F-number 和每量状态、原因与数值收敛信息。缺失值或轴上 `ON_AXIS` 参考原点不当作零测值；未通过/未检查的数值不宣称已认证。曲线只连接请求采样点，不补插物理预测；模型限直接远物折射，不包括 ghosts/scattering。
 - chromatic-aberration 在单一受管引擎进程内联合执行多波长近轴后焦偏移计算（轴向色差 Longitudinal CA Δz vs 波长）与孔径光阑中心主光线单色追迹（倍率色差 Lateral CA Δhr vs 视场角，多方位角采样按方位截面独立成线）。默认严格遵守引擎共轴容差，无焦或非共轴超差系统返回 `UNAVAILABLE` 及原始拒绝原因；仅当用户显式开启放宽共轴容差设置时才执行近似近轴计算，并在持久化结果、界面横幅与导出 SVG 中明确标注 `APPROXIMATE_COAXIAL` 及容差范围。
 - 每次 query 保留 analysis/task ID、input SHA256、设置、环境、实际 CommandRecord、data/error。Pin result 将 main 所有的分析 ID 固定为最近两个，在当前项目目录保存；compare 显示各自身份、单位/有效性和设置差异，不自动相减。非当前 task（包括当前计算已清空）标 HISTORICAL / NOT CURRENT，不冒充当前设计结果。相同目录项目共享目录级 pins；不同目录不会因同名同字节串用。
 - Source/Environment 离开 Workspace 再返回及重新打开后重新读取固定结果。读取以 main 发放的 opaque sessionId 隔离；StrictMode effect replay 共享同会话未完成读取，不缓存全局历史；BUSY 自动重读，离开/换会话取消后续重试和旧响应展示。其他读取错误写状态/日志。
-- JSON 导出完整受验证分析 envelope；SVG 导出限 sensor-imaging MTF，由 main 重新读盘验证并生成，带身份与设置/环境/有效性 metadata；文件目的地只通过原生保存对话框选择。图表及数据表均保留原生量资格，不将进程成功等同科学有效或目标满足。
+- JSON 导出完整受验证分析 envelope；SVG 导出由 main 验证并生成，覆盖 `sensor-imaging` MTF、`chromatic-aberration`、`Prototype 2D` / `Multi-Config` 出版级光学剖面（`kind: 'layoutSvg'`）以及公差良率直方图 / 灵敏度龙卷风图（`kind: 'toleranceSvg'`），带输入散列与元数据签名；文件目的地只通过原生保存对话框选择。图表及数据表均保留原生量资格，不将进程成功等同科学有效或目标满足。
 
 Optimization、Lens library 和 Updates 已实现受限子集，具体能力与边界以各自模块说明为准；下文完整页面、处方交互、分析比较扩展和反向命令仍非完整实现。用户要求继续全部设计功能直至最终统一验收。Windows 原生窗口冒烟的实际范围及未覆盖项见 [文档索引](README.md)，不以原型或截图替代完整验收。
 

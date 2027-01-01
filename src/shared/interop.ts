@@ -33,12 +33,12 @@ export type InteropRequest =
  | {kind:'copy'; token:string}
  | {kind:'saveNative'; token:string}
  | {kind:'import'}
- | {kind:'export'; format:'zmx'|'manufacturing'; configuration:string|null}
+ | {kind:'export'; format:'zmx'|'manufacturing'|'tolerance-report'; configuration:string|null; toleranceTaskId?:string; sensitivityTaskId?:string}
 
 export function validateInterop(v:any):InteropRequest {
  if(!v||typeof v!=='object'||Array.isArray(v))throw new Error('Invalid interop request.')
  const keys:Record<string,string[]>={discover:['kind'],search:['kind','filters','where'],inspect:['kind','id','configuration'],case:['kind','id'],copy:['kind','token'],saveNative:['kind','token'],import:['kind'],export:['kind','format','configuration']}
- const optionalKeys:Record<string,string[]>={search:['query','ranges','targetEfl','sort','includeUnconfirmed','cursor']}
+ const optionalKeys:Record<string,string[]>={search:['query','ranges','targetEfl','sort','includeUnconfirmed','cursor'],export:['toleranceTaskId','sensitivityTaskId']}
  if(!keys[v.kind])throw new Error('Invalid interop schema.')
  const required=keys[v.kind],allowed=new Set([...required,...(optionalKeys[v.kind]??[])])
  if(required.some(k=>!(k in v))||Object.keys(v).some(k=>!allowed.has(k)))throw new Error('Invalid interop schema.')
@@ -46,7 +46,12 @@ export function validateInterop(v:any):InteropRequest {
  if('configuration'in v&&v.configuration!==null&&(!text(v.configuration)||v.configuration.startsWith('-')))throw new Error('Invalid configuration.')
  if('id'in v&&(!text(v.id)||! /^[a-z0-9][a-z0-9-]{0,100}$/.test(v.id)))throw new Error('Invalid resource ID.')
  if((v.kind==='copy'||v.kind==='saveNative')&&(!text(v.token)||! /^[a-f0-9-]{36}$/.test(v.token)))throw new Error('Invalid preview token.')
- if(v.kind==='export'&&!['zmx','manufacturing'].includes(v.format))throw new Error('Invalid export format.')
+ if(v.kind==='export'){
+  if(!['zmx','manufacturing','tolerance-report'].includes(v.format))throw new Error('Invalid export format.')
+  for(const tk of ['toleranceTaskId','sensitivityTaskId'] as const){
+   if(v[tk]!==undefined&&(typeof v[tk]!=='string'||!/^[a-f0-9-]{36}$/.test(v[tk])))throw new Error(`Invalid ${tk}.`)
+  }
+ }
  if(v.kind==='search'){
   if(![v.filters,v.where].every(a=>Array.isArray(a)&&a.length<=8&&a.every(s=>text(s)&&s.length>0&&!s.startsWith('-'))))throw new Error('Invalid bounded search criteria.')
   if(v.query!==undefined&&(typeof v.query!=='string'||v.query.length>200||/[\x00-\x1f]/.test(v.query)))throw new Error('Invalid search keyword.')

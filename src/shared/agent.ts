@@ -100,6 +100,7 @@ export type AgentStreamPacket =
   | { kind: 'state'; view: AgentSessionView }
   | { kind: 'calculation_completed'; report: unknown }
   | { kind: 'analysis_completed'; analysis: unknown }
+  | { kind: 'tolerance_completed'; report: unknown }
 
 export type AgentRequest =
   | { kind: 'getState' }

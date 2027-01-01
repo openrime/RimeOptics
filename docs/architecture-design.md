@@ -18,6 +18,9 @@ covers:
   - src/main/optimization.ts
   - src/preload/index.ts
   - src/shared/contracts.ts
+  - src/main/tolerance.ts
+  - src/shared/prototype-layout.ts
+  - src/shared/tolerance.ts
 ---
 # 系统架构设计
 
@@ -44,7 +47,8 @@ preload 的 ProjectBridge 是现行契约，以下不是下文 JSONL/worker 提�
 | analyze | AnalysisRequest：taskId、kind 及该种类允许的 monitor/path/crossing 或 sensor 设置；ok.value 为分析 envelope | 仅当前 main 会话已登记 run ID；未知字段、无效采样/设置拒绝。显式调用真实 Engine results 子命令，可重新追迹，不是廉价读表 |
 | history | 无参数；ok.value 为受验证固定分析数组 | 当前项目目录 `.rimeoptics/tasks/history/pins.json`，最多最近两个 ID；不扫描任意历史任务 |
 | pin | analysis UUID；返回更新后的固定数组 | main 从当前目录重新验证分析后原子写 ID 列表，不信任 renderer 传来的科学值 |
-| exportAnalysis | `{id, format: 'json' / 'svg'}`；ok.value.exported 表示未取消 | main 重新读盘验证；JSON 完整 envelope，SVG 仅 sensor-imaging MTF；目的地由原生对话框决定 |
+| exportAnalysis | `{id, format: 'json' / 'svg'}` 或 `{kind: 'layoutSvg' / 'toleranceSvg', ...}`；ok.value.exported 表示未取消 | main 重新读盘验证；支持分析 JSON、MTF/CA SVG、真比例 Prototype/Multi-Config 剖面 SVG 及公差/灵敏度 SVG；目的地由原生对话框决定 |
+| optimize | `OptimizeRequest`（含 `load/run/read/adopt`、`study*` 及 `toleranceDefault/sensitivityRun/toleranceRun/toleranceRead`） | 在保持冻结窄 Preload 39 键不变的前提下统一承载有界优化、批次研究与双模（`kit-targets` / `sensor-mtf`）灵敏度及蒙特卡洛公差持久任务 |
 
 ServiceResult 为 `{status:'ok',value}` 或 `{status:'error',message,code?}`，并发门闩返回 `code:'BUSY'`，没有排队。固定历史读取在组件内按 bridge + opaque sessionId 合并未完成请求，StrictMode replay 不发第二次读取；BUSY 只在当前挂载/会话重试，清理后停止，错误可见。不持有全局已完成结果缓存。main ProjectSnapshot 的 sessionId 为随机 opaque 身份，load/save 生成新身份，不以 basename、文本或 hash 作为 UI 会话身份；renderer 不获得任意路径权限。相同目录共享固定历史是当前存储契约，不是每个 JSON 独立项目清单。
 
@@ -52,7 +56,7 @@ ServiceResult 为 `{status:'ok',value}` 或 `{status:'error',message,code?}`，�
 
 科学 JSON 单文件上限 8 MiB、180000 nodes、深度 48；拒绝不静默截断科学文档。界面数据表限 2500 scalar 字段；射线显示限 2000 点，布局有独立显示上限，省略不代表物理不存在。缺失/无效量保留 null、状态、原因、model/value_basis 和收敛信息，进程退出、计算完整性、物理量有效性、目标满足互不替代。Sensor MTF 仅绘有限原生 value，缺失是断点而非零；数值检查未通过/未做不得认证，频率间连线不是插值物理预测。远物折射模型不含 ghosts/scattering。
 
-布局只投影 scene v3 原生追迹点及按原生位姿、四元数和 aperture/body/unit 截面得到的轮廓（观察面矩形/圆与偏心、单体组件半径/半宽/实体线框、`OPTICAL_UNIT` 默认展开内部成员并可按需叠加外包络）；缺形状标 placeholder，不推造 sag。XY/XZ 为等比例 mm 投影，3D 是可旋转的正交线框，不是实体曲面重建、CAD 或衍射仿真。几何 ray crossings 与 pupil OPD/wavefront 不冒充 diffraction PSF。固定比较保留各自环境/输入/设置，异任务标历史，不自动相减；JSON/SVG 由 main 的已验证 persisted envelope 生成。细节与当前采样上限见 [界面设计](ui-design.md)。
+布局同时支持两层真实几何投影：① **`Prototype 2D` / `Multi-Config` 真比例子午剖面**（`src/shared/prototype-layout.ts` + 计算后 Engine `opensci.optical_section` 1.0 与 `inspect_optical_solids` 1.0 实体厚度核验，精确求解球面/圆锥/高阶偶次非球面矢高曲线、止口平台、光阑挡板、`TTL`/`BFL` 与多构型共享像面 $Z=0$ 叠排）；② **scene v3 原生追迹点与 XY/XZ/3D 正交线框**（观察面矩形/圆与偏心、单体组件半径/半宽/实体线框、`OPTICAL_UNIT` 默认展开内部成员并可按需叠加外包络；缺形状标 placeholder）。几何 ray crossings 与 pupil OPD/wavefront 不冒充 diffraction PSF。公差与灵敏度任务（`src/main/tolerance.ts`）持久化于 `.rimeoptics/tasks/<uuid>/`，通过句柄身份校验读取产物，严格保留 `0/N` 零良率（退出码 `1`）与异常样本分母。固定比较保留各自环境/输入/设置，异任务标历史，不自动相减；JSON/SVG 由 main 生成。细节与当前采样上限见 [界面设计](ui-design.md)。
 
 ## 1. 进程与责任边界
 

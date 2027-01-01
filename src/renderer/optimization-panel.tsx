@@ -1,19 +1,30 @@
 import { useI18n } from './i18n'
 import { useMemo, useState } from 'react'
 import { JsonFold, summarizeJsonMeta, tryParseJson } from './json-fold'
-import type { ProjectResult } from '../shared/contracts'
+import { ToleranceWorkbench } from './tolerance-view'
+import type { ProjectBridge, ProjectResult } from '../shared/contracts'
 import type { OptimizeReport, OptimizeRequest } from '../shared/optimization'
 
 export function OptimizationPanel({
+  projectKey,
   projectName,
+  projectText,
+  bridge,
+  theme = 'dark',
   busy,
   onBusy,
   onProject,
+  onLog,
 }: {
+  projectKey?: string
   projectName?: string
+  projectText?: string
+  bridge?: ProjectBridge
+  theme?: 'light' | 'dark'
   busy: boolean
   onBusy: (v: boolean) => void
   onProject: (v: ProjectResult) => void
+  onLog?: (msg: string) => void
 }) {
   const { t } = useI18n()
   const [spec, setSpec] = useState('')
@@ -171,6 +182,16 @@ export function OptimizationPanel({
         />
       )}
       <p>{t('study.resumeHelp')} </p>
+      <hr />
+      <ToleranceWorkbench
+        projectKey={projectKey}
+        projectText={projectText}
+        bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
+        theme={theme}
+        busy={busy}
+        onBusy={onBusy}
+        onLog={msg => { setMessage(msg); onLog?.(msg) }}
+      />
     </section>
   )
 }

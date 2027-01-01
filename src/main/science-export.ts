@@ -1,5 +1,69 @@
 import { assertPlotShape } from '../shared/science-shapes'
 import { chromaticSeries, mtfPaths } from '../shared/sensor'
+import {
+  buildMultiConfigStack,
+  buildPrototypeLayout,
+  renderMultiConfigStackSvg,
+  renderPrototypeLayoutSvg,
+} from '../shared/prototype-layout'
+import {
+  renderSensitivityTornadoSvg,
+  renderToleranceHistogramSvg,
+  type ToleranceNormalizedReport,
+} from '../shared/tolerance'
+
+export function prototypeLayoutSvg(options: {
+  projectText: string
+  projectName?: string
+  inputSha256: string
+  runReport?: any
+  configuration?: string
+  multiConfig?: boolean
+  theme?: 'light' | 'dark'
+  showDimensions?: boolean
+  showCallouts?: boolean
+  showRays?: boolean
+}): string {
+  const theme = options.theme ?? 'light'
+  if (options.multiConfig) {
+    const stack = buildMultiConfigStack(options.projectText, {
+      configurationScience: options.runReport?.configurationScience,
+    })
+    return renderMultiConfigStackSvg(stack, {
+      theme,
+      title: options.projectName,
+      inputSha256: options.inputSha256,
+    })
+  }
+  const cfg = options.configuration || options.runReport?.activeConfiguration || undefined
+  const activeScience = (cfg && options.runReport?.configurationScience?.[cfg]) || options.runReport?.science
+  const model = buildPrototypeLayout(options.projectText, {
+    configurationId: cfg ?? null,
+    engineSection: activeScience?.['prototype_section.json'],
+    scene: activeScience?.['optical_scene.json'],
+  })
+  return renderPrototypeLayoutSvg(model, {
+    theme,
+    title: options.projectName,
+    inputSha256: options.inputSha256,
+    showDimensions: options.showDimensions,
+    showCallouts: options.showCallouts,
+    showRays: options.showRays,
+  })
+}
+
+export function toleranceStudySvg(
+  report: ToleranceNormalizedReport,
+  options?: { theme?: 'light' | 'dark'; showCompensated?: boolean },
+): string {
+  if (report.kind === 'sensitivity') {
+    return renderSensitivityTornadoSvg(report, { theme: options?.theme ?? 'light' })
+  }
+  return renderToleranceHistogramSvg(report, {
+    theme: options?.theme ?? 'light',
+    showCompensated: options?.showCompensated !== false,
+  })
+}
 const escape = (v: unknown) => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]!))
 
 function chromaticSvg(answer: any) {

@@ -1,12 +1,16 @@
 import { useI18n } from './i18n'
 import { record, validScene, validRayResult, vector } from '../shared/science-shapes'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { historyReader } from './science-history'
 import { SensorEditor, SensorResult, defaultSensor } from './sensor-view'
 import { ChromaticEditor, ChromaticResult, defaultChromatic } from './chromatic-view'
+import { MultiConfigStackCanvas, PrototypeSectionCanvas } from './prototype-layout-view'
+import { ToleranceWorkbench } from './tolerance-view'
 import { ANALYSIS_QUICK_SHORTCUTS, OpticalAnalysisIcon, type SensorChartFocus } from './optical-icons'
 import { JsonFold } from './json-fold'
+import { buildMultiConfigStack, buildPrototypeLayout } from '../shared/prototype-layout'
 import type { ProjectBridge } from '../shared/contracts'
+import type { ToleranceNormalizedReport } from '../shared/tolerance'
 // Upstream fields are retained verbatim; absent quantities are never coerced to zero.
 type Data = Record<string, any>
 export interface ElementShapePart { id: string; title: string; kind: 'outline' | 'envelope'; points: number[][] }
@@ -449,14 +453,81 @@ export function resolveSelection(scene:Data|undefined,monitor:string,path:string
  selectedPath:paths.find((p:Data)=>p.path_id===path)?.path_id??paths[0]?.path_id,
  validCrossing:Number.isInteger(crossing)&&crossing>=0&&crossing<=100}
 }
-export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }: { report: Data | null; onSelect: (id: string) => void; defaultShowEnvelope?: boolean }) {
- const { t } = useI18n()
+export function OpticalLayout({
+  report,
+  projectText,
+  selectedId,
+  bridge,
+  theme = 'dark',
+  onSelect,
+  onLog,
+  defaultShowEnvelope = false,
+}: {
+  report: Data | null
+  projectText?: string
+  selectedId?: string
+  bridge?: ProjectBridge
+  theme?: 'light' | 'dark'
+  onSelect: (id: string) => void
+  onLog?: (msg: string) => void
+  defaultShowEnvelope?: boolean
+}) {
+  const { t } = useI18n()
+  const docConfigs: string[] = useMemo(() => {
+    if (!projectText) return []
+    try {
+      const parsed = JSON.parse(projectText)
+      return Array.isArray(parsed?.configurations)
+        ? parsed.configurations.map((c: any) => String(c?.configuration_id ?? '')).filter(Boolean)
+        : []
+    } catch {
+      return []
+    }
+  }, [projectText])
 
-  const [plane, setPlane] = useState('XY')
+  const runConfigs: string[] = Array.isArray(report?.runConfigurations) ? report.runConfigurations : []
+  const configOptions = runConfigs.length > 0 ? runConfigs : docConfigs
+  const [runConfig, setRunConfig] = useState('')
+  const selectedRunConfig = configOptions.includes(runConfig)
+    ? runConfig
+    : (report?.activeConfiguration ?? configOptions[0] ?? '')
+  const activeScience = (selectedRunConfig && report?.configurationScience?.[selectedRunConfig]) || report?.science
+  const scene = activeScience?.['optical_scene.json']
+  const hasValidScene = Boolean(scene && scene.schema === 'opensci.optical_simulation_scene' && scene.schema_version === '3.0' && validScene(scene))
+
+  const prototypeModel = useMemo(
+    () =>
+      projectText
+        ? buildPrototypeLayout(projectText, {
+            configurationId: selectedRunConfig || null,
+            engineSection: activeScience?.['prototype_section.json'],
+            scene: hasValidScene ? scene : undefined,
+          })
+        : null,
+    [projectText, selectedRunConfig, activeScience, hasValidScene, scene],
+  )
+
+  const multiConfigStack = useMemo(
+    () =>
+      projectText && configOptions.length > 1
+        ? buildMultiConfigStack(projectText, { configurationScience: report?.configurationScience })
+        : null,
+    [projectText, configOptions.length, report?.configurationScience],
+  )
+
+  const hasPrototype = Boolean(prototypeModel?.available)
+  const hasMultiConfig = Boolean(multiConfigStack?.available && multiConfigStack.configurations.length > 1)
+
+  const [plane, setPlane] = useState<string>(() => (hasPrototype ? 'prototype' : 'XY'))
+  const [protoZoom, setProtoZoom] = useState(1)
+  const [protoPan, setProtoPan] = useState<[number, number]>([0, 0])
+  const [showDimensions, setShowDimensions] = useState(true)
+  const [showCallouts, setShowCallouts] = useState(true)
+  const [showRays, setShowRays] = useState(true)
+
   const [view, setView] = useState<{ zoom: number; target: [number, number, number] | null }>({ zoom: 1, target: null })
   const [orbit, setOrbit] = useState<[number, number]>(DEFAULT_ORBIT)
   const [dragMode, setDragMode] = useState<LayoutDragMode>('orbit')
-  const [runConfig, setRunConfig] = useState('')
   const [showEnvelope, setShowEnvelope] = useState(defaultShowEnvelope)
   const { zoom, target } = view
 
@@ -517,32 +588,47 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
     }
   }, [report])
 
-  const runConfigs: string[] = Array.isArray(report?.runConfigurations) ? report.runConfigurations : []
-  const selectedRunConfig = runConfigs.includes(runConfig) ? runConfig : (report?.activeConfiguration ?? runConfigs[0] ?? '')
-  const activeScience = (selectedRunConfig && report?.configurationScience?.[selectedRunConfig]) || report?.science
-  const scene = activeScience?.['optical_scene.json']
-  const hasValidScene = Boolean(scene && scene.schema === 'opensci.optical_simulation_scene' && scene.schema_version === '3.0' && validScene(scene))
+  const prevHasPrototype = useRef(hasPrototype)
+  useEffect(() => {
+    if (hasPrototype && !prevHasPrototype.current) {
+      setPlane('prototype')
+      setProtoZoom(1)
+      setProtoPan([0, 0])
+    } else if (!hasPrototype && (plane === 'prototype' || plane === 'multiconfig')) {
+      setPlane('XY')
+    }
+    prevHasPrototype.current = hasPrototype
+  }, [hasPrototype, plane])
+
+  const effectivePlane =
+    plane === 'multiconfig' && !hasMultiConfig
+      ? (hasPrototype ? 'prototype' : 'XY')
+      : plane === 'prototype' && !hasPrototype
+        ? 'XY'
+        : plane
+  const isSceneMode = effectivePlane !== 'prototype' && effectivePlane !== 'multiconfig'
+  const scenePlane = effectivePlane === 'XZ' || effectivePlane === '3D' ? effectivePlane : 'XY'
 
   const nativeLines = hasValidScene ? sceneLines(scene) : []
   const elements = hasValidScene ? [...(scene.elements ?? []), ...(scene.observation_planes ?? [])].slice(0, 512) : []
-  const envelopeAvailable = hasValidScene && elements.some(e => hasUnitEnvelope(e, plane, orbit))
+  const envelopeAvailable = hasValidScene && elements.some(e => hasUnitEnvelope(e, scenePlane, orbit))
   const activeEnvelope = showEnvelope && envelopeAvailable
   const labels = { observation: t('layout.observation'), envelope: t('layout.unitEnvelope') }
-  const elementShapes = hasValidScene ? elements.map(e => ({ e, parts: elementOutlines(e, plane, orbit, activeEnvelope, labels) })) : []
+  const elementShapes = hasValidScene ? elements.map(e => ({ e, parts: elementOutlines(e, scenePlane, orbit, activeEnvelope, labels) })) : []
   const elementWorldPoints = elementShapes.flatMap(({ e, parts }) => parts.length ? parts.flatMap(part => part.points) : (vector(e?.pose?.position_mm, 3) ? [e.pose.position_mm] : []))
   const pivotCandidates = hasValidScene ? elementPivotPoints(elementShapes) : []
   const worldPoints = nativeLines.flatMap(l => l.points).concat(elementWorldPoints)
   const hasSvg = hasValidScene && worldPoints.length > 0
 
-  const { defaultTarget, baseScale } = hasSvg ? defaultSceneFraming(worldPoints, plane) : { defaultTarget: [0, 0, 0] as [number, number, number], baseScale: 1 }
+  const { defaultTarget, baseScale } = hasSvg ? defaultSceneFraming(worldPoints, scenePlane) : { defaultTarget: [0, 0, 0] as [number, number, number], baseScale: 1 }
   const maxZoom = maxZoomForBaseScale(baseScale)
-  const basis = cameraBasis(plane, orbit)
+  const basis = cameraBasis(scenePlane, orbit)
   const activeTarget = target ?? defaultTarget
   const effectiveScale = baseScale * zoom
 
   wheelHandlerRef.current = (ev: WheelEvent) => {
     const svg = svgRef.current
-    if (!svg || !hasSvg) return
+    if (!svg || !hasSvg || !isSceneMode) return
     ev.preventDefault()
     const rect = svg.getBoundingClientRect()
     const anchor = clientToViewBoxPoint(ev.clientX, ev.clientY, rect)
@@ -579,8 +665,8 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
     const dx = ev.clientX - drag.lastX, dy = ev.clientY - drag.lastY
     drag.lastX = ev.clientX
     drag.lastY = ev.clientY
-    const liveAction: LayoutDragMode = plane === '3D' && drag.action === 'orbit' && ev.shiftKey ? 'pan' : drag.action
-    if (liveAction === 'orbit' && plane === '3D') {
+    const liveAction: LayoutDragMode = scenePlane === '3D' && drag.action === 'orbit' && ev.shiftKey ? 'pan' : drag.action
+    if (liveAction === 'orbit' && scenePlane === '3D') {
       if (!drag.depthAligned && target !== null) {
         drag.depthAligned = true
         setView(prev => {
@@ -604,21 +690,16 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
 
   useEffect(() => {
     const svg = svgRef.current
-    if (!svg || !hasSvg) return
+    if (!svg || !hasSvg || !isSceneMode) return
     const onWheel = (ev: WheelEvent) => wheelHandlerRef.current(ev)
     svg.addEventListener('wheel', onWheel, { passive: false })
     return () => svg.removeEventListener('wheel', onWheel)
-  }, [hasSvg])
-
-  if (!hasValidScene) return <p className="source-note">{t('layout.noScene')} {report?.scienceErrors?.join(' ')}</p>
-  if (!worldPoints.length) return <p>{t('layout.noGeometry')} </p>
-
-  const screen = (p: readonly number[]) => projectWorldToViewBox(p, activeTarget, basis, effectiveScale)
-  const focusPoints = opticsFocusPoints(elementShapes)
+  }, [hasSvg, isSceneMode])
 
   const handlePlaneChange = (nextPlane: string) => {
-    if (nextPlane === plane) return
-    if (target !== null) {
+    if (nextPlane === effectivePlane) return
+    cleanupDrag(svgRef.current)
+    if (isSceneMode && (nextPlane === 'XY' || nextPlane === 'XZ' || nextPlane === '3D') && hasSvg && target !== null) {
       const aligned = alignOrbitTargetDepth(activeTarget, basis, effectiveScale, pivotCandidates, nativeLines.map(l => l.points))
       const nextFraming = defaultSceneFraming(worldPoints, nextPlane)
       const nextMax = maxZoomForBaseScale(nextFraming.baseScale)
@@ -627,6 +708,123 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
     }
     setPlane(nextPlane)
   }
+
+  const exportLayoutSvg = async (multi: boolean) => {
+    if (!bridge) return
+    const res = await bridge.exportAnalysis({
+      kind: 'layoutSvg',
+      ...(selectedRunConfig ? { configuration: selectedRunConfig } : {}),
+      multiConfig: multi,
+      theme: theme === 'dark' ? 'dark' : 'light',
+      showDimensions,
+      showCallouts,
+      showRays,
+    })
+    if (res.status === 'error') onLog?.(res.message)
+    else onLog?.(t('science.exportComplete'))
+  }
+
+  if (effectivePlane === 'prototype' && prototypeModel) {
+    return (
+      <>
+        <div className="plot-controls">
+          {configOptions.length > 0 && (
+            <label>
+              {t('science.runConfiguration')}{' '}
+              <select aria-label={t('science.runConfiguration')} value={selectedRunConfig} onChange={e => setRunConfig(e.target.value)}>
+                {configOptions.map(id => <option key={id} value={id}>{id}</option>)}
+              </select>
+            </label>
+          )}
+          <select aria-label={t('layout.projection')} value={effectivePlane} onChange={e => handlePlaneChange(e.target.value)}>
+            <option value="prototype">{t('layout.modePrototype')}</option>
+            {hasMultiConfig && <option value="multiconfig">{t('layout.modeMultiConfig')}</option>}
+            <option value="XY">XY</option>
+            <option value="XZ">XZ</option>
+            <option value="3D">3D</option>
+          </select>
+          <button type="button" onClick={() => setProtoZoom(Math.min(32, protoZoom * 1.5))}>{t('layout.zoomIn')} </button>
+          <button type="button" onClick={() => setProtoZoom(Math.max(0.2, protoZoom / 1.5))}>{t('layout.zoomOut')} </button>
+          <button type="button" onClick={() => { setProtoZoom(1); setProtoPan([0, 0]) }}>{t('layout.fit')} </button>
+          <label className="plot-toggle">
+            <input type="checkbox" checked={showDimensions} onChange={e => setShowDimensions(e.target.checked)} />
+            {t('layout.showDimensions')}
+          </label>
+          <label className="plot-toggle">
+            <input type="checkbox" checked={showCallouts} onChange={e => setShowCallouts(e.target.checked)} />
+            {t('layout.showCallouts')}
+          </label>
+          <label className="plot-toggle">
+            <input type="checkbox" checked={showRays} onChange={e => setShowRays(e.target.checked)} />
+            {t('layout.showRays')}
+          </label>
+          {bridge && (
+            <button type="button" onClick={() => void exportLayoutSvg(false)}>{t('layout.exportSvg')}</button>
+          )}
+        </div>
+        <PrototypeSectionCanvas
+          model={prototypeModel}
+          selectedId={selectedId}
+          onSelect={onSelect}
+          zoom={protoZoom}
+          pan={protoPan}
+          onPanChange={setProtoPan}
+          showDimensions={showDimensions}
+          showCallouts={showCallouts}
+          showRays={showRays}
+        />
+        <p className="source-note">{t('layout.prototypeNote')}</p>
+      </>
+    )
+  }
+
+  if (effectivePlane === 'multiconfig' && multiConfigStack) {
+    return (
+      <>
+        <div className="plot-controls">
+          <select aria-label={t('layout.projection')} value={effectivePlane} onChange={e => handlePlaneChange(e.target.value)}>
+            <option value="prototype">{t('layout.modePrototype')}</option>
+            <option value="multiconfig">{t('layout.modeMultiConfig')}</option>
+            <option value="XY">XY</option>
+            <option value="XZ">XZ</option>
+            <option value="3D">3D</option>
+          </select>
+          {bridge && (
+            <button type="button" onClick={() => void exportLayoutSvg(true)}>{t('layout.exportSvg')}</button>
+          )}
+        </div>
+        <MultiConfigStackCanvas
+          stack={multiConfigStack}
+          onSelectConfig={cfgId => { setRunConfig(cfgId); setPlane('prototype') }}
+          onSelectElement={onSelect}
+        />
+        <p className="source-note">{t('layout.prototypeNote')}</p>
+      </>
+    )
+  }
+
+  if (!hasValidScene) {
+    return (
+      <>
+        {hasPrototype && (
+          <div className="plot-controls">
+            <select aria-label={t('layout.projection')} value={effectivePlane} onChange={e => handlePlaneChange(e.target.value)}>
+              <option value="prototype">{t('layout.modePrototype')}</option>
+              {hasMultiConfig && <option value="multiconfig">{t('layout.modeMultiConfig')}</option>}
+              <option value="XY">XY</option>
+              <option value="XZ">XZ</option>
+              <option value="3D">3D</option>
+            </select>
+          </div>
+        )}
+        <p className="source-note">{t('layout.noScene')} {report?.scienceErrors?.join(' ')}</p>
+      </>
+    )
+  }
+  if (!worldPoints.length) return <p>{t('layout.noGeometry')} </p>
+
+  const screen = (p: readonly number[]) => projectWorldToViewBox(p, activeTarget, basis, effectiveScale)
+  const focusPoints = opticsFocusPoints(elementShapes)
 
   const applyButtonZoom = (factor: number) => {
     setView(prev => {
@@ -640,17 +838,17 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
   }
 
   const fitAll = () => {
-    if (plane !== '3D' || (Math.abs(orbit[0] - DEFAULT_ORBIT[0]) <= 1e-9 && Math.abs(orbit[1] - DEFAULT_ORBIT[1]) <= 1e-9)) {
+    if (scenePlane !== '3D' || (Math.abs(orbit[0] - DEFAULT_ORBIT[0]) <= 1e-9 && Math.abs(orbit[1] - DEFAULT_ORBIT[1]) <= 1e-9)) {
       setView({ zoom: 1, target: null })
       return
     }
-    const framed = framePointsView(worldPoints, plane, orbit, baseScale, 25)
+    const framed = framePointsView(worldPoints, scenePlane, orbit, baseScale, 25)
     setView({ target: framed.target, zoom: framed.zoom })
   }
 
   const focusOptics = () => {
     const pts = focusPoints.length > 0 ? focusPoints : worldPoints
-    const framed = framePointsView(pts, plane, orbit, baseScale, 4)
+    const framed = framePointsView(pts, scenePlane, orbit, baseScale, 4)
     setView({ target: framed.target, zoom: framed.zoom })
   }
 
@@ -664,10 +862,14 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
             </select>
           </label>
         )}
-        <select aria-label={t('layout.projection')} value={plane} onChange={e => handlePlaneChange(e.target.value)}>
-          <option>XY</option><option>XZ</option><option>3D</option>
+        <select aria-label={t('layout.projection')} value={scenePlane} onChange={e => handlePlaneChange(e.target.value)}>
+          {hasPrototype && <option value="prototype">{t('layout.modePrototype')}</option>}
+          {hasMultiConfig && <option value="multiconfig">{t('layout.modeMultiConfig')}</option>}
+          <option value="XY">XY</option>
+          <option value="XZ">XZ</option>
+          <option value="3D">3D</option>
         </select>
-        {plane === '3D' && (
+        {scenePlane === '3D' && (
           <div className="plot-mode-group" role="group" aria-label={t('layout.dragMode')}>
             <button type="button" aria-pressed={dragMode === 'orbit'} onClick={() => setDragMode('orbit')}>{t('layout.modeOrbit')}</button>
             <button type="button" aria-pressed={dragMode === 'pan'} onClick={() => setDragMode('pan')}>{t('layout.modePan')}</button>
@@ -688,7 +890,7 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
         ref={svgRef}
         className="optics-svg"
         viewBox="0 0 800 300"
-        aria-label={t('layout.label', { plane })}
+        aria-label={t('layout.label', { plane: scenePlane })}
         onContextMenu={e => e.preventDefault()}
         onDragStart={e => e.preventDefault()}
         onClickCapture={e => {
@@ -700,7 +902,7 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
           }
         }}
         onPointerDown={e => {
-          const action = resolveLayoutDragAction(plane, dragMode, e.button, e.shiftKey)
+          const action = resolveLayoutDragAction(scenePlane, dragMode, e.button, e.shiftKey)
           if (!action) return
           e.preventDefault()
           const svg = e.currentTarget
@@ -778,7 +980,7 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
           })}
         </g>
         <text className="optics-hud-text" x="10" y="288">
-          {t(plane === '3D' ? (dragMode === 'pan' ? 'layout.orbitPanModeHelp' : 'layout.orbitHelp') : 'layout.panHelp', { plane })}
+          {t(scenePlane === '3D' ? (dragMode === 'pan' ? 'layout.orbitPanModeHelp' : 'layout.orbitHelp') : 'layout.panHelp', { plane: scenePlane })}
         </text>
       </svg>
       <p className="source-note">{t('layout.note')} </p>
@@ -828,20 +1030,26 @@ function stopCandidatesFromScene(scene: Data | undefined): string[] {
 
 export function ScienceAnalysis({
   projectKey,
+  projectText,
   hasProject = false,
   report,
   externalAnalysis,
+  externalTolerance,
   bridge,
+  theme = 'dark',
   busy,
   onBusy,
   onLog,
   onEnsureReport,
 }: {
   projectKey?: string
+  projectText?: string
   hasProject?: boolean
   report: Data | null
   externalAnalysis?: Data | null
+  externalTolerance?: ToleranceNormalizedReport | null
   bridge?: ProjectBridge
+  theme?: 'light' | 'dark'
   busy: boolean
   onBusy: (v: boolean) => void
   onLog: (v: string) => void
@@ -855,7 +1063,7 @@ export function ScienceAnalysis({
   const [crossing, setCrossing] = useState(0)
   const [analysis, setAnalysis] = useState<Data | null>(null)
   const [pinState, setPinState] = useState<{ key?: string; values: Data[] }>({ values: [] })
-  const [view, setView] = useState('overview')
+  const [view, setView] = useState(() => (externalTolerance?.taskId ? 'tolerance' : 'overview'))
   const [sensor, setSensor] = useState(defaultSensor)
   const [chromatic, setChromatic] = useState(defaultChromatic)
   const [sensorFocus, setSensorFocus] = useState<SensorChartFocus>('all')
@@ -878,6 +1086,11 @@ export function ScienceAnalysis({
     setParamsOpen(false)
     setView('query')
   }, [externalAnalysis])
+
+  useEffect(() => {
+    if (!externalTolerance || !externalTolerance.taskId) return
+    setView('tolerance')
+  }, [externalTolerance])
 
   const runConfigs: string[] = Array.isArray(report?.runConfigurations) ? report.runConfigurations : []
   const selectedRunConfig = runConfigs.includes(runConfig) ? runConfig : (report?.activeConfiguration ?? runConfigs[0] ?? '')
@@ -981,6 +1194,10 @@ export function ScienceAnalysis({
   }
 
   const selectQuickShortcut = (nextKind: string, nextFocus?: SensorChartFocus) => {
+    if (nextKind === 'tolerance') {
+      setView('tolerance')
+      return
+    }
     setView('query')
     if (nextKind === 'sensor-imaging' && current?.request?.kind === 'sensor-imaging' && !current.error) {
       setKind('sensor-imaging')
@@ -1018,9 +1235,9 @@ export function ScienceAnalysis({
   return (
     <>
       <div className="tabs" role="tablist">
-        {(['overview', 'query', 'compare', 'results'] as const).map(v => (
+        {(['overview', 'query', 'tolerance', 'compare', 'results'] as const).map(v => (
           <button type="button" role="tab" key={v} onClick={() => setView(v)} aria-selected={view === v}>
-            {t(({ overview: 'science.overview', query: 'science.query', compare: 'science.compareTab', results: 'science.results' } as const)[v])}
+            {t(({ overview: 'science.overview', query: 'science.query', tolerance: 'science.quickTolerance', compare: 'science.compareTab', results: 'science.results' } as const)[v])}
           </button>
         ))}
       </div>
@@ -1034,9 +1251,11 @@ export function ScienceAnalysis({
 
         <div className="analysis-icon-bar" role="toolbar" aria-label={t('science.quickToolbar')}>
           {ANALYSIS_QUICK_SHORTCUTS.map(item => {
-            const active = item.kind === 'sensor-imaging'
-              ? (kind === 'sensor-imaging' && (sensorFocus === item.sensorFocus || (sensorFocus === 'all' && item.id === 'mtf')))
-              : kind === item.kind
+            const active = item.kind === 'tolerance'
+              ? view === 'tolerance'
+              : view !== 'tolerance' && (item.kind === 'sensor-imaging'
+                  ? (kind === 'sensor-imaging' && (sensorFocus === item.sensorFocus || (sensorFocus === 'all' && item.id === 'mtf')))
+                  : kind === item.kind)
             return (
               <button key={item.id} type="button" className="analysis-icon-btn" disabled={busy} aria-pressed={active} onClick={() => selectQuickShortcut(item.kind, item.sensorFocus)}>
                 <OpticalAnalysisIcon icon={item.id} />
@@ -1103,7 +1322,19 @@ export function ScienceAnalysis({
           <div className="analysis-loading-card" role="status">{t('science.runningChart')}</div>
         )}
 
-        {view === 'results' ? (
+        {view === 'tolerance' ? (
+          <ToleranceWorkbench
+            key={projectKey ?? 'no-project'}
+            projectKey={projectKey}
+            projectText={projectText}
+            externalReport={externalTolerance}
+            bridge={bridge}
+            theme={theme}
+            busy={busy}
+            onBusy={onBusy}
+            onLog={onLog}
+          />
+        ) : view === 'results' ? (
           report ? <JsonFold label={t('json.calculationReport')} value={report} resetKey={report.taskId} /> : <p>{t('science.noCalculation')} </p>
         ) : view === 'compare' ? (
           <>
