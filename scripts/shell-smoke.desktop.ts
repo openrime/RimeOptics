@@ -247,11 +247,13 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), true)
 
     // Surrounding workbench text remains selectable after edge-exit release
-    const noteBox = await page.locator('#workspace-panel-opticalPath .source-note').boundingBox()
+    const noteLocator = page.locator('#workspace-panel-opticalPath .source-note')
+    await noteLocator.scrollIntoViewIfNeeded()
+    const noteBox = await noteLocator.boundingBox()
     assert.ok(noteBox)
-    await page.mouse.move(noteBox.x + 8, noteBox.y + noteBox.height / 2)
+    await page.mouse.move(noteBox.x + 8, noteBox.y + 8)
     await page.mouse.down({ button: 'left' })
-    await page.mouse.move(noteBox.x + 120, noteBox.y + noteBox.height / 2, { steps: 4 })
+    await page.mouse.move(noteBox.x + 120, noteBox.y + 8, { steps: 4 })
     await page.mouse.up({ button: 'left' })
     const noteSelection = await page.evaluate(() => {
       const text = window.getSelection()?.toString() ?? ''
@@ -259,6 +261,7 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
       return text
     })
     assert.ok(noteSelection.length > 0, 'Expected surrounding workbench text selection to work after edge-exit release')
+    await page.locator('#workspace-panel-opticalPath').evaluate(el => { el.scrollTop = 0 })
 
     // Moving cursor back across SVG with no button held must not resume a stale drag
     await page.mouse.move(cx - 70, cy - 35, { steps: 5 })
@@ -275,10 +278,12 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), true)
     assert.deepEqual(await readSensorCenter(), centerBeforeEdgeExit)
 
-    // Clicking an element without dragging still selects it in the Inspector
-    assert.notEqual(await page.locator('.inspector .inspector-hint').innerText(), '已选择')
+    // Clicking an element without dragging still selects it in the left-panel Inspector
+    await leftSwitcher.getByRole('button', { name: '属性', exact: true }).click()
+    assert.notEqual(await page.locator('.project-panel .inspector-hint').innerText(), '已选择')
     await opticsSvg.locator('.layout-element').filter({ hasText: 'sensor' }).locator('text').click()
-    assert.equal(await page.locator('.inspector .inspector-hint').innerText(), '已选择')
+    assert.equal(await page.locator('.project-panel .inspector-hint').innerText(), '已选择')
+    await leftSwitcher.getByRole('button', { name: '项目资源管理器', exact: true }).click()
 
     await app.evaluate(({ BrowserWindow }, ids) => {
       const win = BrowserWindow.getAllWindows()[0]!
