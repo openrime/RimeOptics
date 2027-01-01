@@ -733,6 +733,19 @@ export const messages = {
   'json.querySettings': { 'zh-CN': '分析请求与采样设置 JSON', en: 'Analysis query & sampling settings JSON' },
   'json.numericalReadings': { 'zh-CN': '采样读数 JSON', en: 'Readings JSON' },
   'json.taskLogs': { 'zh-CN': '命令输出 stdout / stderr', en: 'Command output stdout / stderr' },
+  'science.paramsSummarySensor': { 'zh-CN': '⚙ 展开波长、视场与瞳孔采样设置（{colours} 条谱线 · {fields} 个视场 · {freqs} 个频率）', en: '⚙ Wavelength, field & pupil sampling settings ({colours} lines · {fields} fields · {freqs} frequencies)' },
+  'science.paramsSummaryCa': { 'zh-CN': '⚙ 展开色差波长与视场设置（{colours} 条波长 · 参考 {ref} nm · {fields} 个视场）', en: '⚙ Chromatic wavelength & field settings ({colours} wavelengths · ref {ref} nm · {fields} fields)' },
+  'science.rawSummary': { 'zh-CN': '查看原始请求设置 JSON 与底层标量字段表', en: 'Inspect raw request settings JSON & scalar quantity table' },
+  'science.runningChart': { 'zh-CN': '正在调用私有光学引擎追迹并生成 SVG 分析图表…', en: 'Running private optical engine ray-trace and generating SVG charts…' },
+  'science.autoRunCta': { 'zh-CN': '▶ 一键计算追迹并生成当前光学图表', en: '▶ Calculate ray-trace & plot active analysis' },
+  'science.clickIconHint': { 'zh-CN': '点击上方任意光学分析图标（MTF、CA 色差、Distortion 畸变、相对照度、点列图、波前 OPD）即可直接自动计算并在本区域绘制 SVG 图表。', en: 'Click any optical analysis icon above (MTF, CA, Distortion, Illumination, Spot, Wavefront OPD) to automatically calculate and render SVG charts right here.' },
+  'science.stopHint': { 'zh-CN': '当前系统未声明独立孔径光阑（APERTURE_STOP）；可点击下方候选表面一键指定光阑并重新生成图表：', en: 'This system declares no dedicated APERTURE_STOP; click a candidate surface below to set stop_surface_id and re-run:' },
+  'sensor.bulkLoss': { 'zh-CN': '计入玻璃内部体吸收损耗（bulk_loss；处方库专利/模型玻璃无吸收表时请保持关闭）', en: 'Include internal glass bulk absorption (bulk_loss; leave off for patent/model glasses without absorption tables)' },
+  'sensor.mtfAllUnavailable': { 'zh-CN': '当前所有 MTF 采样点均无有效认证值（{reason}）。若为模型玻璃缺少体吸收数据，请展开上方参数设置取消勾选“计入玻璃内部体吸收损耗”后重新运行。', en: 'All MTF points returned no certified value ({reason}). For model glasses without internal transmission data, uncheck bulk absorption in settings above and re-run.' },
+  'ca.relaxCoaxial': { 'zh-CN': '显式放宽近轴共轴容差（偏心/倾斜系统近似轴向色差，默认关闭；开启后标为 APPROXIMATE_COAXIAL）', en: 'Explicitly relax paraxial coaxial tolerance (approximate axial CA for decentered/tilted systems; marked APPROXIMATE_COAXIAL)' },
+  'ca.coaxialLateralMm': { 'zh-CN': '横向偏心容差 mm', en: 'Lateral decentre tolerance mm' },
+  'ca.coaxialTiltRad': { 'zh-CN': '轴倾角容差 rad', en: 'Tilt tolerance rad' },
+  'ca.approxCoaxialWarning': { 'zh-CN': '近似共轴计算（APPROXIMATE_COAXIAL）：已启用显式放宽容差（横向 ≤ {lateral} mm，倾角 ≤ {tilt} rad），系统超出引擎默认共轴阈值。', en: 'Approximate coaxial basis (APPROXIMATE_COAXIAL): evaluated under explicit relaxed tolerance (lateral <= {lateral} mm, tilt <= {tilt} rad); system exceeds default Engine coaxiality.' },
 } as const
 export type MessageKey = keyof typeof messages
 export function isLocale(value: unknown): value is Locale { return value === 'zh-CN' || value === 'en' }

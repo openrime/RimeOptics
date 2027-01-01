@@ -4,15 +4,17 @@ import { buildGrid3x3Fields, defaultSensor } from '../renderer/sensor-view'
 import { chromaticSeries, distortionSeries, gridDistortionMesh, mtfPaths, quantityText, relativeIlluminationSeries } from '../shared/sensor'
 import { analysisSvg } from './science-export'
 it('validates multi-field spectrum, frequency grid and explicit convergence budgets',()=>{
+ expect(defaultSensor.bulk_loss).toBe(false)
  expect(()=>validateSensor(defaultSensor)).not.toThrow()
+ expect(()=>validateSensor({...defaultSensor,bulk_loss:true})).not.toThrow()
  expect(()=>validateSensor({...defaultSensor,fields:buildGrid3x3Fields(5)})).not.toThrow()
  for(const change of [
   {frequencies_cyc_per_mm:[20,10]}, {pupil_samples:[65,65]}, {pupil_samples:[1025]},
   {fields:[defaultSensor.fields[0],defaultSensor.fields[0]]}, {spectrum:[{wavelength_nm:NaN,weight:1}]},
-  {convergence:{mtf_absolute:0,relative_illumination_absolute:.01}}, {pupil_samples:[65]}, {arbitrary_path:'C:/data'}
+  {convergence:{mtf_absolute:0,relative_illumination_absolute:.01}}, {pupil_samples:[65]}, {bulk_loss:'no' as any}, {arbitrary_path:'C:/data'}
  ]) expect(()=>validateSensor({...defaultSensor,...change})).toThrow()
  const settings=sensorSettings({taskId:'id',kind:'sensor-imaging',monitor:'sensor',sensor:defaultSensor})
- expect(settings.spectrum).toHaveLength(3);expect(settings.fields).toHaveLength(3)
+ expect(settings.spectrum).toHaveLength(3);expect(settings.fields).toHaveLength(3);expect(settings.bulk_loss).toBe(false)
 })
 it('never plots raw density readings as certified MTF or joins across missing values; escapes SVG metadata',()=>{
  const data={positions:[{sensor_shift_mm:0,fields:[{field_id:'<script>&',mtf:[
@@ -119,4 +121,119 @@ it('projects and exports chromatic aberration SVG while preserving unavailable g
  expect(svg).toContain('Chromatic Aberration (CA)')
  expect(svg).toContain('axis&lt;xss&gt;')
  expect(svg).not.toContain('<xss>')
+})
+it('splits 2D grid distortion mesh segments at occluded intermediate fields instead of bridging gaps',()=>{
+ const makeGrid=(uCoords:number[],vCoords:number[],occludedId:string)=>{
+  const fieldsSpec:any[]=[], posFields:any[]=[]
+  for(const [ri,v] of vCoords.entries()){
+   for(const [ci,u] of uCoords.entries()){
+    const id=u===0&&v===0?'axis':`g_${ri}_${ci}`
+    const tanX=u*0.05, tanY=v*0.05
+    const angle_deg=Math.atan(Math.hypot(tanX,tanY))*180/Math.PI
+    const azimuth_deg=angle_deg===0?0:Math.atan2(tanY,tanX)*180/Math.PI
+    fieldsSpec.push({field_id:id,angle_deg,azimuth_deg})
+    if(id===occludedId){
+     posFields.push({
+      field_id:id,
+      chief_ray:{status:'UNAVAILABLE',reason:'CLIPPED',value:null},
+      distortion:{measured_focal_length:{status:'UNAVAILABLE',reason:'CHIEF_RAY_OCCLUDED',cause:'PHYSICAL'}},
+     })
+    } else {
+     posFields.push({
+      field_id:id,
+      chief_ray:{status:'MODELED',value:[u*0.97,v*0.97]},
+      distortion:{measured_focal_length:u===0&&v===0
+       ? {status:'UNAVAILABLE',reason:'ON_AXIS',cause:'MODEL'}
+       : {status:'MODELED',value:-0.03,ideal_mm:[u,v],displacement_mm:[u*0.97,v*0.97]}},
+     })
+    }
+   }
+  }
+  return {fields:fieldsSpec,positions:[{sensor_shift_mm:0,fields:posFields}]}
+ }
+
+ // 3x3 grid with non-center row's middle field g_0_1 (u=0, v=-2) occluded:
+ // top row [-2,-2], [0,-2 (missing)], [2,-2] must emit 0 segments (never connect [-2,-2] directly to [2,-2]);
+ // center column [0,-2 (missing)], [0,0], [0,2] must emit only the 2-point segment [[0,0],[0,2]].
+ const mesh3x3=gridDistortionMesh(makeGrid([-2,0,2],[-2,0,2],'g_0_1'),0)
+ expect(mesh3x3.samples).toHaveLength(8)
+ expect(mesh3x3.idealLines).toHaveLength(5)
+ expect(mesh3x3.actualLines).toHaveLength(5)
+ for(const line of mesh3x3.idealLines){
+  const spansTopGap=line.some(p=>p[1]===-2&&p[0]===-2)&&line.some(p=>p[1]===-2&&p[0]===2)
+  expect(spansTopGap).toBe(false)
+ }
+ for(const line of mesh3x3.actualLines){
+  const spansTopGap=line.some(p=>Math.abs(p[1]+1.94)<1e-6&&p[0]<-1)&&line.some(p=>Math.abs(p[1]+1.94)<1e-6&&p[0]>1)
+  expect(spansTopGap).toBe(false)
+ }
+ expect(mesh3x3.idealLines).toContainEqual([[0,0],[0,2]])
+
+ // 5x3 grid with g_0_2 (u=0, v=-2) occluded in 5-node top row [-2,-1,0,1,2]:
+ // top row splits cleanly into 2 disjoint segments [[-2,-2],[-1,-2]] and [[1,-2],[2,-2]].
+ const mesh5x3=gridDistortionMesh(makeGrid([-2,-1,0,1,2],[-2,0,2],'g_0_2'),0)
+ expect(mesh5x3.samples).toHaveLength(14)
+ expect(mesh5x3.idealLines).toContainEqual([[-2,-2],[-1,-2]])
+ expect(mesh5x3.idealLines).toContainEqual([[1,-2],[2,-2]])
+ expect(mesh5x3.idealLines.some(line=>line.some(p=>p[1]===-2&&p[0]<0)&&line.some(p=>p[1]===-2&&p[0]>0))).toBe(false)
+})
+it('splits multi-azimuth lateral CA into per-azimuth curves and records explicit coaxial tolerance qualification in SVG',()=>{
+ const makeLatField=(field_id:string,angle_deg:number,azimuth_deg:number,scale:number)=>({
+  field_id,
+  angle_deg,
+  azimuth_deg,
+  reference_hit_mm:[angle_deg*0.35,0],
+  reference_height_mm:angle_deg*0.35,
+  samples:[
+   {wavelength_nm:486.13,status:'MODELED',hit_mm:[angle_deg*0.35-0.002*scale,0],delta_uv_mm:[-0.002*scale,0],radial_shift_mm:-0.002*scale,lateral_magnitude_mm:0.002*Math.abs(scale)},
+   {wavelength_nm:587.56,status:'MODELED',hit_mm:[angle_deg*0.35,0],delta_uv_mm:[0,0],radial_shift_mm:0,lateral_magnitude_mm:0},
+   {wavelength_nm:656.27,status:'MODELED',hit_mm:[angle_deg*0.35+0.0015*scale,0],delta_uv_mm:[0.0015*scale,0],radial_shift_mm:0.0015*scale,lateral_magnitude_mm:0.0015*Math.abs(scale)},
+  ]
+ })
+ const multiAzCa={
+  schema:'rimeoptics.chromatic_aberration',
+  schema_version:'1.0',
+  observation_id:'sensor',
+  reference_wavelength_nm:587.56,
+  wavelengths_nm:[486.13,587.56,656.27],
+  train_components:['DOUBLET','POLYMER'],
+  longitudinal:{
+   status:'APPROXIMATE_COAXIAL',
+   basis:'os-optics paraxial_analysis with explicit relaxed coaxial_tolerance (lateral <= 0.1 mm, tilt <= 0.01 rad)',
+   coaxial_tolerance:{lateral_mm:0.1,tilt_rad:0.01},
+   axial_span_mm:0.018,
+   samples:[
+    {wavelength_nm:486.13,status:'APPROXIMATE_COAXIAL',focus_shift_mm:-0.007,bfl_mm:10.617,efl_mm:19.95,sensor_efl_mm:19.95},
+    {wavelength_nm:587.56,status:'APPROXIMATE_COAXIAL',focus_shift_mm:0,bfl_mm:10.624,efl_mm:19.99,sensor_efl_mm:19.99},
+    {wavelength_nm:656.27,status:'APPROXIMATE_COAXIAL',focus_shift_mm:0.011,bfl_mm:10.635,efl_mm:20.01,sensor_efl_mm:20.01},
+   ]
+  },
+  lateral:{
+   status:'MODELED',
+   max_displacement_mm:0.006,
+   fields:[
+    makeLatField('axis',0,0,0),
+    makeLatField('f5_0',5,0,1),
+    makeLatField('f5_90',5,90,2.2),
+    makeLatField('f10_0',10,0,2),
+    makeLatField('f10_90',10,90,3.1),
+   ]
+  }
+ }
+ const parsed=chromaticSeries(multiAzCa)
+ expect(parsed.signedFieldAxis).toBe(false)
+ expect(parsed.coaxialTolerance).toEqual({lateral_mm:0.1,tilt_rad:0.01})
+ // 3 wavelengths x 2 azimuth cross-sections = 6 curves
+ expect(parsed.lateralCurves).toHaveLength(6)
+ const blueAz0=parsed.lateralCurves.find(c=>c.wavelengthNm===486.13&&c.azimuthDeg===0)!
+ const blueAz90=parsed.lateralCurves.find(c=>c.wavelengthNm===486.13&&c.azimuthDeg===90)!
+ expect(blueAz0.points.map(p=>p.fieldId)).toEqual(['axis','f5_0','f10_0'])
+ expect(blueAz90.points.map(p=>p.fieldId)).toEqual(['axis','f5_90','f10_90'])
+ // Detail rows remain deduplicated (5 fields x 3 wavelengths = 15 rows)
+ expect(parsed.lateralRows).toHaveLength(15)
+
+ const svg=analysisSvg({analysisId:'ca-multi',inputSha256:'b'.repeat(64),request:{kind:'chromatic-aberration'},settings:{coaxial_tolerance:{lateral_mm:0.1,tilt_rad:0.01}},environment:null,data:multiAzCa})
+ expect(svg).toContain('486.13 nm · az 0°')
+ expect(svg).toContain('486.13 nm · az 90°')
+ expect(svg).toContain('APPROXIMATE_COAXIAL (lateral &lt;= 0.1 mm, tilt &lt;= 0.01 rad)')
 })

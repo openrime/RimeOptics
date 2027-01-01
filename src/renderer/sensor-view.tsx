@@ -19,6 +19,7 @@ export const defaultSensor: SensorRequest = {
   frequencies_cyc_per_mm: [10, 20, 30, 40, 50],
   pupil_samples: [65, 129],
   convergence: { mtf_absolute: .005, relative_illumination_absolute: .01 },
+  bulk_loss: false,
 }
 
 export function buildRadial5Fields(): SensorRequest['fields'] {
@@ -103,6 +104,7 @@ export function SensorEditor({ value, onChange }: { value: SensorRequest; onChan
       {value.convergence && (['mtf_absolute', 'relative_illumination_absolute'] as const).map(k => (
         <label key={k}>{t('sensor.tolerance', { field: k })}<input type="number" step="0.001" value={value.convergence![k]} onChange={e => set({ convergence: { ...value.convergence!, [k]: Number(e.target.value) } })} /></label>
       ))}
+      <label><input type="checkbox" checked={value.bulk_loss === true} onChange={e => set({ bulk_loss: e.target.checked })} />{t('sensor.bulkLoss')}</label>
       <p>{t('sensor.convergenceHelp')} </p>
     </fieldset>
   )
@@ -327,6 +329,13 @@ export function SensorResult({ data, focus = 'all', onFocusChange }: { data: Nat
   })
   const labels = (data.positions ?? []).flatMap((p: NativeData) => (p.fields ?? []).flatMap((f: NativeData) => (['meridional', 'sagittal'] as const).map(axis => t('sensor.seriesLabel', { id: f.field_id, shift: p.sensor_shift_mm, axis: t(axis === 'meridional' ? 'sensor.meridional' : 'sensor.sagittal') }))))
   const series = mtfPaths(data).map((s, i) => ({ ...s, label: labels[i] })), maxFrequency = Math.max(1, ...series.flatMap(s => s.points.map(p => p.x))), colors = ['#1683b0', '#c57921', '#9273ce', '#379976']
+  const finiteMtfCount = series.reduce((acc, s) => acc + s.path.filter(Boolean).length, 0)
+  const firstUnavailableReason = finiteMtfCount === 0
+    ? (series.flatMap(s => s.points).find(pt => pt.quantity?.reason)?.quantity?.reason ?? t('common.unavailable'))
+    : null
+
+  const eflBadge = Number.isFinite(data.focal_length?.value) ? `EFL ${Number(data.focal_length.value).toFixed(2)} mm` : null
+  const fnoBadge = Number.isFinite(data.f_number?.value) ? `F/${Number(data.f_number.value).toFixed(2)}` : null
 
   return (
     <>
@@ -335,14 +344,15 @@ export function SensorResult({ data, focus = 'all', onFocusChange }: { data: Nat
         <button type="button" className="chip" aria-pressed={activeFocus === 'mtf'} onClick={() => selectFocus('mtf')}><OpticalAnalysisIcon icon="mtf" size={14} /> {t('sensor.tabMtf')}</button>
         <button type="button" className="chip" aria-pressed={activeFocus === 'distortion'} onClick={() => selectFocus('distortion')}><OpticalAnalysisIcon icon="distortion" size={14} /> {t('sensor.tabDistortion')}</button>
         <button type="button" className="chip" aria-pressed={activeFocus === 'illumination'} onClick={() => selectFocus('illumination')}><OpticalAnalysisIcon icon="illumination" size={14} /> {t('sensor.tabIllumination')}</button>
+        {(eflBadge || fnoBadge) && <span className="badge">{[eflBadge, fnoBadge].filter(Boolean).join(' · ')}</span>}
       </div>
-
-      <p>{data.model?.description ?? t('sensor.modelFallback')}</p>
-      <p>{t('sensor.focalLength')} {quantityText(data.focal_length)}<br />{t('sensor.fNumber')} {quantityText(data.f_number)}</p>
 
       {(activeFocus === 'all' || activeFocus === 'mtf') && (
         <section className="chart-block">
           <h3>{t('sensor.mtfTitle')} </h3>
+          {firstUnavailableReason && series.length > 0 && (
+            <p className="warning">{t('sensor.mtfAllUnavailable', { reason: String(firstUnavailableReason) })}</p>
+          )}
           <svg className="mtf-plot" viewBox="0 0 720 270" aria-label={t('sensor.curves')}>
             <path d="M50 35V235H690" stroke="currentColor" fill="none" />
             <text x="20" y="40">1</text>
@@ -376,6 +386,9 @@ export function SensorResult({ data, focus = 'all', onFocusChange }: { data: Nat
       {(activeFocus === 'all' || activeFocus === 'illumination') && (
         <RelativeIlluminationPlot data={data} />
       )}
+
+      <p>{data.model?.description ?? t('sensor.modelFallback')}</p>
+      <p>{t('sensor.focalLength')} {quantityText(data.focal_length)}<br />{t('sensor.fNumber')} {quantityText(data.f_number)}</p>
 
       {(activeFocus === 'all' || activeFocus === 'mtf') && (
         <table className="science-table">

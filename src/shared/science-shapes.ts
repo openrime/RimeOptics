@@ -9,6 +9,7 @@ const quantity = (v: any): boolean => v === undefined || v === null || record(v)
   ['status','unit','cause','reason'].every(k => optional(v[k], text)) &&
   optional(v.numerical, x => record(x) && optional(x.converged, y => y === null || typeof y === 'boolean'))
 export function validSensorResult(v: any): boolean {
+  if (!record(v) || v.ok === false || v.error !== undefined && v.error !== null) return false
   const vec2OrNull = (p: any) => p === null || vector(p, 2)
   const distQuantity = (q: any) => quantity(q) && (q === undefined || q === null || (
     optional(q.ideal_mm, vec2OrNull) &&
@@ -46,6 +47,7 @@ export function validChromaticResult(v: any): boolean {
     optional(v.train_components, x => list(x, text)) &&
     record(v.longitudinal) && text(v.longitudinal.status) && optional(v.longitudinal.basis, text) && optional(v.longitudinal.unit, text) &&
     optional(v.longitudinal.reason, textOrNull) && optional(v.longitudinal.afocal, b => typeof b === 'boolean') &&
+    optional(v.longitudinal.coaxial_tolerance, ct => ct === null || (record(ct) && Number.isFinite(ct.lateral_mm) && ct.lateral_mm > 0 && Number.isFinite(ct.tilt_rad) && ct.tilt_rad > 0)) &&
     ['reference_bfl_mm', 'reference_efl_mm', 'axial_span_mm'].every(k => optional(v.longitudinal[k], numOrNull)) &&
     list(v.longitudinal.samples, longSample) &&
     record(v.lateral) && text(v.lateral.status) && optional(v.lateral.basis, text) && optional(v.lateral.unit, text) &&

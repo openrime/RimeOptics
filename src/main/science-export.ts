@@ -6,9 +6,11 @@ function chromaticSvg(answer: any) {
   assertPlotShape('chromatic-aberration', answer.data)
   const parsed = chromaticSeries(answer.data)
   const colors = ['#5b449c', '#126b98', '#237544', '#a44618', '#b91c1c']
+  const dashPatterns = ['', 'stroke-dasharray="6 3"', 'stroke-dasharray="3 3"', 'stroke-dasharray="8 3 2 3"', 'stroke-dasharray="4 2"']
 
   const validLong = parsed.longitudinalPoints.filter(p => p.shiftUm !== null && Number.isFinite(p.shiftUm))
   const wls = parsed.longitudinalPoints.map(p => p.wavelengthNm)
+  const uniqueLatWls = [...new Set(parsed.lateralCurves.map(c => c.wavelengthNm))]
   const minWl = wls.length ? Math.min(...wls) : 450
   const maxWl = wls.length ? Math.max(...wls) : 660
   const wlSpan = Math.max(1, maxWl - minWl)
@@ -27,24 +29,49 @@ function chromaticSvg(answer: any) {
   const tx = (deg: number) => (70 + ((deg - minDeg) / degSpan) * 610).toFixed(2)
   const ty = (um: number) => (370 - (um / latMaxAbs) * 80).toFixed(2)
 
-  const longPaths = longCoords.map((pt, i) => {
-    if (!pt) return ''
-    const prev = i > 0 ? longCoords[i - 1] : null
-    return `${prev ? `<path d="M${prev[0]},${prev[1]} L${pt[0]},${pt[1]}" stroke="#126b98" fill="none"/>` : ''}<circle cx="${pt[0]}" cy="${pt[1]}" r="3.5" fill="${colors[i % colors.length]}"/>`
-  }).join('')
+  const longPaths = validLong.length > 0
+    ? longCoords.map((pt, i) => {
+      if (!pt) return ''
+      const prev = i > 0 ? longCoords[i - 1] : null
+      return `${prev ? `<path d="M${prev[0]},${prev[1]} L${pt[0]},${pt[1]}" stroke="#126b98" fill="none"/>` : ''}<circle cx="${pt[0]}" cy="${pt[1]}" r="3.5" fill="${colors[i % colors.length]}"/>`
+    }).join('')
+    : `<text x="380" y="134" text-anchor="middle" fill="#a44618">Longitudinal CA UNAVAILABLE: ${escape((parsed.longitudinalReason ?? parsed.longitudinalStatus).slice(0, 96))}</text>`
+
+  const multiAzimuth = parsed.lateralCurves.some(c => c.azimuthDeg !== null)
+  const curveColor = (c: { wavelengthNm: number }, cIdx: number) => {
+    const wlIdx = uniqueLatWls.indexOf(c.wavelengthNm)
+    return colors[(wlIdx >= 0 ? wlIdx : cIdx) % colors.length]
+  }
+  const curveDash = (c: { isReference: boolean; azimuthIndex: number }, cIdx: number) =>
+    c.isReference
+      ? 'stroke-dasharray="2 3"'
+      : dashPatterns[(multiAzimuth ? c.azimuthIndex : cIdx % 2) % dashPatterns.length]
 
   const latPaths = parsed.lateralCurves.map((c, cIdx) => {
-    const color = colors[cIdx % colors.length]
+    const color = curveColor(c, cIdx)
+    const dash = curveDash(c, cIdx)
     const coords = c.points.map(p => p.radialShiftUm !== null ? [tx(p.xDeg), ty(p.radialShiftUm)] as const : null)
     return coords.map((pt, j) => {
       if (!pt) return ''
       const prev = j > 0 ? coords[j - 1] : null
-      return `${prev ? `<path d="M${prev[0]},${prev[1]} L${pt[0]},${pt[1]}" stroke="${color}" ${c.isReference ? 'stroke-dasharray="3 3"' : cIdx % 2 ? 'stroke-dasharray="5 3"' : ''} fill="none"/>` : ''}<circle cx="${pt[0]}" cy="${pt[1]}" r="3" fill="${color}"/>`
+      return `${prev ? `<path d="M${prev[0]},${prev[1]} L${pt[0]},${pt[1]}" stroke="${color}" ${dash} fill="none"/>` : ''}<circle cx="${pt[0]}" cy="${pt[1]}" r="3" fill="${color}"/>`
     }).join('')
   }).join('')
 
+  const approxQualifier = parsed.coaxialTolerance !== null || parsed.longitudinalStatus === 'APPROXIMATE_COAXIAL'
+    ? ` · APPROXIMATE_COAXIAL (lateral &lt;= ${escape(parsed.coaxialTolerance?.lateral_mm ?? '?')} mm, tilt &lt;= ${escape(parsed.coaxialTolerance?.tilt_rad ?? '?')} rad)`
+    : ''
   const legendHeight = parsed.lateralCurves.length * 18
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 ${520 + legendHeight}"><rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" font-size="12" fill="#182534"><text x="20" y="24">Chromatic Aberration (CA) · ref ${escape(parsed.referenceWavelengthNm)} nm · Longitudinal &amp; Lateral (µm)</text><path d="M70 45V215H690" stroke="#182534" fill="none"/><line x1="70" y1="130" x2="690" y2="130" stroke="#182534" stroke-opacity="0.35" stroke-dasharray="4 3"/><text x="62" y="52" text-anchor="end">+${longMaxAbs.toFixed(1)}</text><text x="62" y="134" text-anchor="end">0</text><text x="62" y="215" text-anchor="end">-${longMaxAbs.toFixed(1)}</text><text x="380" y="236" text-anchor="middle">Longitudinal CA Δz (µm) vs Wavelength (${minWl.toFixed(1)}–${maxWl.toFixed(1)} nm)</text>${longPaths}<path d="M70 285V455H690" stroke="#182534" fill="none"/><line x1="70" y1="370" x2="690" y2="370" stroke="#182534" stroke-opacity="0.35" stroke-dasharray="4 3"/><text x="62" y="292" text-anchor="end">+${latMaxAbs.toFixed(1)}</text><text x="62" y="374" text-anchor="end">0</text><text x="62" y="455" text-anchor="end">-${latMaxAbs.toFixed(1)}</text><text x="380" y="476" text-anchor="middle">Lateral CA Δhr (µm) vs Field Angle (${minDeg.toFixed(1)}°–${maxDeg.toFixed(1)}°)</text>${latPaths}${parsed.lateralCurves.map((c, i) => `<text x="20" y="${500 + i * 18}" fill="${colors[i % colors.length]}">${escape(`${c.wavelengthNm} nm${c.isReference ? ' (reference)' : ''}`)}</text>`).join('')}<text x="20" y="${510 + legendHeight}">${escape(answer.analysisId)} · input ${escape(answer.inputSha256)}</text><metadata>${escape(JSON.stringify({ request: answer.settings, environment: answer.environment, validity: answer.data }))}</metadata></g></svg>`
+  const legendItems = parsed.lateralCurves.map((c, i) => {
+    const color = curveColor(c, i)
+    const dash = curveDash(c, i)
+    const exportLabel = c.azimuthDeg !== null
+      ? `${c.wavelengthNm} nm · az ${c.azimuthDeg}°${c.isReference ? ' (reference)' : ''}`
+      : `${c.wavelengthNm} nm${c.isReference ? ' (reference)' : ''}`
+    const y = 500 + i * 18
+    return `<line x1="20" y1="${y - 4}" x2="36" y2="${y - 4}" stroke="${color}" ${dash}/><text x="42" y="${y}" fill="${color}">${escape(exportLabel)}</text>`
+  }).join('')
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 ${520 + legendHeight}"><rect width="100%" height="100%" fill="white"/><g font-family="sans-serif" font-size="12" fill="#182534"><text x="20" y="24">Chromatic Aberration (CA) · ref ${escape(parsed.referenceWavelengthNm)} nm · Longitudinal &amp; Lateral (µm)${approxQualifier}</text><path d="M70 45V215H690" stroke="#182534" fill="none"/><line x1="70" y1="130" x2="690" y2="130" stroke="#182534" stroke-opacity="0.35" stroke-dasharray="4 3"/><text x="62" y="52" text-anchor="end">+${longMaxAbs.toFixed(1)}</text><text x="62" y="134" text-anchor="end">0</text><text x="62" y="215" text-anchor="end">-${longMaxAbs.toFixed(1)}</text><text x="380" y="236" text-anchor="middle">Longitudinal CA Δz (µm) vs Wavelength (${minWl.toFixed(1)}–${maxWl.toFixed(1)} nm) · ${escape(parsed.longitudinalStatus)}</text>${longPaths}<path d="M70 285V455H690" stroke="#182534" fill="none"/><line x1="70" y1="370" x2="690" y2="370" stroke="#182534" stroke-opacity="0.35" stroke-dasharray="4 3"/><text x="62" y="292" text-anchor="end">+${latMaxAbs.toFixed(1)}</text><text x="62" y="374" text-anchor="end">0</text><text x="62" y="455" text-anchor="end">-${latMaxAbs.toFixed(1)}</text><text x="380" y="476" text-anchor="middle">Lateral CA Δhr (µm) vs Field Angle (${minDeg.toFixed(1)}°–${maxDeg.toFixed(1)}°)</text>${latPaths}${legendItems}<text x="20" y="${510 + legendHeight}">${escape(answer.analysisId)} · input ${escape(answer.inputSha256)}</text><metadata>${escape(JSON.stringify({ request: answer.settings, environment: answer.environment, validity: answer.data }))}</metadata></g></svg>`
 }
 
 export function analysisSvg(answer: any) {
