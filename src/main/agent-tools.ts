@@ -116,6 +116,139 @@ function summarizeModelUsages(doc: any): Record<string, string[]> {
   return usages
 }
 
+const SCOPELESS_MODEL_EDIT_KINDS = new Set([
+  'componentPose',
+  'source',
+  'observation',
+  'aperture',
+  'lifecycle',
+  'catalog',
+])
+
+const MODEL_SCOPED_EDIT_KINDS = new Set(['surface', 'medium', 'asphere', 'surfaceStructure'])
+
+export function normalizeAgentModelEdit(
+  rawArgs: Record<string, unknown> | null | undefined,
+  doc: any,
+): Record<string, unknown> {
+  const unwrapped = rawArgs?.edit && typeof rawArgs.edit === 'object' && !Array.isArray(rawArgs.edit)
+    ? (rawArgs.edit as Record<string, unknown>)
+    : (rawArgs ?? null)
+  if (!unwrapped || typeof unwrapped !== 'object' || Array.isArray(unwrapped)) return {}
+
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(unwrapped)) {
+    if (v === undefined || v === null) continue
+    if (k === 'configurationId' && typeof v === 'string' && v.trim() === '') continue
+    out[k] = v
+  }
+  if (unwrapped === rawArgs && typeof out.kind === 'string') {
+    delete out.summary
+    delete out.reason
+    delete out.note
+  }
+
+  // Upgrade surface edit targeting aspheric_coefficients into the dedicated `asphere` intent
+  if (out.kind === 'surface' && out.field === 'aspheric_coefficients') {
+    out.kind = 'asphere'
+    if (out.coefficients === undefined && out.value !== undefined) {
+      out.coefficients = out.value
+    }
+    delete out.field
+    delete out.value
+  }
+
+  const kind = typeof out.kind === 'string' ? out.kind : ''
+
+  if (kind === 'asphere') {
+    if (typeof out.coefficients === 'string') {
+      out.coefficients = out.coefficients
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
+    } else if (Array.isArray(out.coefficients)) {
+      out.coefficients = out.coefficients.map(item =>
+        typeof item === 'number' && Number.isFinite(item)
+          ? formatFixedDecimal(item)
+          : typeof item === 'string'
+            ? item.trim()
+            : item,
+      )
+    }
+  }
+
+  if (kind === 'surface' || kind === 'componentPose' || kind === 'source' || kind === 'observation' || kind === 'aperture') {
+    if (typeof out.value === 'number' && Number.isFinite(out.value)) {
+      out.value = formatFixedDecimal(out.value)
+    } else if (typeof out.value === 'string') {
+      out.value = out.value.trim()
+    }
+  }
+
+  if (kind === 'medium') {
+    if (typeof out.gap === 'string' && /^\d+$/.test(out.gap.trim())) {
+      out.gap = Number(out.gap.trim())
+    }
+    if (out.materialId === undefined && typeof out.material === 'string') {
+      out.materialId = out.material.trim()
+      delete out.material
+    } else if (out.materialId === undefined && typeof out.value === 'string') {
+      out.materialId = out.value.trim()
+      delete out.value
+    }
+  }
+
+  if (kind === 'observation') {
+    if (out.observationId === undefined) {
+      if (typeof out.id === 'string' && out.id.trim()) {
+        out.observationId = out.id.trim()
+        delete out.id
+      } else if (typeof out.instanceId === 'string' && out.instanceId.trim()) {
+        out.observationId = out.instanceId.trim()
+        delete out.instanceId
+      }
+    }
+  }
+
+  if (SCOPELESS_MODEL_EDIT_KINDS.has(kind)) {
+    delete out.scope
+  }
+
+  if (MODEL_SCOPED_EDIT_KINDS.has(kind)) {
+    const usages = doc ? summarizeModelUsages(doc) : {}
+    if (out.instanceId === undefined && typeof out.modelId === 'string') {
+      const users = usages[out.modelId] ?? []
+      if (users.length === 1) {
+        out.instanceId = users[0]
+      }
+    }
+    if (out.modelId === undefined && typeof out.instanceId === 'string' && doc) {
+      const comp = doc.components?.find((c: any) => c?.instance_id === out.instanceId)
+      if (typeof comp?.optical_model_id === 'string') {
+        const seqModels = reachableModels(doc, comp.optical_model_id).filter(id => {
+          const entry = doc.optical_models?.find((m: any) => m?.model_id === id)
+          return entry?.model?.model_kind === 'SURFACE_SEQUENCE'
+        })
+        if (seqModels.length === 1) {
+          out.modelId = seqModels[0]
+        }
+      }
+    }
+    if (out.scope === undefined) {
+      if (kind === 'asphere' || kind === 'surfaceStructure') {
+        out.scope = 'all'
+      } else if (typeof out.modelId === 'string') {
+        const users = usages[out.modelId] ?? []
+        if (users.length <= 1) {
+          out.scope = 'all'
+        }
+      }
+    }
+  }
+
+  return out
+}
+
 export function formatFixedDecimal(num: number): string {
   if (!Number.isFinite(num)) throw new Error('Scaled geometric quantity became non-finite.')
   if (Object.is(num, 0) || Object.is(num, -0) || num === 0) return '0'
@@ -652,8 +785,8 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
   }
 
   if (toolName === 'edit_optical_model') {
-    const intent = (args?.edit && typeof args.edit === 'object' && !Array.isArray(args.edit) ? args.edit : args) as Record<string, unknown> | null
-    const kind = typeof intent?.kind === 'string' ? intent.kind : 'unknown'
+    const intent = normalizeAgentModelEdit(args, doc)
+    const kind = typeof intent.kind === 'string' ? intent.kind : 'unknown'
     const fields: AgentProposalFieldDiff[] = []
     let scopeNote: string | undefined
     let warning: string | undefined
@@ -1577,13 +1710,27 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const editModelTool: DurableAgentTool = {
     name: 'edit_optical_model',
-    description: 'Propose and commit an Engine-validated native optical model/prescription edit (surface radius_mm/vertex_z_mm/clear_radius_mm/conic, asphere coefficients, medium materialId, source, observation, aperture, surfaceStructure, lifecycle, or catalog conversion; requires user approval). Pass string decimals for numeric values to preserve exact precision.',
+    description: [
+      'Propose and commit an Engine-validated native optical model/prescription edit (requires user approval).',
+      'Pass exact fields for one ModelEdit variant inside `edit` (use decimal strings for numeric values):',
+      '- surface: { kind:"surface", instanceId, modelId, surfaceId, field:"radius_mm"|"vertex_z_mm"|"clear_radius_mm"|"conic", value, scope:"all"|"instance" }',
+      '- asphere: { kind:"asphere", instanceId, modelId, surfaceId, coefficients:["A4",...], scope:"all" }',
+      '- medium: { kind:"medium", instanceId, modelId, gap:<int>, materialId, scope:"all"|"instance" }',
+      '- surfaceStructure: { kind:"surfaceStructure", instanceId, modelId, surfaceId, action:"insertAfter"|"delete", scope:"all" }',
+      '- componentPose: { kind:"componentPose", instanceId, field:"x"|"y"|"z", value }',
+      '- source: { kind:"source", instanceId, field:"wavelength_nm"|"power_w", value }',
+      '- observation: { kind:"observation", observationId, field:"x"|"y"|"z"|"half_width_mm"|"half_height_mm"|"radius_mm", value }',
+      '- aperture: { kind:"aperture", field:"value"|"entrance_pupil_z_mm"|"primary_wavelength_nm", value }',
+      '- lifecycle: { kind:"lifecycle", entity:"source"|"observation", id, action:"duplicate"|"remove", newId }',
+      '- catalog: { kind:"catalog", instanceId }',
+      'Optional `configurationId` is allowed only for configuration overlays (source, componentPose, observation x/y/z, aperture).',
+    ].join('\n'),
     parameters: {
       type: 'object',
       properties: {
         edit: {
           type: 'object',
-          description: 'Discriminated ModelEdit object, e.g. { "kind": "surface", "instanceId": "L1", "modelId": "M1", "surfaceId": "S1", "field": "radius_mm", "value": "52.4", "scope": "all" }.',
+          description: 'Discriminated ModelEdit object matching one exact variant above, e.g. { "kind": "surface", "instanceId": "L1", "modelId": "M1", "surfaceId": "S1", "field": "radius_mm", "value": "52.4", "scope": "all" }.',
         },
       },
       required: ['edit'],
@@ -1592,7 +1739,9 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     async execute(args) {
       const before = host.getBinding()
       if (!store.loaded) return failResult('Open a project first.')
-      const payload = (args.edit && typeof args.edit === 'object' && !Array.isArray(args.edit) ? args.edit : args) as ModelEdit
+      let doc: any = null
+      try { doc = JSON.parse(store.snapshot().text) } catch { doc = null }
+      const payload = normalizeAgentModelEdit(args, doc) as unknown as ModelEdit
       try {
         const project = await host.workspace.editModel(payload)
         host.onProjectMutated({ status: 'ok', project, action: 'saved' })

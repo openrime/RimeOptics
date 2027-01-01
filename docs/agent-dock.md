@@ -36,8 +36,9 @@ RimeOptics 右侧独立常驻的 `AI 协同`（Agent Dock）面板内置智能�
      - `openai_compatible`（OpenAI 及各类兼容 `/v1/chat/completions` 的推理网关）
      - `anthropic`（Anthropic 官方及兼容 `/v1/messages` SSE 协议网关）
      - `ollama`（默认 `http://127.0.0.1:11434/v1`，免 API Key 本地推理）
-   - 供应商配置保存在应用 `userData/agent-providers.json`，API Key 由 Electron `safeStorage`（Windows DPAPI）加密；若运行环境不支持系统凭据加密，密钥仅保留在主进程当次运行内存中，绝不明文落盘，也绝不进入 `.rimeoptics/agent/` 或回传给 Renderer（Renderer 仅见 `hasApiKey` 与掩码摘要）。
-   - 主进程使用 `electron.net.fetch` 发起流式 SSE 请求，自动继承操作系统网络代理配置。
+   - 供应商配置保存在应用 `userData/agent-providers.json`，API Key 优先经 Electron 异步 `safeStorage`（`isAsyncEncryptionAvailable` / `encryptStringAsync` / `decryptStringAsync`，Windows DPAPI）加密；若运行环境不支持系统凭据加密，密钥仅保留在主进程当次运行内存中，绝不明文落盘，也绝不进入 `.rimeoptics/agent/` 或回传给 Renderer（Renderer 仅见 `hasApiKey` 与掩码摘要）。
+   - 主进程优先使用 `electron.net.fetch` 发起带 `Accept: text/event-stream` 与 `Cache-Control: no-cache` 头的流式 SSE 请求，自动继承操作系统网络代理配置；当 Chromium BoringSSL 遇到 TLS 握手失败或 `net::ERR_CONNECTION_CLOSED`（`net_error -100`）时，自动经 `session.defaultSession.resolveProxy` 解析系统 HTTP 代理规则并无缝回退至 Node.js 原生 OpenSSL 传输（同时按 origin 短时缓存回退状态以避免重复握手超时）。
+   - `RimeOpticsLLMBackend` 统一治理连接阶段与文本输出前的流式读取重试（默认最多 `4` 次指数退避，覆盖 `net::ERR_CONNECTION_CLOSED` / `ERR_HTTP2_*` / 提前空 EOF / 截断 `tool_calls` JSON），`AgentService` 对单次运行配置 `AGENT_MAX_ITERATIONS = 999`（受上游 `RimeAgent` 严格要求 `Number.isSafeInteger(maxIterations)` 约束，拒绝 `Infinity`），并在输出后发生可重试断流时自动执行最多 `2` 次保留历史上下文的无缝续接；若持续断网耗尽重试且项目快照未变，仍暴露 `resumableRunId` 供网络恢复后一键继续运行。
 
 ## 状态链绑定、自动触发与差异审批契约
 
@@ -53,5 +54,5 @@ RimeOptics 右侧独立常驻的 `AI 协同`（Agent Dock）面板内置智能�
    - **挂起人工审批（Proposal Diff 卡）**：
      - 私有环境一键初始化：`prepare_private_runtime`（当 `.runtime` 尚未准备时，Agent 可直接弹出“批准并一键准备环境”审批卡，经用户确认后由主进程自动引导 SHA-256 校验版 `uv.exe` 与隔离 Python 3.12 + 四大光学包并继续当前对话，无需手动执行命令行 `runtime:bootstrap`）。
      - 处方库/案例落地与完整光学设计同步：`load_library_resource_to_workspace`（将 2,803 份 `os-optics-lens` 处方或 21 个 Kit 案例直接落地到当前工作台，支持按目标焦距 `scaleFactor` 等比缩放 `_mm` 几何与非球面系数、设置目标传感器靶面尺寸，并保留 `.notices.json` 归属存证）与 `apply_native_project_design`（支持经 `os-optics-kit import-prescription --audit --unknown-glass refuse` 编译顺序 `.zmx`/`.seq` 处方——未知玻璃严格拒收并在审批卡完整展示读取警告与近似假设、审计记录持久化至 `.notices.json`，或执行 `os-optics-kit edit` 批量原子修改及写入完整 `opensci.project` 2.0 JSON）。若当前未打开项目，获批后弹出原生保存对话框创建并加载新项目；若已打开项目，经 `os-optics project check` 严格校验后由 `ProjectStore.replaceFromEngine(text, nextNotices)` 将项目字节与 `.notices.json` 作为同一可回滚原子事务提交（保留 `.backup-<uuid>` 与含通知状态的 `Ctrl+Z` 撤销栈），完成后才发出工作台变更通知。
-     - 权威项目细粒度写事务：`edit_component_pose`、`edit_optical_model`（显式展示共享模型 `scope: 'all' | 'instance'` 波及范围与字段前后对比）、`adopt_optimization_candidate`（显式展示验证门状态）。
+     - 权威项目细粒度写事务：`edit_component_pose`、`edit_optical_model`（通过 `normalizeAgentModelEdit` 兼容模型常见的数值字面量、空 `configurationId`、单使用者模型默认 `scope` 与非球面/观察面字段别名规范化，同时保留多使用者共享模型的显式 `scope` 门禁与 `planModelEdit` 精确预期字段错误诊断，并在审批卡显式展示共享模型 `scope: 'all' | 'instance'` 波及范围与字段前后对比）、`adopt_optimization_candidate`（显式展示验证门状态）。
      - 预检阶段生成带 `proposalDigest` 的结构化差异提案并进入 `run_awaiting_approval`；仅在用户点击批准后执行 Engine 校验事务、推进 `stateChange: { before, after }` 并通知工作台刷新。

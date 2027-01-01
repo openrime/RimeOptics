@@ -36,7 +36,9 @@ import type { Locale } from '../shared/i18n'
 import {
   AgentProviderConfigStore,
   RimeOpticsLLMBackend,
+  isRetryableTransportError,
   type FetchLike,
+  type RimeOpticsLLMBackendOptions,
   type SecretCipher,
 } from './agent-backend'
 import {
@@ -53,6 +55,13 @@ import type { ToleranceService } from './tolerance'
 import type { Workspace } from './workspace'
 
 const OPTICS_ROLE_ID = 'optics-engineer'
+
+/**
+ * Maximum agent tool-calling iterations per run.
+ * Note: RimeAgent validates `Number.isSafeInteger(maxIterations) && maxIterations >= 0`
+ * (rejecting `Infinity`), so we configure 999 for effectively unbounded iterative design runs.
+ */
+export const AGENT_MAX_ITERATIONS = 999
 
 const BARE_CONTINUATION_RE = /^(继续|继续优化|继续调整|继续设计|下一步|好的?|行|可以|确认|没问题|ok|okay|yes|sure|continue|go ahead|proceed|next)[!！。.,，\s]*$/i
 const CONSTRAINT_HINT_RE = /(\d+(?:\.\d+)?\s*(?:mm|nm|um|μm|deg|°|lp\/mm|cyc\/mm|%|w|mw)\b|f\/\d|f#|efl|fov|hfov|ttl|bfl|mtf|rms|opd|na\b|1\/\d+(?:\.\d+)?|靶面|像面|像圆|焦距|视场|总长|后焦|光圈|通光|口径|波段|波长|色差|畸变|非球面|球面|片数|透镜|材料|玻璃|冕牌|火石|含铅|无铅|环保|公差|必须|不能|禁止|不要|限制|上限|下限|小于|大于|不超过|至少|范围|<=|>=|<|>|must|cannot|must not|avoid|forbid|limit|max|min|within|between|target|require|glass|material|sensor|aperture|wavelength|field)/i
@@ -284,6 +293,9 @@ export interface AgentServiceOptions {
   readonly providerConfigPath: string
   readonly cipher: SecretCipher
   readonly fetchImpl?: FetchLike
+  readonly llmBackendOptions?: RimeOpticsLLMBackendOptions
+  readonly maxMidStreamRecoveries?: number
+  readonly midStreamRecoveryDelayMs?: number
   readonly getLocale: () => Locale
   readonly acquireBusy: () => boolean
   readonly releaseBusy: () => void
@@ -550,11 +562,26 @@ export class AgentService {
     runtime: AgentRuntime
     controller: AbortController
   } | null = null
+  private recoveryAbortController: AbortController | null = null
+  private readonly maxMidStreamRecoveries: number
+  private readonly midStreamRecoveryDelayMs: number
 
   constructor(private readonly options: AgentServiceOptions) {
     ensureOpticsExpertRole()
     this.providerStore = new AgentProviderConfigStore(options.providerConfigPath, options.cipher)
-    this.backend = new RimeOpticsLLMBackend(options.fetchImpl)
+    this.maxMidStreamRecoveries = options.maxMidStreamRecoveries ?? 2
+    this.midStreamRecoveryDelayMs = options.midStreamRecoveryDelayMs ?? 1200
+    const userOnRetry = options.llmBackendOptions?.onRetry
+    this.backend = new RimeOpticsLLMBackend(options.fetchImpl, {
+      ...options.llmBackendOptions,
+      onRetry: event => {
+        userOnRetry?.(event)
+        const text = this.options.getLocale() === 'zh-CN'
+          ? `AI 模型连接中断（${event.reason}），正在第 ${event.attempt}/${event.maxRetries} 次自动重试…`
+          : `LLM connection interrupted (${event.reason}); auto-retrying (${event.attempt}/${event.maxRetries})…`
+        this.options.emitProgress(text)
+      },
+    })
     this.unregisterBackend = registerLLMBackendFor(candidate => this.backend.handles(candidate), this.backend)
   }
 
@@ -817,7 +844,7 @@ export class AgentService {
       approval,
       ...(initialMessages && initialMessages.length > 0 ? { initialMessages: [...initialMessages] } : {}),
       executor: { parallelReadOnly: true },
-      maxIterations: 25,
+      maxIterations: AGENT_MAX_ITERATIONS,
       locale,
       context: {
         contextTokens: 65536,
@@ -845,6 +872,8 @@ export class AgentService {
               hints.push('Call run_simulation first on the currently open project in this session and pass its returned taskId to analyze_simulation.')
             } else if (/Select a monitor/i.test(f.errorMessage)) {
               hints.push('Pass a valid observationId in monitor (from inspect_project observations[].observationId), and for wavefront/rays pass a valid path ID from describe/simulationResult.')
+            } else if (/Invalid model intent fields/i.test(f.errorMessage)) {
+              hints.push('edit_optical_model requires exact ModelEdit keys inside "edit" with decimal string values: surface={kind,instanceId,modelId,surfaceId,field,value,scope}, asphere={kind,instanceId,modelId,surfaceId,coefficients,scope:"all"}, medium={kind,instanceId,modelId,gap,materialId,scope}, componentPose={kind,instanceId,field,value}, source={kind,instanceId,field,value}, observation={kind,observationId,field,value}, aperture={kind,field,value}, catalog={kind,instanceId} (plus optional configurationId only for configuration overlays).')
             } else if (/resource identities changed/i.test(f.errorMessage)) {
               hints.push('This Save-As project has a locked .resources.json manifest: preserve declared FILE resource references when editing in place, or open/save a new standalone project destination.')
             }
@@ -934,24 +963,27 @@ export class AgentService {
     let resumableRunId: string | null = null
     let staleBindingConflict = false
 
+    const computeStaleBindingForRun = async (runId: string): Promise<boolean> => {
+      const checkpoints = await stores.sessionStore.listCheckpoints(sessionId)
+      const latestRunCp = checkpoints.findLast(cp => cp.runId === runId)
+      if (!latestRunCp) return false
+      let expected = latestRunCp.externalStateBinding
+      const cpSeq = latestRunCp.seq ?? 0
+      const runRecords = await stores.ledger.query(runId).catch(() => [])
+      for (const rec of runRecords) {
+        if (rec.seq <= cpSeq || rec.event.kind !== 'tool_exec') continue
+        const change = rec.event.receipt?.stateChange
+        if (change && sameExternalBinding(expected, change.before)) {
+          expected = change.after
+        }
+      }
+      return !sameExternalBinding(expected, currentBinding)
+    }
+
     if (this.activeRun && this.activeRun.sessionId === sessionId) {
       state = 'running'
     } else if (headRunId && !isTerminal) {
-      const checkpoints = await stores.sessionStore.listCheckpoints(sessionId)
-      const latestRunCp = checkpoints.findLast(cp => cp.runId === headRunId)
-      if (latestRunCp) {
-        let expected = latestRunCp.externalStateBinding
-        const cpSeq = latestRunCp.seq ?? 0
-        const runRecords = await stores.ledger.query(headRunId).catch(() => [])
-        for (const rec of runRecords) {
-          if (rec.seq <= cpSeq || rec.event.kind !== 'tool_exec') continue
-          const change = rec.event.receipt?.stateChange
-          if (change && sameExternalBinding(expected, change.before)) {
-            expected = change.after
-          }
-        }
-        staleBindingConflict = !sameExternalBinding(expected, currentBinding)
-      }
+      staleBindingConflict = await computeStaleBindingForRun(headRunId)
 
       const lastAwaiting = headEntries.findLast(e => e.kind === 'run_awaiting_approval' && e.runId === headRunId)
       if (lastAwaiting && lastAwaiting.kind === 'run_awaiting_approval') {
@@ -994,6 +1026,13 @@ export class AgentService {
       }
     } else if (entries.length > 0) {
       state = 'settled'
+      if (headRunId) {
+        const failedEntry = headEntries.findLast(e => e.kind === 'run_failed' && e.runId === headRunId)
+        if (failedEntry && failedEntry.kind === 'run_failed' && isRetryableTransportError(failedEntry.error)) {
+          staleBindingConflict = await computeStaleBindingForRun(headRunId)
+          if (!staleBindingConflict) resumableRunId = headRunId
+        }
+      }
     }
 
     return {
@@ -1032,6 +1071,9 @@ export class AgentService {
   }
 
   abort(): void {
+    if (this.recoveryAbortController) {
+      this.recoveryAbortController.abort('Stopped by user')
+    }
     if (!this.activeRun) return
     this.activeRun.controller.abort('Stopped by user')
     this.activeRun.runtime.abort('Stopped by user')
@@ -1041,16 +1083,33 @@ export class AgentService {
     }
   }
 
-  private async consumeStream(
+  private async delayForRecovery(ms: number, controller: AbortController): Promise<void> {
+    if (controller.signal.aborted) throw new Error('Stopped by user')
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(new Error('Stopped by user'))
+      }
+      const timer = setTimeout(() => {
+        controller.signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      timer.unref?.()
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  private async consumeStreamAttempt(
     stores: ManagedAgentWorkspaceStores,
     sessionId: string,
     runtime: AgentRuntime,
     generator: AsyncGenerator<AgentRuntimeEvent>,
     controller: AbortController,
-  ): Promise<AgentSessionView> {
+  ): Promise<{ failedError: unknown | null; aborted: boolean }> {
     const active = { sessionId, runId: null as string | null, runtime, controller }
     this.activeRun = active
     const callNames = new Map<string, string>()
+    let failedError: unknown | null = null
 
     try {
       for await (const event of generator) {
@@ -1092,6 +1151,8 @@ export class AgentService {
             success: Boolean(p.result.success),
             message: String(p.result.message ?? ''),
           })
+        } else if (event.type === 'run_failed') {
+          failedError = p?.error ?? new Error('Model request failed')
         }
       }
     } finally {
@@ -1099,6 +1160,71 @@ export class AgentService {
     }
 
     await this.migrateFinishedWorkbenchSessionIfLoaded(stores, sessionId).catch(() => {})
+    return { failedError, aborted: controller.signal.aborted }
+  }
+
+  private async consumeStreamWithRecovery(
+    stores: ManagedAgentWorkspaceStores,
+    sessionId: string,
+    runtime: AgentRuntime,
+    generator: AsyncGenerator<AgentRuntimeEvent>,
+    controller: AbortController,
+    boundConfig: Parameters<typeof createAgentRuntime>[0]['llmConfig'],
+  ): Promise<AgentSessionView> {
+    let currentStores = stores
+    let currentSessionId = sessionId
+    let currentRuntime = runtime
+    let currentGenerator = generator
+    let currentController = controller
+
+    for (let recovery = 0; ; recovery++) {
+      const bindingBefore = this.currentBindingSync(currentStores)
+      const outcome = await this.consumeStreamAttempt(
+        currentStores,
+        currentSessionId,
+        currentRuntime,
+        currentGenerator,
+        currentController,
+      )
+      const bindingAfter = this.currentBindingSync(currentStores)
+
+      if (
+        outcome.failedError !== null &&
+        !outcome.aborted &&
+        recovery < this.maxMidStreamRecoveries &&
+        sameExternalBinding(bindingBefore, bindingAfter) &&
+        isRetryableTransportError(outcome.failedError)
+      ) {
+        const errText = extractAgentErrorMessage(outcome.failedError, 'Connection closed')
+        const waitMs = Math.min(8_000, this.midStreamRecoveryDelayMs * 2 ** recovery)
+        this.options.emitProgress(
+          this.options.getLocale() === 'zh-CN'
+            ? `流式连接中断（${errText}），正在自动恢复并续接（${recovery + 1}/${this.maxMidStreamRecoveries}）…`
+            : `Stream interrupted (${errText}); automatically recovering and continuing (${recovery + 1}/${this.maxMidStreamRecoveries})…`,
+        )
+        const waitController = new AbortController()
+        this.recoveryAbortController = waitController
+        try {
+          await this.delayForRecovery(waitMs, waitController)
+        } catch {
+          break
+        } finally {
+          if (this.recoveryAbortController === waitController) this.recoveryAbortController = null
+        }
+
+        const rotated = await this.closeUnfinishedSessionAndRotate(currentStores, currentSessionId)
+        currentStores = rotated.targetStores
+        currentSessionId = rotated.nextSessionId
+        const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
+          forResumeFallback: true,
+        })
+        currentRuntime = this.createRuntimeInstance(currentStores, currentSessionId, boundConfig, seed.initialMessages)
+        currentController = new AbortController()
+        currentGenerator = currentRuntime.run(seed.continuationPrompt, currentController.signal)
+        continue
+      }
+      break
+    }
 
     const finalView = await this.getState()
     this.options.emitPacket({ kind: 'state', view: finalView })
@@ -1210,7 +1336,14 @@ export class AgentService {
         const boundConfig = this.backend.bindKind(llmConfig, kind)
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig, initialMessages)
         const controller = new AbortController()
-        return await this.consumeStream(stores, sessionId, runtime, runtime.run(request.message, controller.signal), controller)
+        return await this.consumeStreamWithRecovery(
+          stores,
+          sessionId,
+          runtime,
+          runtime.run(request.message, controller.signal),
+          controller,
+          boundConfig,
+        )
       }
 
       if (request.kind === 'resume') {
@@ -1227,7 +1360,14 @@ export class AgentService {
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
         const controller = new AbortController()
         try {
-          return await this.consumeStream(stores, sessionId, runtime, runtime.resume(request.runId, controller.signal), controller)
+          return await this.consumeStreamWithRecovery(
+            stores,
+            sessionId,
+            runtime,
+            runtime.resume(request.runId, controller.signal),
+            controller,
+            boundConfig,
+          )
         } catch (err) {
           const bindingAfterFailure = this.currentBindingSync(stores)
           if (
@@ -1243,12 +1383,13 @@ export class AgentService {
             })
             const followupRuntime = this.createRuntimeInstance(stores, sessionId, boundConfig, seed.initialMessages)
             const followupController = new AbortController()
-            return await this.consumeStream(
+            return await this.consumeStreamWithRecovery(
               stores,
               sessionId,
               followupRuntime,
               followupRuntime.run(seed.continuationPrompt, followupController.signal),
               followupController,
+              boundConfig,
             )
           }
           throw err
@@ -1264,12 +1405,13 @@ export class AgentService {
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
         await runtime.resolveApproval(request.toolCallId, request.decision, request.note)
         const controller = new AbortController()
-        return await this.consumeStream(
+        return await this.consumeStreamWithRecovery(
           stores,
           sessionId,
           runtime,
           runtime.resume(currentView.pendingApproval.runId, controller.signal),
           controller,
+          boundConfig,
         )
       }
 
