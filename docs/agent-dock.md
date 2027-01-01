@@ -42,5 +42,6 @@ RimeOptics 右侧 `AI 协同`（Agent Dock）内置智能体采用 [`openrime/Ri
      - 只读探查：`inspect_project`、`inspect_optical_model`、`search_lens_library`（2,803 份离线处方库，保留 `UNCONFIRMED` 证据语义）、`inspect_library_resource`（21 个 Kit 案例与处方详情）、`list_project_tasks`。
      - 非破坏性仿真与分析：`run_simulation`（实时同步刷新工作台光路与计算视图）、`analyze_simulation`（`describe` / `power-budget` / `targets` / `readings` / `rays` / `wavefront` / `sensor-imaging`）、`run_kit_optimization`（写出候选并检验 `REPRODUCED` + `dense` 验证门，不覆盖当前项目文件）。上述工具记录 `ExecutionReceipt.operationId`，不改变项目 `stateChange`。
    - **挂起人工审批（Proposal Diff 卡）**：
+     - 私有环境一键初始化：`prepare_private_runtime`（当 `.runtime` 尚未准备时，Agent 可直接弹出“批准并一键准备环境”审批卡，经用户确认后由主进程自动引导 SHA-256 校验版 `uv.exe` 与隔离 Python 3.12 + 四大光学包并继续当前对话，无需手动执行命令行 `runtime:bootstrap`）。
      - 权威项目写事务：`edit_component_pose`、`edit_optical_model`（显式展示共享模型 `scope: 'all' | 'instance'` 波及范围与字段前后对比）、`adopt_optimization_candidate`（显式展示验证门状态）。
      - 预检阶段生成带 `proposalDigest` 的结构化差异提案并进入 `run_awaiting_approval`；仅在用户点击“批准并写入项目”后执行 Engine 正逆校验事务、生成 `.backup-<uuid>`、推进 `stateChange: { before, after }` 并通知工作台刷新。

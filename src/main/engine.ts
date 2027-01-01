@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
 import { join as joinPath } from 'node:path'
 import { existsSync } from 'node:fs'
-import { mkdir, writeFile, open, unlink, readdir, lstat, copyFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, open, unlink, readdir, lstat, copyFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { dirname, join, resolve, relative, sep } from 'node:path'
@@ -12,6 +12,9 @@ import type { CommandRecord as TaskCommandRecord } from '../shared/tasks'
 
 export interface CommandRecord { executable: string; args: string[]; cwd: string; exitCode: number | null; stdout: string; stderr: string; truncated: boolean; cancelled?: boolean }
 const LIMIT = 2 * 1024 * 1024
+const UV_BOOTSTRAP_VERSION = '0.14.0'
+const UV_BOOTSTRAP_SHA256 = '4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f'
+const UV_BOOTSTRAP_URL = `https://github.com/astral-sh/uv/releases/download/${UV_BOOTSTRAP_VERSION}/uv-x86_64-pc-windows-msvc.zip`
 const taskEnvironment = new AsyncLocalStorage<EnvironmentPointer>()
 export async function execute(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env, progress?: (text: string) => void, signal?: AbortSignal): Promise<CommandRecord> {
   const context = executionContext()
@@ -74,6 +77,8 @@ export class Engine {
   readonly uv: string
   readonly baseRoot: string
   readonly state: RuntimeState
+  private readonly development: boolean
+  private readonly appCwd: string
   private readonly fixture: boolean
   private readonly lockFile: string
   get root(): string { return this.state.activeSync().root }
@@ -83,6 +88,8 @@ export class Engine {
   async activeEnvironment(): Promise<EnvironmentPointer> { return this.state.active() }
   constructor(executable: string, resources: string, development: boolean, cwd: string, fixtureRoot?: string) {
     if (fixtureRoot && !development) throw new Error('Runtime fixture override is development/test only.')
+    this.development = development
+    this.appCwd = cwd
     this.examples = join(development ? join(cwd, 'resources') : resources, 'examples')
     this.fixture = !!fixtureRoot
     this.baseRoot = resolve(fixtureRoot ?? (development ? join(cwd, '.runtime') : join(dirname(executable), 'runtime')))
@@ -144,9 +151,59 @@ export class Engine {
     await this.state.ensureDefaultManifest(current)
     return { current, available, active: await this.activeEnvironment(), candidates: await this.state.candidates(), source: 'PyPI JSON latest-release metadata only; no artifacts downloaded, resolved or installed.', install: 'Prepare candidate separately; metadata availability is not compatibility or validation evidence.' }
   }
+  private async ensureUv(progress?: (text: string) => void): Promise<void> {
+    if (existsSync(this.uv)) return
+    if (!this.development || process.platform !== 'win32' || process.arch !== 'x64') {
+      throw new Error('Bundled uv is missing from application resources; reinstall RimeOptics. No system Python or PATH fallback is used.')
+    }
+    progress?.(`Downloading official uv ${UV_BOOTSTRAP_VERSION}...\n`)
+    const fetchHttps = async (url: string): Promise<Buffer> => {
+      if (!url.startsWith('https://')) throw new Error('HTTPS required for uv bootstrap.')
+      const res = await fetch(url, { signal: AbortSignal.timeout(180000) })
+      if (!res.ok || !res.url.startsWith('https://')) throw new Error(`uv bootstrap download failed (${res.status}).`)
+      return Buffer.from(await res.arrayBuffer())
+    }
+    const toolsDir = dirname(this.uv)
+    await mkdir(toolsDir, { recursive: true })
+    const scratchRoot = join(this.appCwd, '.thinkrail', 'context', '_runtime-bootstrap')
+    await mkdir(scratchRoot, { recursive: true })
+    const scratch = await mkdtemp(join(scratchRoot, 'download-'))
+    const archive = await fetchHttps(UV_BOOTSTRAP_URL)
+    if (createHash('sha256').update(archive).digest('hex') !== UV_BOOTSTRAP_SHA256) {
+      throw new Error('uv archive SHA-256 mismatch; nothing extracted or installed.')
+    }
+    const zip = join(scratch, 'uv.zip'), expanded = join(scratch, 'expanded')
+    await writeFile(zip, archive)
+    const quote = (v: string) => `'${v.replaceAll("'", "''")}'`
+    const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows'
+    const psExe = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const extract = await execute(
+      existsSync(psExe) ? psExe : 'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${quote(zip)}, ${quote(expanded)})`],
+      scratch,
+    )
+    if (extract.exitCode !== 0) throw new Error(`uv ZIP extraction failed: ${extract.stderr || extract.stdout}`)
+    const extractedUv = join(expanded, 'uv.exe')
+    if (!existsSync(extractedUv)) throw new Error('Official archive is missing uv.exe.')
+    const idCheck = await execute(extractedUv, ['--version'], scratch)
+    if (idCheck.exitCode !== 0 || !idCheck.stdout.startsWith(`uv ${UV_BOOTSTRAP_VERSION} `)) {
+      throw new Error('Unexpected uv executable version.')
+    }
+    for (const license of ['LICENSE-MIT', 'LICENSE-APACHE'] as const) {
+      await writeFile(join(toolsDir, license), await fetchHttps(`https://raw.githubusercontent.com/astral-sh/uv/${UV_BOOTSTRAP_VERSION}/${license}`))
+    }
+    await copyFile(extractedUv, this.uv)
+    await writeFile(join(toolsDir, 'provenance.json'), JSON.stringify({
+      version: UV_BOOTSTRAP_VERSION,
+      release: UV_BOOTSTRAP_URL,
+      sha256: UV_BOOTSTRAP_SHA256,
+      licenses: ['LICENSE-MIT', 'LICENSE-APACHE'],
+    }, null, 2))
+    progress?.(`Verified ${idCheck.stdout.trim()}\n`)
+  }
   async prepareCandidate(progress?: (text: string) => void): Promise<RuntimeManifest> {
     if (this.fixture) throw new Error('Candidate updates are disabled for development fixture runtimes.')
-    if (!existsSync(this.uv)) throw new Error('Bundled uv is missing; install cannot proceed.')
+    await this.ensureUv(progress)
     await this.writable(this.baseRoot)
     const current = await execute(this.pythonFor(this.baseRoot), metadataArgs(false), this.baseRoot, runtimeEnvironment(this.baseRoot))
     if (current.exitCode !== 0 || current.truncated) throw new Error('Cannot capture the current package identity; candidate was not created.')
@@ -266,7 +323,7 @@ export class Engine {
     const active = await this.activeEnvironment()
     if (active.root !== this.baseRoot) throw new Error('Setup cannot modify an activated candidate; prepare a new candidate instead.')
     if (existsSync(join(this.baseRoot, 'manifest.json'))) return [await this.doctor()]
-    if (!existsSync(this.uv)) throw new Error('Bundled uv is missing. Run npm run runtime:bootstrap in development (see README). No system Python is used.')
+    await this.ensureUv(progress)
     await this.writable(this.baseRoot)
     if (!existsSync(this.lock)) throw new Error('Bundled runtime/requirements.lock is missing. Reinstall the runtime resources.')
     const records: CommandRecord[] = []
