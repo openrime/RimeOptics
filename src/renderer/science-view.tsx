@@ -470,26 +470,45 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
     lastY: number
     captured: boolean
     depthAligned: boolean
-    removeSelectGuard?: () => void
+    removeWindowListeners?: () => void
   } | null>(null)
   const suppressClickRef = useRef(false)
+  const suppressResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const wheelHandlerRef = useRef<(ev: WheelEvent) => void>(() => {})
+  const pointerMoveHandlerRef = useRef<(ev: PointerEvent) => void>(() => {})
+
+  const clearSuppressTimer = () => {
+    if (suppressResetTimerRef.current !== null) {
+      clearTimeout(suppressResetTimerRef.current)
+      suppressResetTimerRef.current = null
+    }
+  }
 
   const cleanupDrag = (svg?: SVGSVGElement | null) => {
     const active = dragRef.current
     if (active) {
-      active.removeSelectGuard?.()
+      active.removeWindowListeners?.()
       if (svg && active.captured) {
         try {
           if (svg.hasPointerCapture(active.pointerId)) svg.releasePointerCapture(active.pointerId)
         } catch {}
       }
       dragRef.current = null
+      if (suppressClickRef.current) {
+        clearSuppressTimer()
+        suppressResetTimerRef.current = setTimeout(() => {
+          suppressClickRef.current = false
+          suppressResetTimerRef.current = null
+        }, 0)
+      }
     }
     if (svg) delete svg.dataset.dragging
   }
 
-  useEffect(() => () => cleanupDrag(svgRef.current), [])
+  useEffect(() => () => {
+    clearSuppressTimer()
+    cleanupDrag(svgRef.current)
+  }, [])
 
   useEffect(() => {
     if (!report) {
@@ -536,6 +555,51 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
       const next = zoomCameraTarget(curTarget, prev.zoom, prev.zoom * factor, baseScale, basis, anchor)
       return { zoom: next.zoom, target: next.target }
     })
+  }
+
+  pointerMoveHandlerRef.current = (ev: PointerEvent) => {
+    const drag = dragRef.current
+    const svg = svgRef.current
+    if (!drag || !svg || drag.pointerId !== ev.pointerId) return
+    if (ev.pointerType === 'mouse' && ev.buttons === 0) {
+      cleanupDrag(svg)
+      return
+    }
+    if (!drag.captured) {
+      if (Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY) < DRAG_CAPTURE_THRESHOLD_PX) return
+      try {
+        svg.setPointerCapture(ev.pointerId)
+      } catch {}
+      drag.captured = true
+      suppressClickRef.current = true
+      svg.dataset.dragging = 'true'
+      try { window.getSelection?.()?.removeAllRanges() } catch {}
+    }
+    ev.preventDefault()
+    const dx = ev.clientX - drag.lastX, dy = ev.clientY - drag.lastY
+    drag.lastX = ev.clientX
+    drag.lastY = ev.clientY
+    const liveAction: LayoutDragMode = plane === '3D' && drag.action === 'orbit' && ev.shiftKey ? 'pan' : drag.action
+    if (liveAction === 'orbit' && plane === '3D') {
+      if (!drag.depthAligned && target !== null) {
+        drag.depthAligned = true
+        setView(prev => {
+          const curTarget = prev.target ?? defaultTarget
+          const curScale = baseScale * prev.zoom
+          return {
+            zoom: prev.zoom,
+            target: alignOrbitTargetDepth(curTarget, basis, curScale, pivotCandidates, nativeLines.map(l => l.points)),
+          }
+        })
+      }
+      setOrbit(o => [o[0] + dx * 0.01, Math.max(-Math.PI / 2, Math.min(Math.PI / 2, o[1] + dy * 0.01))])
+    } else {
+      const delta = viewBoxDragDelta(dx, dy, svg.clientWidth, svg.clientHeight)
+      setView(prev => ({
+        zoom: prev.zoom,
+        target: panCameraTarget(prev.target ?? defaultTarget, basis, baseScale * prev.zoom, delta),
+      }))
+    }
   }
 
   useEffect(() => {
@@ -629,6 +693,7 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
         onDragStart={e => e.preventDefault()}
         onClickCapture={e => {
           if (suppressClickRef.current) {
+            clearSuppressTimer()
             suppressClickRef.current = false
             e.stopPropagation()
             e.preventDefault()
@@ -639,20 +704,35 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
           if (!action) return
           e.preventDefault()
           const svg = e.currentTarget
+          const pointerId = e.pointerId
           cleanupDrag(svg)
+          clearSuppressTimer()
           suppressClickRef.current = false
           const preventSelect = (ev: Event) => ev.preventDefault()
+          const onWindowPointerMove = (ev: PointerEvent) => pointerMoveHandlerRef.current(ev)
+          const onWindowPointerEnd = (ev: PointerEvent) => {
+            if (ev.pointerId === pointerId) cleanupDrag(svg)
+          }
+          const onWindowBlur = () => cleanupDrag(svg)
+          const onVisibilityChange = () => {
+            if (document.hidden) cleanupDrag(svg)
+          }
           window.addEventListener('selectstart', preventSelect)
+          window.addEventListener('pointermove', onWindowPointerMove)
+          window.addEventListener('pointerup', onWindowPointerEnd, true)
+          window.addEventListener('pointercancel', onWindowPointerEnd, true)
+          window.addEventListener('blur', onWindowBlur)
+          document.addEventListener('visibilitychange', onVisibilityChange)
           let captured = false
           if (e.button !== 0) {
             try {
-              svg.setPointerCapture(e.pointerId)
+              svg.setPointerCapture(pointerId)
               captured = true
               svg.dataset.dragging = 'true'
             } catch {}
           }
           dragRef.current = {
-            pointerId: e.pointerId,
+            pointerId,
             action,
             startX: e.clientX,
             startY: e.clientY,
@@ -660,47 +740,14 @@ export function OpticalLayout({ report, onSelect, defaultShowEnvelope = false }:
             lastY: e.clientY,
             captured,
             depthAligned: false,
-            removeSelectGuard: () => window.removeEventListener('selectstart', preventSelect),
-          }
-        }}
-        onPointerMove={e => {
-          const drag = dragRef.current
-          if (!drag || drag.pointerId !== e.pointerId) return
-          const svg = e.currentTarget
-          if (!drag.captured) {
-            if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < DRAG_CAPTURE_THRESHOLD_PX) return
-            try {
-              svg.setPointerCapture(e.pointerId)
-            } catch {}
-            drag.captured = true
-            suppressClickRef.current = true
-            svg.dataset.dragging = 'true'
-            try { window.getSelection?.()?.removeAllRanges() } catch {}
-          }
-          e.preventDefault()
-          const dx = e.clientX - drag.lastX, dy = e.clientY - drag.lastY
-          drag.lastX = e.clientX
-          drag.lastY = e.clientY
-          const liveAction: LayoutDragMode = plane === '3D' && drag.action === 'orbit' && e.shiftKey ? 'pan' : drag.action
-          if (liveAction === 'orbit' && plane === '3D') {
-            if (!drag.depthAligned && target !== null) {
-              drag.depthAligned = true
-              setView(prev => {
-                const curTarget = prev.target ?? defaultTarget
-                const curScale = baseScale * prev.zoom
-                return {
-                  zoom: prev.zoom,
-                  target: alignOrbitTargetDepth(curTarget, basis, curScale, pivotCandidates, nativeLines.map(l => l.points)),
-                }
-              })
-            }
-            setOrbit(o => [o[0] + dx * 0.01, Math.max(-Math.PI / 2, Math.min(Math.PI / 2, o[1] + dy * 0.01))])
-          } else {
-            const delta = viewBoxDragDelta(dx, dy, svg.clientWidth, svg.clientHeight)
-            setView(prev => ({
-              zoom: prev.zoom,
-              target: panCameraTarget(prev.target ?? defaultTarget, basis, baseScale * prev.zoom, delta),
-            }))
+            removeWindowListeners: () => {
+              window.removeEventListener('selectstart', preventSelect)
+              window.removeEventListener('pointermove', onWindowPointerMove)
+              window.removeEventListener('pointerup', onWindowPointerEnd, true)
+              window.removeEventListener('pointercancel', onWindowPointerEnd, true)
+              window.removeEventListener('blur', onWindowBlur)
+              document.removeEventListener('visibilitychange', onVisibilityChange)
+            },
           }
         }}
         onPointerUp={e => cleanupDrag(e.currentTarget)}

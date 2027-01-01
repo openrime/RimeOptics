@@ -237,6 +237,44 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
     const centerAfterShiftPan = await readSensorCenter()
     assert.ok(centerAfterShiftPan[0] < centerBeforeShiftPan[0] - 15, 'Expected Shift+left-drag to pan left in 3D')
 
+    // Edge-exit before 3px capture threshold + release outside SVG must clean up window selectstart guard and not leave a stale drag
+    const centerBeforeEdgeExit = await readSensorCenter()
+    await page.mouse.move(cx, svgBox.y + svgBox.height - 1)
+    await page.mouse.down({ button: 'left' })
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), false)
+    await page.mouse.move(cx, svgBox.y + svgBox.height + 1)
+    await page.mouse.up({ button: 'left' })
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), true)
+
+    // Surrounding workbench text remains selectable after edge-exit release
+    const noteBox = await page.locator('#workspace-panel-opticalPath .source-note').boundingBox()
+    assert.ok(noteBox)
+    await page.mouse.move(noteBox.x + 8, noteBox.y + noteBox.height / 2)
+    await page.mouse.down({ button: 'left' })
+    await page.mouse.move(noteBox.x + 120, noteBox.y + noteBox.height / 2, { steps: 4 })
+    await page.mouse.up({ button: 'left' })
+    const noteSelection = await page.evaluate(() => {
+      const text = window.getSelection()?.toString() ?? ''
+      window.getSelection()?.removeAllRanges()
+      return text
+    })
+    assert.ok(noteSelection.length > 0, 'Expected surrounding workbench text selection to work after edge-exit release')
+
+    // Moving cursor back across SVG with no button held must not resume a stale drag
+    await page.mouse.move(cx - 70, cy - 35, { steps: 5 })
+    assert.deepEqual(await readSensorCenter(), centerBeforeEdgeExit)
+
+    // Also verify buttons===0 self-heal if an OS pointerup outside the window were ever dropped
+    await page.evaluate(() => {
+      const svg = document.querySelector<SVGSVGElement>('#workspace-panel-opticalPath .optics-svg')!
+      const r = svg.getBoundingClientRect()
+      svg.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, clientX: r.left + 10, clientY: r.top + 10 }))
+    })
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), false)
+    await page.mouse.move(cx + 40, cy + 20)
+    assert.equal(await page.evaluate(() => document.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), true)
+    assert.deepEqual(await readSensorCenter(), centerBeforeEdgeExit)
+
     // Clicking an element without dragging still selects it in the Inspector
     assert.notEqual(await page.locator('.inspector .inspector-hint').innerText(), '已选择')
     await opticsSvg.locator('.layout-element').filter({ hasText: 'sensor' }).locator('text').click()
