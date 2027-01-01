@@ -44,7 +44,7 @@ export interface AgentProposalFieldDiff {
 }
 
 export interface AgentProposalPayload {
-  kind: 'pose_edit' | 'model_edit' | 'adopt_optimization' | 'prepare_runtime'
+  kind: 'pose_edit' | 'model_edit' | 'adopt_optimization' | 'prepare_runtime' | 'load_resource' | 'apply_design'
   toolName: string
   summary: string
   fields: AgentProposalFieldDiff[]
@@ -98,6 +98,7 @@ export type AgentStreamPacket =
   | { kind: 'tool_result'; sessionId: string; runId: string; toolCallId: string; toolName: string; success: boolean; message: string }
   | { kind: 'state'; view: AgentSessionView }
   | { kind: 'calculation_completed'; report: unknown }
+  | { kind: 'analysis_completed'; analysis: unknown }
 
 export type AgentRequest =
   | { kind: 'getState' }

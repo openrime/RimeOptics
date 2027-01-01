@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -18,10 +19,13 @@ import {
 } from './agent-backend'
 import { AgentService } from './agent-service'
 import { openProjectAgentStores } from './agent-store'
-import { createOpticalTools } from './agent-tools'
+import { createOpticalTools, formatFixedDecimal, scaleNativeProjectGeometry } from './agent-tools'
 import { Engine } from './engine'
 import { Interop } from './interop'
+import { OperationHistory } from './operation-history'
 import { ProjectStore } from './project-store'
+import { readNotices } from './resource-notices'
+import { Workspace } from './workspace'
 
 function sseResponse(lines: string[]): Response {
   const encoder = new TextEncoder()
@@ -608,5 +612,373 @@ describe('search_lens_library and inspect_library_resource upstream Interop wiri
     })
     expect(inspected.result.success).toBe(true)
     expect((inspected.result.data as any).componentCount).toBeGreaterThan(0)
+  })
+})
+
+describe('workspace design synchronization, geometric scaling, and workbench-to-project session migration', { timeout: 90_000 }, () => {
+  it('formats fixed-point decimals without scientific notation and uniformly scales _mm & aspheric_coefficients', () => {
+    expect(formatFixedDecimal(0)).toBe('0')
+    expect(formatFixedDecimal(3.5 * 0.3)).toBe('1.05')
+    expect(formatFixedDecimal(-0.0000835554)).toBe('-0.0000835554')
+    expect(formatFixedDecimal(1.2e10)).toBe('12000000000')
+
+    const sample = {
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      components: [{ instance_id: 'L1', optical_model_id: 'M1', nominal_pose: { position_mm: [0, 0, 10], quaternion_wxyz: [1, 0, 0, 0] } }],
+      optical_models: [{
+        model_id: 'M1',
+        model: {
+          model_kind: 'SURFACE_SEQUENCE',
+          surfaces: [{
+            surface_id: 'S1',
+            vertex_z_mm: '2.0',
+            radius_mm: '10.0',
+            clear_radius_mm: '4.0',
+            aspheric_coefficients: ['0.001', '-0.00002'],
+          }],
+        },
+      }],
+      model_materials: [{ material_id: 'G1', absorption_coefficient_per_mm: '0.005' }],
+    }
+    const scaled = scaleNativeProjectGeometry(sample, 0.5)
+    expect(scaled.components[0].nominal_pose.position_mm).toEqual([0, 0, 5])
+    expect(scaled.optical_models[0].model.surfaces[0].vertex_z_mm).toBe('1')
+    expect(scaled.optical_models[0].model.surfaces[0].radius_mm).toBe('5')
+    expect(scaled.optical_models[0].model.surfaces[0].clear_radius_mm).toBe('2')
+    // A4 scales by 0.5^-3 = 8; A6 scales by 0.5^-5 = 32
+    expect(scaled.optical_models[0].model.surfaces[0].aspheric_coefficients).toEqual(['0.008', '-0.00064'])
+    // Intrinsic bulk material constant is preserved
+    expect(scaled.model_materials[0].absorption_coefficient_per_mm).toBe('0.005')
+  })
+
+  it('materializes a design from an empty workbench, runs simulation + analysis in the same turn, emits UI sync events, and migrates chat history to .rimeoptics/agent/', async () => {
+    const dir = await makeTempDir()
+    const newProjectPath = join(dir, 'fisheye-2p6mm.json')
+    const projectStore = new ProjectStore()
+    const streamPackets: AgentStreamPacket[] = []
+    const changedEvents: any[] = []
+    const taskId = '22222222-2222-4222-8222-222222222222'
+    const analysisId = '33333333-3333-4333-8333-333333333333'
+
+    const mockWorkspace: any = {
+      store: projectStore,
+      engine: {
+        root: dir,
+        activeEnvironment: async () => ({ envId: 'runtime-default', root: dir }),
+        doctor: async () => ({ exitCode: 0, stdout: '{}', stderr: '', truncated: false }),
+        command: async () => ({
+          executable: 'python',
+          args: ['project', 'check'],
+          cwd: dir,
+          exitCode: 0,
+          stdout: JSON.stringify({ status: 'ACCEPTED', project_hash: 'deadbeef'.repeat(8) }),
+          stderr: '',
+          truncated: false,
+        }),
+      },
+      async run() {
+        return {
+          taskId,
+          inputSha256: createHash('sha256').update(projectStore.bytes()).digest('hex'),
+          command: { executable: 'python', args: ['project', 'run'], cwd: dir, exitCode: 0, stdout: '{}', stderr: '', truncated: false },
+          summary: { status: 'PASS' },
+          science: { 'optical_scene.json': { schema: 'opensci.optical_simulation_scene', schema_version: '3.0', elements: [], observation_planes: [], beam_paths: [] } },
+          scienceErrors: [],
+          artifacts: [],
+        }
+      },
+      async analyze(req: any) {
+        return {
+          analysisId,
+          taskId: req.taskId,
+          inputSha256: createHash('sha256').update(projectStore.bytes()).digest('hex'),
+          environment: null,
+          request: req,
+          settings: req,
+          command: { executable: 'python', args: ['results', req.kind], cwd: dir, exitCode: 0, stdout: '{}', stderr: '', truncated: false },
+          data: { focal_length_mm: 2.6, fov_deg: 200 },
+          error: null,
+        }
+      },
+      history: async () => [],
+    }
+    const mockOperations: any = {
+      activeId: () => null,
+      cancel: async () => ({ id: '', state: 'cancelling' }),
+      current: async () => ({ list: () => [] }),
+      run: async (_type: string, fn: () => Promise<unknown>) => fn(),
+    }
+
+    const fisheyeDoc = {
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      components: [{ instance_id: 'FISHEYE', optical_model_id: 'M_FISH', nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] } }],
+      optical_models: [{ model_id: 'M_FISH', model: { model_kind: 'SURFACE_SEQUENCE', surfaces: [{ surface_id: 'S1', vertex_z_mm: '0', radius_mm: '12', clear_radius_mm: '6' }], media: [] } }],
+      observations: [{ observation_id: 'sensor', pose: { position_mm: [0, 0, 12], quaternion_wxyz: [1, 0, 0, 0] }, aperture: { shape: 'rectangle', half_width_mm: 4.8, half_height_mm: 3.6 } }],
+    }
+
+    let turn = 0
+    const mockFetch = async () => {
+      turn++
+      if (turn === 1) {
+        const argsStr = JSON.stringify({
+          summary: '2.6mm 1/1.3" 200° Fisheye Design',
+          projectJson: fisheyeDoc,
+          suggestedFilename: 'fisheye-2p6mm.json',
+        })
+        return sseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_apply_1', type: 'function', function: { name: 'apply_native_project_design', arguments: argsStr } }] }, finish_reason: 'tool_calls' }] })}`,
+          'data: [DONE]',
+        ])
+      }
+      if (turn === 2) {
+        return sseResponse([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sim_fish","type":"function","function":{"name":"run_simulation","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}',
+          'data: [DONE]',
+        ])
+      }
+      if (turn === 3) {
+        const argsStr = JSON.stringify({ taskId, kind: 'describe' })
+        return sseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_ana_fish', type: 'function', function: { name: 'analyze_simulation', arguments: argsStr } }] }, finish_reason: 'tool_calls' }] })}`,
+          'data: [DONE]',
+        ])
+      }
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"已完成 2.6mm 1/1.3 靶面鱼眼镜头设计并同步至左侧设计页面、光路与分析面板。"},"finish_reason":"stop"}]}',
+        'data: [DONE]',
+      ])
+    }
+
+    let busy = false
+    const service = new AgentService({
+      workspace: mockWorkspace,
+      operations: mockOperations,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: xorCipher,
+      fetchImpl: mockFetch,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => { if (busy) return false; busy = true; return true },
+      releaseBusy: () => { busy = false },
+      emitPacket: p => streamPackets.push(p),
+      emitProjectChanged: r => changedEvents.push(r),
+      emitProgress: () => {},
+      promptNewProjectPath: async () => newProjectPath,
+    })
+    await service.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    // Start from blank workbench (!projectStore.loaded)
+    expect(projectStore.loaded).toBe(false)
+    const awaitingView = (await service.handle({
+      kind: 'send',
+      message: '设计一枚1/1.3靶面，焦距是2.6mm的鱼眼镜头，fov在195°-210°之间',
+    })) as AgentSessionView
+
+    expect(awaitingView.scopeMode).toBe('workbench')
+    expect(awaitingView.state).toBe('awaiting_approval')
+    expect(awaitingView.pendingApproval?.toolName).toBe('apply_native_project_design')
+    expect(awaitingView.pendingApproval?.proposal?.kind).toBe('apply_design')
+
+    // Approve -> saves & loads fisheye-2p6mm.json, runs simulation, runs describe analysis, and migrates history to project sidecar!
+    const doneView = (await service.handle({
+      kind: 'resolveApproval',
+      toolCallId: 'call_apply_1',
+      decision: 'allow',
+    })) as AgentSessionView
+
+    expect(projectStore.loaded).toBe(true)
+    expect(projectStore.snapshot().name).toBe('fisheye-2p6mm.json')
+    expect(changedEvents).toHaveLength(1)
+    expect(changedEvents[0].action).toBe('opened')
+    expect(streamPackets.some(p => p.kind === 'calculation_completed')).toBe(true)
+    expect(streamPackets.some(p => p.kind === 'analysis_completed')).toBe(true)
+
+    // Session automatically migrated from workbench to project sidecar without losing chat messages!
+    expect(doneView.scopeMode).toBe('project')
+    expect(doneView.projectName).toBe('fisheye-2p6mm.json')
+    expect(doneView.state).toBe('settled')
+    expect(doneView.items.some(i => i.kind === 'user' && i.content.includes('2.6mm的鱼眼镜头'))).toBe(true)
+    expect(doneView.items.some(i => i.kind === 'assistant' && i.content.includes('同步至左侧设计页面'))).toBe(true)
+    service.dispose()
+  })
+
+  const runtimePython = existsSync(resolve('.runtime/venv/Scripts/python.exe'))
+    ? process.cwd()
+    : existsSync(resolve('../../.runtime/venv/Scripts/python.exe'))
+      ? resolve('../..')
+      : null
+
+  it.skipIf(!runtimePython)('materializes scaled fisheye library lens & ZMX prescription via real os-optics Engine and synchronizes simulation + analysis', async () => {
+    const dir = await makeTempDir()
+    const engine = new Engine(process.execPath, process.cwd(), true, runtimePython!)
+    const store = new ProjectStore()
+    const workspace = new Workspace(store, engine)
+    const operations = new OperationHistory(store, engine)
+    const interop = new Interop(engine)
+    const mutated: any[] = []
+    const calculations: any[] = []
+    const analyses: any[] = []
+
+    const fishDest = join(dir, 'fisheye-library-2p6mm.json')
+    const tools = createOpticalTools({
+      workspace,
+      operations,
+      interop,
+      optimization: {} as any,
+      getBinding: () => undefined,
+      onProgress: () => {},
+      onProjectMutated: r => mutated.push(r),
+      onCalculationCompleted: r => calculations.push(r),
+      onAnalysisCompleted: a => analyses.push(a),
+      promptNewProjectPath: async () => fishDest,
+    })
+
+    const loadResTool = tools.find(t => t.name === 'load_library_resource_to_workspace')!
+    const applyDesignTool = tools.find(t => t.name === 'apply_native_project_design')!
+    const runSimTool = tools.find(t => t.name === 'run_simulation')!
+    const analyzeTool = tools.find(t => t.name === 'analyze_simulation')!
+
+    // 1. Materialize real circular fisheye lens-00219ae7141e (8.15 mm) scaled to 2.6 mm for 1/1.3" sensor (9.6x7.2 mm)
+    const loaded = await loadResTool.execute({
+      kind: 'lens',
+      id: 'lens-00219ae7141e',
+      scaleFactor: 2.6 / 8.15,
+      observationHalfWidthMm: 4.8,
+      observationHalfHeightMm: 3.6,
+      suggestedFilename: 'fisheye-library-2p6mm.json',
+    })
+    expect(loaded.result.success).toBe(true)
+    expect(store.loaded).toBe(true)
+    expect(store.snapshot().name).toBe('fisheye-library-2p6mm.json')
+    expect(mutated).toHaveLength(1)
+    expect(mutated[0].action).toBe('opened')
+    // Verify attribution notices sidecar was written and passes hash validation
+    expect(await readNotices(fishDest)).toBeDefined()
+
+    // 2. Run real os-optics ray-trace simulation & describe analysis on the materialized 2.6mm fisheye
+    const sim = await runSimTool.execute({})
+    expect(sim.result.success).toBe(true)
+    expect(calculations).toHaveLength(1)
+    const simTaskId = String((sim.result.data as any).taskId)
+
+    const desc = await analyzeTool.execute({ taskId: simTaskId, kind: 'describe' })
+    expect(desc.result.success).toBe(true)
+    expect(analyses).toHaveLength(1)
+    expect(analyses[0].analysisId).toBe((desc.result.data as any).analysisId)
+
+    // 3. Invalid ZMX prescription is refused cleanly without corrupting the loaded fisheye project
+    const beforeBytes = store.bytes()
+    const badZmx = await applyDesignTool.execute({
+      zmxPrescription: [
+        'VERS 140124 258 36214',
+        'MODE SEQ',
+        'UNIT MM X W X CM MR CPMM',
+        'ENPD 1.3',
+        'FTYP 0 0 1 1 0 0 0',
+        'XFLN 0',
+        'YFLN 0',
+        'FWGN 1',
+        'WAVM 1 0.5875618 1',
+        'PWAV 1',
+        'SURF 0',
+        '  TYPE STANDARD',
+        '  CURV 0.0',
+        '  DISZ INFINITY',
+        'SURF 1',
+        '  STOP',
+        '  TYPE STANDARD',
+        '  CURV 0.5', // radius 2.0 mm < DIAM 5.0 mm -> SURFACE_INVALID!
+        '  DISZ 2.0',
+        '  GLAS ___BLANK 1 0 1.5168 64.17 0 0 0 0 0 0',
+        '  DIAM 5.0',
+        'SURF 2',
+        '  TYPE STANDARD',
+        '  CURV 0.0',
+        '  DISZ 5.0',
+        '  DIAM 5.0',
+        'SURF 3',
+        '  TYPE STANDARD',
+        '  CURV 0.0',
+        '  DISZ 0.0',
+        '  DIAM 5.0',
+      ].join('\n'),
+    })
+    expect(badZmx.result.success).toBe(false)
+    expect(badZmx.result.message).toContain('PRESCRIPTION_IMPORT_INVALID')
+    expect(badZmx.result.message).toContain('SURFACE_INVALID')
+    expect(store.bytes().equals(beforeBytes)).toBe(true)
+
+    // 4. Valid ZMX sequential prescription compiles to opensci.project 2.0, updates active project with Undo backup!
+    const validZmx = await applyDesignTool.execute({
+      summary: 'Compile custom 2-group wide-angle ZMX into active project',
+      zmxPrescription: [
+        'VERS 140124 258 36214',
+        'MODE SEQ',
+        'UNIT MM X W X CM MR CPMM',
+        'ENPD 1.3',
+        'FTYP 0 0 3 3 0 0 0',
+        'XFLN 0 0 0',
+        'YFLN 0 30 60',
+        'FWGN 1 1 1',
+        'WAVM 1 0.4861327 1',
+        'WAVM 2 0.5875618 1',
+        'WAVM 3 0.6562725 1',
+        'PWAV 2',
+        'SURF 0',
+        '  TYPE STANDARD',
+        '  CURV 0.0',
+        '  DISZ INFINITY',
+        'SURF 1',
+        '  TYPE STANDARD',
+        '  CURV 0.08',
+        '  DISZ 1.2',
+        '  GLAS ___BLANK 1 0 1.8042 46.5 0 0 0 0 0 0',
+        '  DIAM 6.0',
+        'SURF 2',
+        '  TYPE STANDARD',
+        '  CURV 0.20',
+        '  DISZ 2.5',
+        '  DIAM 3.5',
+        'SURF 3',
+        '  STOP',
+        '  TYPE STANDARD',
+        '  CURV 0.0',
+        '  DISZ 1.0',
+        '  DIAM 1.2',
+        'SURF 4',
+        '  TYPE STANDARD',
+        '  CURV 0.18',
+        '  DISZ 1.8',
+        '  GLAS ___BLANK 1 0 1.6511 55.9 0 0 0 0 0 0',
+        '  DIAM 2.5',
+        'SURF 5',
+        '  TYPE STANDARD',
+        '  CURV -0.22',
+        '  DISZ 3.2',
+        '  DIAM 2.8',
+        'SURF 6',
+        '  TYPE STANDARD',
+        '  CURV 0.0',
+        '  DISZ 0.0',
+        '  DIAM 4.8',
+      ].join('\n'),
+      observationHalfWidthMm: 4.8,
+      observationHalfHeightMm: 3.6,
+    })
+    expect(validZmx.result.success).toBe(true)
+    expect(store.snapshot().canUndo).toBe(true)
+    expect(mutated).toHaveLength(2)
+    expect(mutated[1].action).toBe('saved')
+    expect(JSON.parse(store.snapshot().text).observations[0].aperture).toEqual({
+      shape: 'rectangle',
+      half_width_mm: 4.8,
+      half_height_mm: 3.6,
+    })
   })
 })

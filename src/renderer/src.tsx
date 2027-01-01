@@ -53,6 +53,7 @@ export function WorkspaceApp() {
   const [logs, setLogs] = useState<string[]>([])
   const [environment, setEnvironment] = useState<unknown>(null)
   const [result, setResult] = useState<any>(null)
+  const [externalAnalysis, setExternalAnalysis] = useState<any>(null)
   const [panels] = useState(false)
   const [resources, setResources] = useState<any[]>([])
 
@@ -92,8 +93,16 @@ export function WorkspaceApp() {
   function receive(response: ProjectResult) {
     if (response.status === 'ok') {
       if (response.action === 'opened' || tab !== 'workspace') setWorkspaceTab('components')
+      let nextDoc: any = null
+      try { nextDoc = JSON.parse(response.project.text) } catch { nextDoc = null }
+      if (selected && !['components', 'optical_models', 'observations', 'configurations'].includes(selected)) {
+        const stillExists = nextDoc?.components?.some((c: any) => c.instance_id === selected) ||
+          nextDoc?.observations?.some((o: any) => o.observation_id === selected)
+        if (!stillExists) setSelected('')
+      }
       setProject(response.project)
       setResult(null)
+      setExternalAnalysis(null)
       setWizardOpen(false)
       setWizardError(null)
       setWizardRuntimeMissing(false)
@@ -439,7 +448,7 @@ export function WorkspaceApp() {
                   <OpticalLayout report={result} onSelect={setSelected} />
                 </section>
                 <section id="workspace-panel-analysis" role="tabpanel" aria-labelledby="workspace-tab-analysis" className="analysis-area workspace-tab-panel" hidden={workspaceTab !== 'analysis'}>
-                  <ScienceAnalysis projectKey={project?.sessionId} report={result} bridge={bridge} busy={busy} onBusy={setBusy} onLog={log} />
+                  <ScienceAnalysis projectKey={project?.sessionId} report={result} externalAnalysis={externalAnalysis} bridge={bridge} busy={busy} onBusy={setBusy} onLog={log} />
                 </section>
               </>
             )}
@@ -533,7 +542,20 @@ export function WorkspaceApp() {
               }}
               onCalculationReport={report => {
                 setResult(report)
+                setExternalAnalysis(null)
+                setTab('workspace')
+                const r = report as any
+                if (r?.science?.['optical_scene.json'] || r?.configurationScience) {
+                  setWorkspaceTab('opticalPath')
+                }
                 log(t('app.calculated'))
+              }}
+              onAnalysisReport={analysisReport => {
+                setExternalAnalysis(analysisReport)
+                setTab('workspace')
+                setWorkspaceTab('analysis')
+                const a = analysisReport as any
+                if (a?.taskId) log(t('science.returned', { taskId: String(a.taskId) }))
               }}
               onLog={log}
             />

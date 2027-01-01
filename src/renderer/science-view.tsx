@@ -1,6 +1,6 @@
 import { useI18n } from './i18n'
 import { record, validScene, validRayResult, vector } from '../shared/science-shapes'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { historyReader } from './science-history'
 import { SensorEditor, SensorResult, defaultSensor } from './sensor-view'
 import type { ProjectBridge } from '../shared/contracts'
@@ -214,11 +214,23 @@ export function RayPlot({data,wave=false}:{data:Data;wave?:boolean}) {
   const extent=Math.max(...valid.flatMap((r:Data)=>[Math.abs(r[xkey]),Math.abs(r[ykey])]),1e-12), size=100/extent
   return <><svg className="ray-plot" viewBox="0 0 320 270" aria-label={wave?t('science.waveAria'):t('science.rayAria')}><path d="M30 130H290M160 20V240" stroke="currentColor" opacity=".3"/>{valid.map((r:Data,i:number)=><g key={i}><circle cx={160+r[xkey]*size} cy={130-r[ykey]*size} r={wave?4:2.5} fill={wave?(r.opd_waves>=0?'var(--plot-positive)':'var(--plot-negative)'):'var(--plot-positive)'}><title>{t('science.rayPoint', { xkey, x: r[xkey], ykey, y: r[ykey], opd: r.opd_waves ?? t('common.unavailable') })}</title></circle>{wave&&<text x={160+r[xkey]*size+4} y={130-r[ykey]*size} fontSize="7">{Number.isFinite(r.opd_waves)?r.opd_waves.toPrecision(2):'?'}</text>}</g>)}<text x="10" y="262">{wave?t('science.pupilLabel'):t('science.crossingsLabel')}</text></svg><p>{t('science.sampleCount', { shown: valid.length, total: data.total ?? data.ray_count ?? rows.length })} {wave?t('science.waveMetrics', { rms: data.rms_waves ?? t('common.unknown'), pv: data.pv_waves ?? t('common.unknown') }):''}</p></>
 }
-export function ScienceAnalysis({projectKey,report,bridge,busy,onBusy,onLog}:{projectKey?:string;report:Data|null;bridge?:ProjectBridge;busy:boolean;onBusy:(v:boolean)=>void;onLog:(v:string)=>void}) {
+export function ScienceAnalysis({projectKey,report,externalAnalysis,bridge,busy,onBusy,onLog}:{projectKey?:string;report:Data|null;externalAnalysis?:Data|null;bridge?:ProjectBridge;busy:boolean;onBusy:(v:boolean)=>void;onLog:(v:string)=>void}) {
  const { t } = useI18n()
 
  const [kind,setKind]=useState('describe'),[monitor,setMonitor]=useState(''),[path,setPath]=useState(''),[crossing,setCrossing]=useState(0),[analysis,setAnalysis]=useState<Data|null>(null),[pinState,setPinState]=useState<{key?:string;values:Data[]}>({values:[]}),[view,setView]=useState('overview')
  const [sensor,setSensor]=useState(defaultSensor),[stop,setStop]=useState(''),[runConfig,setRunConfig]=useState('')
+ useEffect(()=>{
+   if(!externalAnalysis||!externalAnalysis.analysisId)return
+   const req=externalAnalysis.request
+   if(typeof req?.kind==='string')setKind(req.kind)
+   if(typeof req?.configuration==='string')setRunConfig(req.configuration)
+   if(typeof req?.monitor==='string')setMonitor(req.monitor)
+   if(typeof req?.path==='string')setPath(req.path)
+   if(typeof req?.crossing==='number'&&Number.isInteger(req.crossing))setCrossing(req.crossing)
+   if(req?.sensor&&typeof req.sensor==='object')setSensor(req.sensor)
+   setAnalysis(externalAnalysis)
+   setView('query')
+ },[externalAnalysis])
  const runConfigs:string[]=Array.isArray(report?.runConfigurations)?report.runConfigurations:[]
  const selectedRunConfig=runConfigs.includes(runConfig)?runConfig:(report?.activeConfiguration??runConfigs[0]??'')
  const activeScience=(selectedRunConfig&&report?.configurationScience?.[selectedRunConfig])||report?.science

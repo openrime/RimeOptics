@@ -443,6 +443,7 @@ export interface ManagedAgentWorkspaceStores {
   readonly scopeMode: 'workbench' | 'project'
   readonly scopeId: string | null
   readonly projectName: string | null
+  readonly projectPath: string | null
   readonly sessionStore: AgentSessionStore
   readonly artifactStore: AgentArtifactStore
   readonly ledger: RuntimeLedger
@@ -505,6 +506,7 @@ export async function openProjectAgentStores(
     scopeMode: 'project',
     scopeId: index.scopeId,
     projectName,
+    projectPath: resolve(projectPath),
     sessionStore,
     artifactStore,
     ledger,
@@ -563,6 +565,7 @@ export function createInMemoryWorkbenchStores(): ManagedAgentWorkspaceStores {
     scopeMode: 'workbench',
     scopeId: null,
     projectName: null,
+    projectPath: null,
     sessionStore: wrappedSessionStore,
     artifactStore,
     ledger,
