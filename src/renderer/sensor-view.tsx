@@ -10,6 +10,7 @@ import {
 } from '../shared/sensor'
 import type { SensorRequest } from '../main/science'
 import { OpticalAnalysisIcon, type SensorChartFocus } from './optical-icons'
+import { JsonFold } from './json-fold'
 
 export const defaultSensor: SensorRequest = {
   spectrum: [{ wavelength_nm: 486.13, weight: .25 }, { wavelength_nm: 587.56, weight: .5 }, { wavelength_nm: 656.27, weight: .25 }],
@@ -385,7 +386,11 @@ export function SensorResult({ data, focus = 'all', onFocusChange }: { data: Nat
                 <td style={{ color: colors[i % 4] }}>{s.label}</td>
                 <td>{p.x}</td>
                 <td>{quantityText(p.quantity)}</td>
-                <td>{JSON.stringify(p.quantity?.numerical)}</td>
+                <td>
+                  {p.quantity?.numerical !== undefined ? (
+                    <JsonFold compact label={t('json.numericalReadings')} value={p.quantity.numerical} />
+                  ) : '—'}
+                </td>
               </tr>
             )))}
           </tbody>

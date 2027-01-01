@@ -9,6 +9,7 @@ import {
 import type { AgentWorkbenchContext, PinnedResourceRef } from '../shared/agent-context'
 import type { ProjectBridge } from '../shared/contracts'
 import { useI18n } from './i18n'
+import { JsonFold, RichTextWithJsonFold, isCollapsibleJsonString } from './json-fold'
 
 export interface AgentLiveDockState {
   view: AgentSessionView | null
@@ -433,7 +434,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
             <button type="button" disabled={busy || isRunning} onClick={onMatchBrief}>{t('agent.matchBrief')}</button>
             <button type="button" onClick={onCopyPrompt}>{t('agent.copyBrief')}</button>
           </div>
-          <pre className="agent-prompt-preview">{agentPromptText}</pre>
+          <div className="agent-prompt-preview"><RichTextWithJsonFold text={agentPromptText} /></div>
         </div>
       </details>
 
@@ -460,7 +461,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
               return (
                 <article key={item.id} className="agent-msg agent-msg-user">
                   <header>{t('agent.roleUser')}</header>
-                  <div className="agent-msg-body">{item.content}</div>
+                  <div className="agent-msg-body"><RichTextWithJsonFold text={item.content} /></div>
                 </article>
               )
             }
@@ -468,14 +469,18 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
               return (
                 <article key={item.id} className="agent-msg agent-msg-assistant">
                   <header>{t('agent.roleAssistant')}</header>
-                  {item.content && <div className="agent-msg-body">{item.content}</div>}
+                  {item.content && <div className="agent-msg-body"><RichTextWithJsonFold text={item.content} /></div>}
                   {item.toolCalls && item.toolCalls.length > 0 && (
                     <div className="agent-tool-chips">
                       {item.toolCalls.map(tc => (
-                        <details key={tc.id} className="agent-tool-chip">
-                          <summary>⚙ {tc.name}</summary>
-                          <pre>{tc.arguments}</pre>
-                        </details>
+                        <JsonFold
+                          key={tc.id}
+                          compact
+                          className="agent-tool-chip"
+                          label={`⚙ ${tc.name}`}
+                          rawText={tc.arguments}
+                          prettifyRaw
+                        />
                       ))}
                     </div>
                   )}
@@ -488,13 +493,13 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
                   <summary>
                     <span>{item.success ? '✓' : '✕'} {item.toolName}</span>
                   </summary>
-                  <p>{item.message}</p>
+                  <div className="agent-tool-result-body"><RichTextWithJsonFold text={item.message} /></div>
                 </details>
               )
             }
             return (
               <div key={item.id} className={`agent-note agent-note-${item.tone}`}>
-                {item.text}
+                <RichTextWithJsonFold text={item.text} />
               </div>
             )
           })
@@ -504,7 +509,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
           <article className="agent-msg agent-msg-assistant streaming">
             <header>{t('agent.roleAssistant')}</header>
             {streamingText ? (
-              <div className="agent-msg-body">{streamingText}</div>
+              <div className="agent-msg-body"><RichTextWithJsonFold text={streamingText} isStreaming /></div>
             ) : (
               <div className="agent-thinking">{t('agent.thinking')}</div>
             )}
@@ -562,8 +567,20 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
                   {view.pendingApproval.proposal.fields.map((f, idx) => (
                     <tr key={idx}>
                       <td>{f.label}</td>
-                      <td><code>{f.before}</code></td>
-                      <td><code>{f.after}</code></td>
+                      <td>
+                        {isCollapsibleJsonString(f.before, 32) ? (
+                          <JsonFold compact label={t('json.blockLabel')} rawText={f.before} prettifyRaw />
+                        ) : (
+                          <code>{f.before}</code>
+                        )}
+                      </td>
+                      <td>
+                        {isCollapsibleJsonString(f.after, 32) ? (
+                          <JsonFold compact label={t('json.blockLabel')} rawText={f.after} prettifyRaw />
+                        ) : (
+                          <code>{f.after}</code>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -573,10 +590,14 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
               <p className="agent-approval-warn">{view.pendingApproval.proposal.warning}</p>
             )}
             {view.pendingApproval.proposal?.auditDetails && (
-              <details className="agent-audit-details">
-                <summary>{t('agent.approvalAuditToggle')}</summary>
-                <pre>{view.pendingApproval.proposal.auditDetails}</pre>
-              </details>
+              <JsonFold
+                compact
+                className="agent-audit-details"
+                label={t('agent.approvalAuditToggle')}
+                rawText={view.pendingApproval.proposal.auditDetails}
+                verbatim
+                resetKey={view.pendingApproval.toolCallId}
+              />
             )}
             {view.staleBindingConflict && (
               <p className="agent-approval-warn">{t('agent.approvalStale')}</p>

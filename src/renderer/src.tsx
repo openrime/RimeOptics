@@ -14,6 +14,7 @@ import { OpticalLayout, ScienceAnalysis } from './science-view'
 import { projectPoses } from './pose-projection'
 import { ModelEditor } from './model-editor'
 import { OptimizationPanel } from './optimization-panel'
+import { JsonFold, RichTextWithJsonFold } from './json-fold'
 import type { ModelEdit } from '../shared/model-editor'
 import {
   DEFAULT_DESIGN_BRIEF,
@@ -516,7 +517,17 @@ export function WorkspaceApp() {
             ) : tab === 'source' ? (
               <>
                 <p className="source-note">{t('source.help')}</p>
-                <pre tabIndex={0}>{project?.text ?? t('source.noProject')}</pre>
+                {project ? (
+                  <JsonFold
+                    label={t('json.sourceDocument', { name: project.name })}
+                    rawText={project.text}
+                    verbatim
+                    preTabIndex={0}
+                    resetKey={project.sessionId}
+                  />
+                ) : (
+                  <p className="source-note">{t('source.noProject')}</p>
+                )}
               </>
             ) : tab === 'environment' ? (
               <section className="runtime">
@@ -525,7 +536,11 @@ export function WorkspaceApp() {
                 <p>{t('environment.catalogHelp')}</p>
                 <button disabled={busy} onClick={() => void request('environment')}>{t('environment.check')}</button>{' '}
                 <button disabled={busy} onClick={() => void request('setup')}>{t('environment.setup')}</button>
-                <pre>{environment ? JSON.stringify(environment, null, 2) : t('environment.unchecked')}</pre>
+                {environment ? (
+                  <JsonFold label={t('json.environmentReport')} value={environment} />
+                ) : (
+                  <p className="source-note">{t('environment.unchecked')}</p>
+                )}
               </section>
             ) : (
               <>
@@ -679,7 +694,7 @@ export function WorkspaceApp() {
             <span className="log-summary">{busy ? t('status.running') : notice ?? t('workspace.start')} <span>⌃</span></span>
           </summary>
           <div className="log-entries" tabIndex={0}>
-            {logs.length ? logs.map((line, index) => <div className="log-entry" key={index}><p>{line}</p></div>) : <div className="log-empty">{t('tasks.emptyLog')}</div>}
+            {logs.length ? logs.map((line, index) => <div className="log-entry" key={index}><p><RichTextWithJsonFold text={line} /></p></div>) : <div className="log-empty">{t('tasks.emptyLog')}</div>}
             <button onClick={() => setTab('tasks')}>{t('tasks.open')}</button>
           </div>
         </details>
@@ -744,7 +759,7 @@ function TasksPanel({ bridge, onLog }: { bridge?: ProjectBridge; onLog: (text: s
   const [rows, setRows] = useState<import('../shared/tasks').TaskRecord[]>([]), [selected, setSelected] = useState<import('../shared/tasks').TaskRecord | null>(null)
   const reload = async () => { const r = await bridge?.taskList(); if (r?.status === 'ok') setRows(r.value); else if (r?.status === 'error') onLog(r.message) }
   useEffect(() => { void reload(); const timer = setInterval(() => void reload(), 1000); return () => clearInterval(timer) }, [bridge])
-  return <section className="runtime"><h1>{t('tasks.title')} </h1><button onClick={() => void reload()}>{t('tasks.reload')} </button><p>{t('tasks.help')} </p>{rows.map(r => <article key={r.id} style={{ borderBottom: '1px solid var(--line)', padding: '12px' }}><strong>{r.type} · {statusLabel(r.status)}</strong><small style={{ display: 'block' }}>{r.id} · {r.createdAt}</small><button onClick={async () => { const x = await bridge?.taskGet(r.id); if (x?.status === 'ok') setSelected(x.value); else if (x?.status === 'error') onLog(x.message) }}>{t('tasks.details')} </button>{(r as any).cancellable && <button onClick={async () => { const x = await bridge?.taskControl(r.id); if (x?.status === 'error') onLog(x.message); else onLog(t('tasks.cancelling')) }}>{t('tasks.cancel')} </button>}<button onClick={async () => { const x = await bridge?.taskExport(r.id); if (x?.status === 'error') onLog(x.message); else onLog(t('tasks.exported')) }}>{t('tasks.export')} </button></article>)}{selected && <><h2>{t('tasks.detailTitle')} </h2><p>{t('tasks.identity', { type: selected.type, status: statusLabel(selected.status), environment: selected.envId ?? t('common.unknown'), input: selected.projectHash ?? t('common.unknown') })}</p><h3>{t('tasks.argv')} </h3><pre>{JSON.stringify(selected.argv, null, 2)}</pre><h3>stdout / stderr</h3><pre>{(selected.logs ?? []).join('\n')}</pre><h3>{t('tasks.artifacts')} </h3><pre>{JSON.stringify(selected.artifacts, null, 2)}</pre><button onClick={() => setSelected(null)}>{t('tasks.close')} </button></>}</section>
+  return <section className="runtime"><h1>{t('tasks.title')} </h1><button onClick={() => void reload()}>{t('tasks.reload')} </button><p>{t('tasks.help')} </p>{rows.map(r => <article key={r.id} style={{ borderBottom: '1px solid var(--line)', padding: '12px' }}><strong>{r.type} · {statusLabel(r.status)}</strong><small style={{ display: 'block' }}>{r.id} · {r.createdAt}</small><button onClick={async () => { const x = await bridge?.taskGet(r.id); if (x?.status === 'ok') setSelected(x.value); else if (x?.status === 'error') onLog(x.message) }}>{t('tasks.details')} </button>{(r as any).cancellable && <button onClick={async () => { const x = await bridge?.taskControl(r.id); if (x?.status === 'error') onLog(x.message); else onLog(t('tasks.cancelling')) }}>{t('tasks.cancel')} </button>}<button onClick={async () => { const x = await bridge?.taskExport(r.id); if (x?.status === 'error') onLog(x.message); else onLog(t('tasks.exported')) }}>{t('tasks.export')} </button></article>)}{selected && <><h2>{t('tasks.detailTitle')} </h2><p>{t('tasks.identity', { type: selected.type, status: statusLabel(selected.status), environment: selected.envId ?? t('common.unknown'), input: selected.projectHash ?? t('common.unknown') })}</p><JsonFold label={t('tasks.argv')} value={selected.argv} resetKey={selected.id} /><JsonFold label={t('json.taskLogs')} rawText={(selected.logs ?? []).filter(Boolean).join('\n') || t('tasks.emptyLog')} verbatim resetKey={selected.id} /><JsonFold label={t('tasks.artifacts')} value={selected.artifacts} resetKey={selected.id} /><button onClick={() => setSelected(null)}>{t('tasks.close')} </button></>}</section>
 }
 
 function UpdatesPanel({ busy, onBusy, onLog, bridge }: { busy: boolean; onBusy: (value: boolean) => void; onLog: (text: string) => void; bridge?: ProjectBridge }) {
@@ -773,7 +788,7 @@ function UpdatesPanel({ busy, onBusy, onLog, bridge }: { busy: boolean; onBusy: 
   }
   const candidates = report?.candidates ?? []
   const selected = candidates.find((candidate: any) => candidate.envId === candidateId)
-  return <section className="runtime"><DesktopUpdateCard /><h1>{t('updates.title')} </h1><p>{t('updates.help')} </p><p>{t('updates.active')} <strong>{report?.active?.envId ?? t('updates.checkState')}</strong> · {report?.active?.root ?? ''}</p><p>{t('updates.components')} </p><div className="actions"><button disabled={busy} onClick={() => void call('updates')}>{t('updates.check')} </button><button disabled={busy} onClick={() => void call('prepareCandidate')}>{t('updates.prepare')} </button><button disabled={busy || !candidateId || selected?.state === 'validated'} onClick={() => void call('validateCandidate')}>{t('updates.validate')} </button><button disabled={busy || !candidateId || selected?.state !== 'validated' || !selected?.switchable} onClick={() => void call('activateCandidate')}>{t('updates.activate')} </button><button disabled={busy || !report?.rollback} onClick={() => void call('rollbackEnvironment')}>{t('updates.rollback')} </button></div><label>{t('updates.candidate')} <select aria-label={t('updates.candidate')} value={candidateId} disabled={busy} onChange={event => setCandidateId(event.target.value)}><option value="">{t('updates.choose')} </option>{candidates.map((candidate: any) => <option key={candidate.envId} value={candidate.envId}>{candidate.envId} · {candidateState(candidate.state)}{candidate.switchable ? t('updates.switchable') : ''}</option>)}</select></label><pre>{report ? JSON.stringify(report, null, 2) : t('updates.noCheck')}</pre></section>
+  return <section className="runtime"><DesktopUpdateCard /><h1>{t('updates.title')} </h1><p>{t('updates.help')} </p><p>{t('updates.active')} <strong>{report?.active?.envId ?? t('updates.checkState')}</strong> · {report?.active?.root ?? ''}</p><p>{t('updates.components')} </p><div className="actions"><button disabled={busy} onClick={() => void call('updates')}>{t('updates.check')} </button><button disabled={busy} onClick={() => void call('prepareCandidate')}>{t('updates.prepare')} </button><button disabled={busy || !candidateId || selected?.state === 'validated'} onClick={() => void call('validateCandidate')}>{t('updates.validate')} </button><button disabled={busy || !candidateId || selected?.state !== 'validated' || !selected?.switchable} onClick={() => void call('activateCandidate')}>{t('updates.activate')} </button><button disabled={busy || !report?.rollback} onClick={() => void call('rollbackEnvironment')}>{t('updates.rollback')} </button></div><label>{t('updates.candidate')} <select aria-label={t('updates.candidate')} value={candidateId} disabled={busy} onChange={event => setCandidateId(event.target.value)}><option value="">{t('updates.choose')} </option>{candidates.map((candidate: any) => <option key={candidate.envId} value={candidate.envId}>{candidate.envId} · {candidateState(candidate.state)}{candidate.switchable ? t('updates.switchable') : ''}</option>)}</select></label>{report ? <JsonFold label={t('json.updatesReport')} value={report} /> : <p className="source-note">{t('updates.noCheck')}</p>}</section>
 }
 
 function PoseTable({ text, busy, onEdit }: { text: string; busy: boolean; onEdit: (id: string, position: [number, number, number]) => Promise<void> }) {
