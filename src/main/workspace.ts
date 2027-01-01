@@ -4,11 +4,286 @@ import { readFile, writeFile, readdir, lstat, unlink, open } from 'node:fs/promi
 import { dirname, join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { createTaskDirectory, assertSafeTaskDirectory, assertSafeTaskWrite } from './task-path'
-import { readScientific, scientificJson, validateAnalysis, sensorSettings, validateAnalysisReport } from './science'
+import { readScientific, scientificJson, validateAnalysis, sensorSettings, chromaticSettings, validateAnalysisReport } from './science'
 import { Engine, runArgs, type CommandRecord } from './engine'
 import { ProjectStore, atomicWrite, inspectBytes } from './project-store'
 import { assertEquivalent, assertOnlyPoseChanged, poseOperation, validateEdit } from './native-edit'
 import { planModelEdit, assertPlannedResult, preserveNativeOmissions } from './model-editor'
+const CHROMATIC_ANALYSIS_PYTHON = `
+import json, math, sys
+import os_optics.results as ores
+from os_optics.local.json_api import call_method
+
+run_dir = sys.argv[1]
+req_path = sys.argv[2]
+with open(req_path, 'r', encoding='utf-8') as fh:
+    cfg = json.load(fh)
+
+rr = ores.load_run(run_dir, verify=True)
+doc = rr.project
+monitor = cfg['observation_id']
+ref_wl = float(cfg['reference_wavelength_nm'])
+user_wls = [float(w) for w in cfg['wavelengths_nm']]
+stop_id = cfg.get('stop_surface_id')
+fields = cfg['fields']
+
+wl_map = {round(w, 6): w for w in user_wls}
+ref_key = round(ref_wl, 6)
+if ref_key not in wl_map:
+    wl_map[ref_key] = ref_wl
+else:
+    ref_wl = wl_map[ref_key]
+eval_wls = [wl_map[k] for k in sorted(wl_map.keys())]
+
+mono = {}
+lateral_error = None
+for wl in [ref_wl] + [w for w in eval_wls if round(w, 6) != ref_key]:
+    sreq = {
+        'schema_version': '1.0',
+        'observation_id': monitor,
+        'spectrum': [{'wavelength_nm': wl, 'weight': 1.0}],
+        'reference_wavelength_nm': wl,
+        'fields': fields,
+        'frequencies_cyc_per_mm': [],
+        'mtf': False,
+        'relative_illumination': False,
+        'pupil_samples': [16],
+    }
+    if stop_id:
+        sreq['stop_surface_id'] = stop_id
+    try:
+        mono[round(wl, 6)] = rr.sensor_imaging(sreq)
+    except Exception as exc:
+        if lateral_error is None:
+            lateral_error = str(exc)
+
+ref_ans = mono.get(ref_key)
+train_components = []
+if isinstance(ref_ans, dict):
+    for surf in ((ref_ans.get('train') or {}).get('surfaces') or []):
+        if isinstance(surf, str) and '/' in surf:
+            cid = surf.split('/', 1)[0]
+            if cid not in train_components:
+                train_components.append(cid)
+if not train_components and isinstance(doc, dict):
+    for comp in (doc.get('components') or []):
+        if isinstance(comp, dict) and isinstance(comp.get('instance_id'), str) and (comp.get('optical_model_id') or comp.get('product')):
+            train_components.append(comp['instance_id'])
+
+sensor_origin = None
+sensor_normal = None
+if isinstance(ref_ans, dict) and isinstance(ref_ans.get('sensor'), dict):
+    so = ref_ans['sensor'].get('origin_mm')
+    sn = ref_ans['sensor'].get('normal')
+    if isinstance(so, list) and len(so) == 3:
+        sensor_origin = [float(x) for x in so]
+    if isinstance(sn, list) and len(sn) == 3:
+        sensor_normal = [float(x) for x in sn]
+
+lateral_fields = []
+max_disp = None
+if isinstance(ref_ans, dict) and isinstance((ref_ans.get('positions') or [None])[0], dict):
+    ref_pfields = ref_ans['positions'][0].get('fields') or []
+    for idx, fspec in enumerate(fields):
+        fid = str(fspec['field_id'])
+        ang = float(fspec['angle_deg'])
+        az = float(fspec['azimuth_deg'])
+        rf = ref_pfields[idx] if idx < len(ref_pfields) else {}
+        rcr = rf.get('chief_ray') if isinstance(rf, dict) else None
+        rhit_raw = rcr.get('value') if isinstance(rcr, dict) else None
+        rhit = [float(rhit_raw[0]), float(rhit_raw[1])] if isinstance(rhit_raw, list) and len(rhit_raw) == 2 else None
+        rheight = math.hypot(rhit[0], rhit[1]) if rhit is not None else None
+        if rhit is not None and rheight is not None and rheight > 1e-9:
+            eru, erv = rhit[0] / rheight, rhit[1] / rheight
+        else:
+            az_rad = math.radians(az)
+            eru, erv = math.cos(az_rad), math.sin(az_rad)
+        samples = []
+        for wl in eval_wls:
+            wkey = round(wl, 6)
+            wans = mono.get(wkey)
+            wpf = ((wans.get('positions') or [{}])[0].get('fields') or []) if isinstance(wans, dict) else []
+            wf = wpf[idx] if idx < len(wpf) else {}
+            wcr = wf.get('chief_ray') if isinstance(wf, dict) else None
+            whit_raw = wcr.get('value') if isinstance(wcr, dict) else None
+            whit = [float(whit_raw[0]), float(whit_raw[1])] if isinstance(whit_raw, list) and len(whit_raw) == 2 else None
+            status = str(wcr.get('status')) if isinstance(wcr, dict) and isinstance(wcr.get('status'), str) else ('MODELED' if whit is not None else 'UNAVAILABLE')
+            reason = str(wcr.get('reason')) if isinstance(wcr, dict) and isinstance(wcr.get('reason'), str) else None
+            inside = wcr.get('inside_sensor') if isinstance(wcr, dict) and isinstance(wcr.get('inside_sensor'), bool) else None
+            if whit is not None and rhit is not None:
+                if wkey == ref_key:
+                    du, dv = 0.0, 0.0
+                else:
+                    du, dv = whit[0] - rhit[0], whit[1] - rhit[1]
+                rad_shift = du * eru + dv * erv
+                mag = math.hypot(du, dv)
+                if max_disp is None or mag > max_disp:
+                    max_disp = mag
+                samples.append({
+                    'wavelength_nm': wl,
+                    'status': status,
+                    'hit_mm': whit,
+                    'delta_uv_mm': [du, dv],
+                    'radial_shift_mm': rad_shift,
+                    'lateral_magnitude_mm': mag,
+                    'inside_sensor': inside,
+                    'reason': reason,
+                })
+            else:
+                samples.append({
+                    'wavelength_nm': wl,
+                    'status': 'UNAVAILABLE',
+                    'hit_mm': whit,
+                    'delta_uv_mm': None,
+                    'radial_shift_mm': None,
+                    'lateral_magnitude_mm': None,
+                    'inside_sensor': inside,
+                    'reason': reason or lateral_error or 'CHIEF_RAY_UNAVAILABLE',
+                })
+        lateral_fields.append({
+            'field_id': fid,
+            'angle_deg': ang,
+            'azimuth_deg': az,
+            'reference_hit_mm': rhit,
+            'reference_height_mm': rheight,
+            'samples': samples,
+        })
+    lateral_doc = {
+        'status': 'MODELED' if max_disp is not None else 'UNAVAILABLE',
+        'basis': 'os-optics sensor_imaging geometric chief ray through aperture stop centre on observation plane relative to reference wavelength',
+        'unit': 'mm',
+        'reason': None if max_disp is not None else (lateral_error or 'NO_VALID_CHIEF_RAYS'),
+        'max_displacement_mm': max_disp,
+        'fields': lateral_fields,
+    }
+else:
+    lateral_doc = {
+        'status': 'UNAVAILABLE',
+        'basis': 'os-optics sensor_imaging geometric chief ray through aperture stop centre on observation plane relative to reference wavelength',
+        'unit': 'mm',
+        'reason': lateral_error or 'SENSOR_IMAGING_UNAVAILABLE',
+        'max_displacement_mm': None,
+        'fields': [],
+    }
+
+long_samples = []
+long_status = 'UNAVAILABLE'
+long_reason = None
+afocal = False
+ref_bfl = None
+ref_efl = None
+axial_span = None
+
+if train_components and isinstance(doc, dict):
+    def eval_parax(wl_nm, tol):
+        preq = {'components': train_components, 'wavelength_nm': wl_nm}
+        if tol is not None:
+            preq['coaxial_tolerance'] = tol
+        reply, _ = call_method('paraxial_analysis', {'document': doc, 'request': preq})
+        return reply
+
+    used_tol = None
+    pref = eval_parax(ref_wl, None)
+    if pref.get('ok') is False:
+        pref_relaxed = eval_parax(ref_wl, {'lateral_mm': 1.0, 'tilt_rad': 0.05})
+        if pref_relaxed.get('ok') is not False and isinstance(pref_relaxed.get('system'), dict):
+            pref = pref_relaxed
+            used_tol = {'lateral_mm': 1.0, 'tilt_rad': 0.05}
+
+    sys_ref = pref.get('system') if isinstance(pref, dict) else None
+    if pref.get('ok') is False or not isinstance(sys_ref, dict):
+        err = (pref.get('error') or {}) if isinstance(pref, dict) else {}
+        probs = err.get('problems') or []
+        long_reason = (probs[0].get('message') if probs and isinstance(probs[0], dict) else None) or err.get('code') or 'PARAXIAL_UNAVAILABLE'
+    elif sys_ref.get('afocal') is True or not isinstance(sys_ref.get('rear_focal_point_mm'), list):
+        afocal = bool(sys_ref.get('afocal'))
+        long_reason = 'AFOCAL_SYSTEM' if afocal else 'NO_FINITE_REAR_FOCUS'
+    else:
+        ref_rear = [float(x) for x in sys_ref['rear_focal_point_mm']]
+        ref_bfl = float(sys_ref['bfl_mm']) if isinstance(sys_ref.get('bfl_mm'), (int, float)) else None
+        ref_efl = float(sys_ref['efl_mm']) if isinstance(sys_ref.get('efl_mm'), (int, float)) else None
+        stretches = pref.get('axis_path') or []
+        raw_axis = (stretches[-1].get('direction') if stretches and isinstance(stretches[-1], dict) else None) or pref.get('optical_axis') or [0.0, 0.0, 1.0]
+        ax_norm = math.hypot(raw_axis[0], math.hypot(raw_axis[1], raw_axis[2])) or 1.0
+        out_axis = [float(raw_axis[0]) / ax_norm, float(raw_axis[1]) / ax_norm, float(raw_axis[2]) / ax_norm]
+        shifts = []
+        for wl in eval_wls:
+            wkey = round(wl, 6)
+            mans = mono.get(wkey)
+            sefl = float(mans['focal_length']['value']) if isinstance(mans, dict) and isinstance(mans.get('focal_length'), dict) and isinstance(mans['focal_length'].get('value'), (int, float)) else None
+            pw = pref if wkey == ref_key else eval_parax(wl, used_tol)
+            sw = pw.get('system') if isinstance(pw, dict) and pw.get('ok') is not False else None
+            if isinstance(sw, dict) and isinstance(sw.get('rear_focal_point_mm'), list) and len(sw['rear_focal_point_mm']) == 3:
+                rear = [float(x) for x in sw['rear_focal_point_mm']]
+                fshift = 0.0 if wkey == ref_key else sum((rear[k] - ref_rear[k]) * out_axis[k] for k in range(3))
+                sdefocus = sum((rear[k] - sensor_origin[k]) * sensor_normal[k] for k in range(3)) if sensor_origin and sensor_normal else None
+                shifts.append(fshift)
+                long_samples.append({
+                    'wavelength_nm': wl,
+                    'status': 'MODELED',
+                    'efl_mm': float(sw['efl_mm']) if isinstance(sw.get('efl_mm'), (int, float)) else None,
+                    'sensor_efl_mm': sefl,
+                    'bfl_mm': float(sw['bfl_mm']) if isinstance(sw.get('bfl_mm'), (int, float)) else None,
+                    'focus_shift_mm': fshift,
+                    'sensor_defocus_mm': sdefocus,
+                    'reason': None,
+                })
+            else:
+                long_samples.append({
+                    'wavelength_nm': wl,
+                    'status': 'UNAVAILABLE',
+                    'efl_mm': None,
+                    'sensor_efl_mm': sefl,
+                    'bfl_mm': None,
+                    'focus_shift_mm': None,
+                    'sensor_defocus_mm': None,
+                    'reason': 'WAVELENGTH_OUT_OF_BAND_OR_PARAXIAL_REFUSED',
+                })
+        if shifts:
+            long_status = 'MODELED'
+            axial_span = max(shifts) - min(shifts)
+else:
+    long_reason = 'NO_OPTICAL_TRAIN_COMPONENTS'
+
+if not long_samples:
+    for wl in eval_wls:
+        wkey = round(wl, 6)
+        mans = mono.get(wkey)
+        sefl = float(mans['focal_length']['value']) if isinstance(mans, dict) and isinstance(mans.get('focal_length'), dict) and isinstance(mans['focal_length'].get('value'), (int, float)) else None
+        long_samples.append({
+            'wavelength_nm': wl,
+            'status': 'UNAVAILABLE',
+            'efl_mm': None,
+            'sensor_efl_mm': sefl,
+            'bfl_mm': None,
+            'focus_shift_mm': None,
+            'sensor_defocus_mm': None,
+            'reason': long_reason,
+        })
+
+out_doc = {
+    'schema': 'rimeoptics.chromatic_aberration',
+    'schema_version': '1.0',
+    'observation_id': monitor,
+    'reference_wavelength_nm': ref_wl,
+    'wavelengths_nm': eval_wls,
+    'train_components': train_components,
+    'longitudinal': {
+        'status': long_status,
+        'basis': 'os-optics paraxial_analysis rear_focal_point_mm projected along outgoing optical axis relative to reference wavelength',
+        'unit': 'mm',
+        'reason': long_reason,
+        'afocal': afocal,
+        'reference_bfl_mm': ref_bfl,
+        'reference_efl_mm': ref_efl,
+        'axial_span_mm': axial_span,
+        'samples': long_samples,
+    },
+    'lateral': lateral_doc,
+}
+sys.stdout.write(json.dumps(out_doc))
+`
+
 export class Workspace {
   private runs = new Map<string, { directory: string; resources: string; inputSha256: string; envId: string; root: string; configurations?: Record<string, string> }>()
   constructor(readonly store: ProjectStore, readonly engine: Engine) {}
@@ -250,19 +525,31 @@ export class Workspace {
     }
     await assertSafeTaskDirectory(run.resources, targetDirectory)
     const directory = await createTaskDirectory(run.resources, randomUUID())
-    const args = ['results', request.kind, targetDirectory]
-    if (request.monitor && request.kind !== 'readings' && request.kind !== 'sensor-imaging') args.push('--monitor', request.monitor)
-    if (request.path) args.push('--path', request.path)
-    if (request.crossing !== undefined) args.push('--crossing-index', String(request.crossing))
-    if (request.kind === 'rays') args.push('--limit', '2000')
     let settings: unknown = request
-    if (request.kind === 'sensor-imaging' || request.kind === 'readings') {
+    let command: CommandRecord
+    if (request.kind === 'chromatic-aberration') {
       const file = join(directory, 'request.json')
-      settings = request.kind === 'readings' ? [{ reading_id: 'power', metric: 'power_W', observation_id: request.monitor }] : sensorSettings(request)
-      await assertSafeTaskWrite(run.resources, file); await writeFile(file, JSON.stringify(settings))
-      args.push(request.kind === 'readings' ? '--readings' : '--request', file)
+      settings = chromaticSettings(request)
+      await assertSafeTaskWrite(run.resources, file)
+      await writeFile(file, JSON.stringify(settings))
+      command = await this.engine.inEnvironment(
+        { envId: run.envId, root: run.root },
+        () => this.engine.pythonCommand(['-c', CHROMATIC_ANALYSIS_PYTHON, targetDirectory, file], run.resources, progress),
+      )
+    } else {
+      const args = ['results', request.kind, targetDirectory]
+      if (request.monitor && request.kind !== 'readings' && request.kind !== 'sensor-imaging') args.push('--monitor', request.monitor)
+      if (request.path) args.push('--path', request.path)
+      if (request.crossing !== undefined) args.push('--crossing-index', String(request.crossing))
+      if (request.kind === 'rays') args.push('--limit', '2000')
+      if (request.kind === 'sensor-imaging' || request.kind === 'readings') {
+        const file = join(directory, 'request.json')
+        settings = request.kind === 'readings' ? [{ reading_id: 'power', metric: 'power_W', observation_id: request.monitor }] : sensorSettings(request)
+        await assertSafeTaskWrite(run.resources, file); await writeFile(file, JSON.stringify(settings))
+        args.push(request.kind === 'readings' ? '--readings' : '--request', file)
+      }
+      command = await this.taskCommand({ environmentId: run.envId, environmentRoot: run.root }, args, run.resources, progress)
     }
-    const command = await this.taskCommand({ environmentId: run.envId, environmentRoot: run.root }, args, run.resources, progress)
     await assertSafeTaskWrite(run.resources, join(directory, 'commands.json'))
     await writeFile(join(directory, 'commands.json'), JSON.stringify([command], null, 2))
     let data: unknown = null, error: string | null = null

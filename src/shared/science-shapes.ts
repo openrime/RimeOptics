@@ -9,12 +9,48 @@ const quantity = (v: any): boolean => v === undefined || v === null || record(v)
   ['status','unit','cause','reason'].every(k => optional(v[k], text)) &&
   optional(v.numerical, x => record(x) && optional(x.converged, y => y === null || typeof y === 'boolean'))
 export function validSensorResult(v: any): boolean {
+  const vec2OrNull = (p: any) => p === null || vector(p, 2)
+  const distQuantity = (q: any) => quantity(q) && (q === undefined || q === null || (
+    optional(q.ideal_mm, vec2OrNull) &&
+    optional(q.displacement_mm, vec2OrNull) &&
+    optional(q.across, (n: any) => n === null || Number.isFinite(n)) &&
+    optional(q.magnitude, (n: any) => n === null || Number.isFinite(n))
+  ))
   return record(v) && optional(v.model, x => record(x) && optional(x.description, text)) &&
-    quantity(v.focal_length) && quantity(v.f_number) && optional(v.positions, x => list(x, p => record(p) &&
+    quantity(v.focal_length) && quantity(v.f_number) &&
+    optional(v.fields, x => list(x, f => record(f) && text(f.field_id) && optional(f.angle_deg, Number.isFinite) && optional(f.azimuth_deg, Number.isFinite))) &&
+    optional(v.positions, x => list(x, p => record(p) &&
       Number.isFinite(p.sensor_shift_mm) && optional(p.fields, x => list(x, f => record(f) && text(f.field_id) &&
-        quantity(f.relative_illumination) && optional(f.distortion, d => record(d) && quantity(d.measured_focal_length)) &&
+        optional(f.chief_ray, c => c === null || (record(c) && optional(c.status, text) && optional(c.value, vec2OrNull))) &&
+        quantity(f.relative_illumination) && optional(f.distortion, d => record(d) && distQuantity(d.measured_focal_length)) &&
         optional(f.mtf, x => list(x, m => record(m) && Number.isFinite(m.frequency_cyc_per_mm) &&
           m.frequency_cyc_per_mm >= 0 && quantity(m.meridional) && quantity(m.sagittal)))))))
+}
+export function validChromaticResult(v: any): boolean {
+  const numOrNull = (x: any) => x === null || Number.isFinite(x)
+  const textOrNull = (x: any) => x === null || typeof x === 'string'
+  const vec2OrNull = (x: any) => x === null || vector(x, 2)
+  const longSample = (s: any) => record(s) && Number.isFinite(s.wavelength_nm) && text(s.status) &&
+    ['efl_mm', 'sensor_efl_mm', 'bfl_mm', 'focus_shift_mm', 'sensor_defocus_mm'].every(k => optional(s[k], numOrNull)) &&
+    optional(s.reason, textOrNull)
+  const latSample = (s: any) => record(s) && Number.isFinite(s.wavelength_nm) && text(s.status) &&
+    optional(s.hit_mm, vec2OrNull) && optional(s.delta_uv_mm, vec2OrNull) &&
+    ['radial_shift_mm', 'lateral_magnitude_mm'].every(k => optional(s[k], numOrNull)) &&
+    optional(s.inside_sensor, b => b === null || typeof b === 'boolean') && optional(s.reason, textOrNull)
+  const latField = (f: any) => record(f) && text(f.field_id) && Number.isFinite(f.angle_deg) && Number.isFinite(f.azimuth_deg) &&
+    optional(f.reference_hit_mm, vec2OrNull) && optional(f.reference_height_mm, numOrNull) &&
+    list(f.samples, latSample)
+  return record(v) && v.schema === 'rimeoptics.chromatic_aberration' && v.schema_version === '1.0' &&
+    text(v.observation_id) && Number.isFinite(v.reference_wavelength_nm) &&
+    list(v.wavelengths_nm, Number.isFinite) && v.wavelengths_nm.length >= 1 &&
+    optional(v.train_components, x => list(x, text)) &&
+    record(v.longitudinal) && text(v.longitudinal.status) && optional(v.longitudinal.basis, text) && optional(v.longitudinal.unit, text) &&
+    optional(v.longitudinal.reason, textOrNull) && optional(v.longitudinal.afocal, b => typeof b === 'boolean') &&
+    ['reference_bfl_mm', 'reference_efl_mm', 'axial_span_mm'].every(k => optional(v.longitudinal[k], numOrNull)) &&
+    list(v.longitudinal.samples, longSample) &&
+    record(v.lateral) && text(v.lateral.status) && optional(v.lateral.basis, text) && optional(v.lateral.unit, text) &&
+    optional(v.lateral.reason, textOrNull) && optional(v.lateral.max_displacement_mm, numOrNull) &&
+    list(v.lateral.fields, latField)
 }
 export function validRayResult(v: any, wave = false): boolean {
   return record(v) && optional(v[wave ? 'rays' : 'rows'], x => list(x, r => record(r) &&
@@ -32,6 +68,12 @@ export function validScene(v: any): boolean {
 }
 export function assertPlotShape(kind: string, data: any) {
   if (data === null) return
-  if (kind === 'sensor-imaging' ? !validSensorResult(data) : ['rays','wavefront'].includes(kind) ? !validRayResult(data, kind === 'wavefront') : false)
-    throw new Error(`Malformed ${kind} scientific fields; plot unavailable.`)
+  const bad = kind === 'sensor-imaging'
+    ? !validSensorResult(data)
+    : kind === 'chromatic-aberration'
+      ? !validChromaticResult(data)
+      : ['rays', 'wavefront'].includes(kind)
+        ? !validRayResult(data, kind === 'wavefront')
+        : false
+  if (bad) throw new Error(`Malformed ${kind} scientific fields; plot unavailable.`)
 }

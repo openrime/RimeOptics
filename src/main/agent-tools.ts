@@ -1236,23 +1236,28 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const analyzeSimulationTool: DurableAgentTool = {
     name: 'analyze_simulation',
-    description: 'Run an explicit os-optics scientific analysis on a completed run taskId in this session: describe, power-budget, targets, readings, rays, wavefront, or sensor-imaging.',
+    description: 'Run an explicit os-optics scientific analysis on a completed run taskId in this session: describe, power-budget, targets, readings, rays, wavefront, sensor-imaging (MTF, Distortion & 2D Grid Distortion, Relative Illumination), or chromatic-aberration (Longitudinal CA & Lateral CA).',
     parameters: {
       type: 'object',
       properties: {
         taskId: { type: 'string', description: 'UUID of a run_simulation task executed in this session.' },
-        kind: { type: 'string', enum: ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging'] },
+        kind: { type: 'string', enum: ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration'] },
         configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration runs.' },
-        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging; optional for rays).' },
+        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging, chromatic-aberration; optional for rays).' },
         path: { type: 'string', description: 'Optical path ID from optical_scene (required for wavefront; optional for rays).' },
         crossing: { type: 'integer', description: 'Optional crossing index 0..100 for rays/wavefront.' },
-        wavelength: { type: 'number', description: 'Reference wavelength in nm for quick sensor-imaging (100..20000).' },
+        wavelength: { type: 'number', description: 'Reference wavelength in nm for quick sensor-imaging or chromatic-aberration (100..20000).' },
         angle: { type: 'number', description: 'Field angle in deg for quick sensor-imaging (0..30).' },
         frequency: { type: 'number', description: 'Spatial frequency in cyc/mm for quick sensor-imaging (0.01..1000).' },
         samples: { type: 'integer', description: 'Pupil sample count 16..65 for quick sensor-imaging.' },
+        stop: { type: 'string', description: 'Optional qualified aperture stop surface ID (component/surface) for sensor-imaging or chromatic-aberration.' },
         sensor: {
           type: 'object',
           description: 'Full multi-field/multi-wavelength sensor-imaging request: { spectrum, reference_wavelength_nm, fields, frequencies_cyc_per_mm, pupil_samples, convergence? }.',
+        },
+        chromatic: {
+          type: 'object',
+          description: 'Full chromatic-aberration request: { wavelengths_nm, reference_wavelength_nm, fields }.',
         },
       },
       required: ['taskId', 'kind'],

@@ -223,3 +223,25 @@ button.chip.chip-active{background:var(--accent-soft);border-color:var(--accent)
 .update-indicator{padding:2px 8px;font-size:10px;font-weight:600;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent);color:var(--accent);flex:none}
 .status-version-btn{padding:1px 5px;font-size:11px;color:inherit;background:transparent;border:1px solid transparent;border-radius:4px;flex:none}
 .status-version-btn:hover:not(:disabled){color:var(--text);background:var(--accent-soft);border-color:var(--line)}
+.analysis-icon-bar{display:flex;flex-wrap:wrap;gap:6px;padding:6px 8px;margin-bottom:4px;border:1px solid var(--line);border-radius:7px;background:var(--subtle)}
+.analysis-icon-btn{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;font-size:11px;font-weight:550;border-radius:5px;background:var(--panel);border:1px solid var(--line);color:var(--text)}
+.analysis-icon-btn[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:650}
+.optical-icon{flex:none;vertical-align:middle}
+.sensor-subtabs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.sensor-subtabs button{display:inline-flex;align-items:center;gap:5px}
+.sensor-subtabs button[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent);font-weight:600}
+.sensor-dual-charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px;margin:10px 0}
+.chart-block{border:1px solid var(--line);border-radius:6px;background:var(--subtle);padding:12px;margin:10px 0}
+.chart-block h3{margin:0 0 8px;font-size:12px}
+.chart-block .source-note{padding:0;margin:6px 0 0}
+.chart-header-inline{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+.chart-header-inline h3{margin:0}
+.mag-controls{display:inline-flex;gap:4px}
+.optics-chart-svg{width:100%;min-height:195px;color:var(--text)}
+.optics-chart-svg text{fill:currentColor;font-size:11px}
+.ca-metrics-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:10px 0}
+.ca-metric-card{border:1px solid var(--line);border-radius:6px;background:var(--subtle);padding:8px 10px;display:flex;flex-direction:column;gap:3px}
+.ca-metric-card span{font-size:10px;color:var(--muted)}
+.ca-metric-card strong{font-size:12px;overflow-wrap:anywhere}
+.chromatic-results .science-table{margin-top:12px}
+.chromatic-results .science-table caption{text-align:left;font-weight:600;padding:4px 0;font-size:12px}
