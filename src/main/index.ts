@@ -5,6 +5,7 @@ import { validateOptimizeRequest } from '../shared/optimization'
 import { Interop } from './interop'
 import { validateInterop } from '../shared/interop'
 import { AgentService } from './agent-service'
+import { createResilientElectronFetch } from './agent-backend'
 import { extractAgentErrorMessage, validateAgentRequest, type AgentStreamPacket } from '../shared/agent'
 import { DesktopUpdaterService, createElectronNetTransport, resolveReleaseAdvisoryConfig } from './desktop-updater'
 import { validateAppUpdateRequest, type AppUpdateEvent } from '../shared/release-advisory'
@@ -305,11 +306,28 @@ void app.whenReady().then(async () => {
     engineering,
     providerConfigPath: join(app.getPath('userData'), 'agent-providers.json'),
     cipher: {
-      isAvailable: () => safeStorage.isEncryptionAvailable(),
-      encrypt: plainText => safeStorage.encryptString(plainText).toString('base64'),
-      decrypt: cipherTextBase64 => safeStorage.decryptString(Buffer.from(cipherTextBase64, 'base64')),
+      isAvailable: () => typeof safeStorage.isAsyncEncryptionAvailable === 'function'
+        ? safeStorage.isAsyncEncryptionAvailable()
+        : safeStorage.isEncryptionAvailable(),
+      encrypt: async plainText => {
+        const buf = typeof safeStorage.encryptStringAsync === 'function'
+          ? await safeStorage.encryptStringAsync(plainText)
+          : safeStorage.encryptString(plainText)
+        return buf.toString('base64')
+      },
+      decrypt: async cipherTextBase64 => {
+        const buf = Buffer.from(cipherTextBase64, 'base64')
+        if (typeof safeStorage.decryptStringAsync === 'function') {
+          const decrypted = await safeStorage.decryptStringAsync(buf)
+          return decrypted.result
+        }
+        return safeStorage.decryptString(buf)
+      },
     },
-    fetchImpl: (input, init) => net.fetch(String(input), init),
+    fetchImpl: createResilientElectronFetch({
+      primaryFetch: (input, init) => net.fetch(String(input), init),
+      resolveProxy: url => session.defaultSession.resolveProxy(url),
+    }),
     getLocale: () => locale,
     acquireBusy: () => { if (busy) return false; busy = true; return true },
     releaseBusy: () => { busy = false },

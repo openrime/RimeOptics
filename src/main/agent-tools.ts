@@ -45,6 +45,7 @@ export interface OpticalToolHost {
   readonly engineering?: EngineeringSuiteService
   getBinding(): ExternalStateBinding | undefined
   getSignal?(): AbortSignal | undefined
+  isAutoApproveEnabled?(): boolean
   onRuntimePrepared?(): Promise<void> | void
   onProgress(text: string): void
   onProjectMutated(result: ProjectResult): void
@@ -114,6 +115,285 @@ function summarizeModelUsages(doc: any): Record<string, string[]> {
     }
   }
   return usages
+}
+
+const SCOPELESS_MODEL_EDIT_KINDS = new Set([
+  'componentPose',
+  'source',
+  'observation',
+  'aperture',
+  'lifecycle',
+  'catalog',
+])
+
+const MODEL_SCOPED_EDIT_KINDS = new Set(['surface', 'medium', 'asphere', 'surfaceStructure'])
+const METADATA_NOISE_KEYS = ['summary', 'reason', 'note', 'description', 'comment', 'explanation', 'rationale'] as const
+const KIND_ALIASES: Record<string, string> = {
+  component_pose: 'componentPose',
+  pose: 'componentPose',
+  surface_structure: 'surfaceStructure',
+  system_aperture: 'aperture',
+  aspheric: 'asphere',
+  aspheric_coefficients: 'asphere',
+  even_asphere: 'asphere',
+}
+const SURFACE_FIELD_ALIASES: Record<string, 'radius_mm' | 'vertex_z_mm' | 'clear_radius_mm' | 'conic'> = {
+  radius_mm: 'radius_mm',
+  radius: 'radius_mm',
+  vertex_z_mm: 'vertex_z_mm',
+  vertex_z: 'vertex_z_mm',
+  z_mm: 'vertex_z_mm',
+  clear_radius_mm: 'clear_radius_mm',
+  clear_radius: 'clear_radius_mm',
+  semi_diameter_mm: 'clear_radius_mm',
+  semi_diameter: 'clear_radius_mm',
+  conic: 'conic',
+  conic_constant: 'conic',
+  k: 'conic',
+}
+
+function mapKeyAlias(out: Record<string, unknown>, target: string, aliases: readonly string[]): void {
+  if (out[target] !== undefined) {
+    for (const alias of aliases) delete out[alias]
+    return
+  }
+  for (const alias of aliases) {
+    if (out[alias] !== undefined) {
+      out[target] = out[alias]
+      delete out[alias]
+      break
+    }
+  }
+}
+
+function extractSingleShorthandField(
+  out: Record<string, unknown>,
+  candidates: readonly string[],
+  mapFieldName?: (rawKey: string) => string,
+): void {
+  if (out.field !== undefined) return
+  const present = candidates.filter(k => out[k] !== undefined)
+  if (present.length !== 1) return
+  const key = present[0]!
+  out.field = mapFieldName ? mapFieldName(key) : key
+  if (out.value === undefined) out.value = out[key]
+  delete out[key]
+}
+
+export function normalizeAgentModelEdit(
+  rawArgs: Record<string, unknown> | null | undefined,
+  doc: any,
+): Record<string, unknown> {
+  let unwrapped: Record<string, unknown> | null = null
+  if (rawArgs?.edit && typeof rawArgs.edit === 'object' && !Array.isArray(rawArgs.edit)) {
+    unwrapped = rawArgs.edit as Record<string, unknown>
+  } else if (typeof rawArgs?.edit === 'string' && rawArgs.edit.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawArgs.edit)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        unwrapped = parsed as Record<string, unknown>
+      }
+    } catch {
+      unwrapped = null
+    }
+  } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    unwrapped = rawArgs
+  }
+  if (!unwrapped) return {}
+
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(unwrapped)) {
+    if (v === undefined || v === null) continue
+    if ((k === 'configurationId' || k === 'configuration_id') && typeof v === 'string' && v.trim() === '') continue
+    out[k] = v
+  }
+  for (const noiseKey of METADATA_NOISE_KEYS) {
+    delete out[noiseKey]
+  }
+
+  // Normalize common snake_case / synonym keys copied from opensci.project JSON
+  mapKeyAlias(out, 'configurationId', ['configuration_id'])
+  mapKeyAlias(out, 'instanceId', ['instance_id', 'component_id', 'componentId'])
+  mapKeyAlias(out, 'modelId', ['model_id', 'optical_model_id', 'opticalModelId'])
+  mapKeyAlias(out, 'surfaceId', ['surface_id'])
+  mapKeyAlias(out, 'observationId', ['observation_id'])
+  mapKeyAlias(out, 'materialId', ['material_id'])
+  mapKeyAlias(out, 'newId', ['new_id'])
+  mapKeyAlias(out, 'gap', ['gap_index', 'gapIndex', 'medium_index', 'mediumIndex'])
+
+  if (typeof out.kind === 'string') {
+    const trimmedKind = out.kind.trim()
+    out.kind = KIND_ALIASES[trimmedKind] ?? trimmedKind
+  }
+
+  // Upgrade surface edit targeting aspheric_coefficients into the dedicated `asphere` intent
+  if (out.kind === 'surface' && (out.field === 'aspheric_coefficients' || out.aspheric_coefficients !== undefined)) {
+    out.kind = 'asphere'
+    if (out.coefficients === undefined) {
+      out.coefficients = out.aspheric_coefficients ?? out.value
+    }
+    delete out.aspheric_coefficients
+    delete out.field
+    delete out.value
+  }
+
+  // Upgrade surface edit targeting medium/material/glass into the dedicated `medium` intent
+  const surfaceMediumField = typeof out.field === 'string' && ['medium', 'material', 'material_id', 'materialId', 'glass'].includes(out.field.trim())
+  if (out.kind === 'surface' && (surfaceMediumField || out.medium !== undefined || out.material !== undefined || out.glass !== undefined)) {
+    out.kind = 'medium'
+    if (out.materialId === undefined) {
+      const candidate = out.medium ?? out.material ?? out.glass ?? out.value
+      if (candidate !== undefined) out.materialId = candidate
+    }
+    delete out.medium
+    delete out.material
+    delete out.glass
+    delete out.field
+    delete out.value
+  }
+
+  const kind = typeof out.kind === 'string' ? out.kind : ''
+
+  if (kind === 'surface') {
+    extractSingleShorthandField(out, Object.keys(SURFACE_FIELD_ALIASES), k => SURFACE_FIELD_ALIASES[k] ?? k)
+    if (typeof out.field === 'string' && SURFACE_FIELD_ALIASES[out.field.trim()]) {
+      out.field = SURFACE_FIELD_ALIASES[out.field.trim()]
+    }
+  } else if (kind === 'componentPose') {
+    extractSingleShorthandField(out, ['x', 'y', 'z'])
+  } else if (kind === 'source') {
+    extractSingleShorthandField(out, ['wavelength_nm', 'power_w'])
+  } else if (kind === 'observation') {
+    extractSingleShorthandField(out, ['x', 'y', 'z', 'half_width_mm', 'half_height_mm', 'radius_mm'])
+  } else if (kind === 'aperture') {
+    extractSingleShorthandField(out, ['entrance_pupil_z_mm', 'primary_wavelength_nm'])
+    if (out.field === undefined && out.value !== undefined) {
+      out.field = 'value'
+    }
+  } else if (kind === 'surfaceStructure') {
+    if (out.action === 'insert_after') out.action = 'insertAfter'
+  }
+
+  if (kind === 'asphere') {
+    if (out.coefficients === undefined && out.aspheric_coefficients !== undefined) {
+      out.coefficients = out.aspheric_coefficients
+      delete out.aspheric_coefficients
+    } else if (out.coefficients === undefined && out.value !== undefined) {
+      out.coefficients = out.value
+      delete out.value
+    }
+    if (typeof out.coefficients === 'string') {
+      out.coefficients = out.coefficients
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
+    } else if (Array.isArray(out.coefficients)) {
+      out.coefficients = out.coefficients.map(item =>
+        typeof item === 'number' && Number.isFinite(item)
+          ? formatFixedDecimal(item)
+          : typeof item === 'string'
+            ? item.trim()
+            : item,
+      )
+    }
+  }
+
+  if (kind === 'surface' || kind === 'componentPose' || kind === 'source' || kind === 'observation' || kind === 'aperture') {
+    if (typeof out.value === 'number' && Number.isFinite(out.value)) {
+      out.value = formatFixedDecimal(out.value)
+    } else if (typeof out.value === 'string') {
+      out.value = out.value.trim()
+    }
+  }
+
+  if (kind === 'medium') {
+    if (typeof out.gap === 'string' && /^\d+$/.test(out.gap.trim())) {
+      out.gap = Number(out.gap.trim())
+    }
+    if (out.materialId === undefined && typeof out.material === 'string') {
+      out.materialId = out.material.trim()
+      delete out.material
+    } else if (out.materialId === undefined && typeof out.glass === 'string') {
+      out.materialId = out.glass.trim()
+      delete out.glass
+    } else if (out.materialId === undefined && typeof out.value === 'string') {
+      out.materialId = out.value.trim()
+      delete out.value
+    }
+  }
+
+  if (kind === 'observation') {
+    if (out.observationId === undefined) {
+      if (typeof out.id === 'string' && out.id.trim()) {
+        out.observationId = out.id.trim()
+        delete out.id
+      } else if (typeof out.instanceId === 'string' && out.instanceId.trim()) {
+        out.observationId = out.instanceId.trim()
+        delete out.instanceId
+      }
+    }
+  }
+
+  if (SCOPELESS_MODEL_EDIT_KINDS.has(kind)) {
+    delete out.scope
+  }
+
+  if (MODEL_SCOPED_EDIT_KINDS.has(kind)) {
+    const usages = doc ? summarizeModelUsages(doc) : {}
+    if (out.instanceId === undefined && typeof out.modelId === 'string') {
+      const users = usages[out.modelId] ?? []
+      if (users.length === 1) {
+        out.instanceId = users[0]
+      }
+    }
+    if (out.modelId === undefined && typeof out.instanceId === 'string' && doc) {
+      const comp = doc.components?.find((c: any) => c?.instance_id === out.instanceId)
+      if (typeof comp?.optical_model_id === 'string') {
+        const seqModels = reachableModels(doc, comp.optical_model_id).filter(id => {
+          const entry = doc.optical_models?.find((m: any) => m?.model_id === id)
+          return entry?.model?.model_kind === 'SURFACE_SEQUENCE'
+        })
+        if (seqModels.length === 1) {
+          out.modelId = seqModels[0]
+        }
+      }
+    }
+    // Resolve numeric surfaceIndex / surface_index -> native surfaceId (e.g. "S1")
+    const rawSurfaceIndex = out.surfaceIndex ?? out.surface_index
+    if (out.surfaceId === undefined && rawSurfaceIndex !== undefined && doc && typeof out.modelId === 'string') {
+      const idx = typeof rawSurfaceIndex === 'number'
+        ? rawSurfaceIndex
+        : typeof rawSurfaceIndex === 'string' && /^\d+$/.test(rawSurfaceIndex.trim())
+          ? Number(rawSurfaceIndex.trim())
+          : -1
+      const modelEntry = doc.optical_models?.find((m: any) => m?.model_id === out.modelId)
+      const resolvedId = idx >= 0 ? modelEntry?.model?.surfaces?.[idx]?.surface_id : undefined
+      if (typeof resolvedId === 'string' && resolvedId) {
+        out.surfaceId = resolvedId
+        delete out.surfaceIndex
+        delete out.surface_index
+      }
+    }
+    // For kind="medium", if LLM passed surfaceId (e.g. "S1") instead of integer gap (0), resolve gap from surface index
+    if (kind === 'medium' && out.gap === undefined && typeof out.surfaceId === 'string' && doc && typeof out.modelId === 'string') {
+      const modelEntry = doc.optical_models?.find((m: any) => m?.model_id === out.modelId)
+      const surfaces: any[] = Array.isArray(modelEntry?.model?.surfaces) ? modelEntry.model.surfaces : []
+      const media: any[] = Array.isArray(modelEntry?.model?.media) ? modelEntry.model.media : []
+      const idx = surfaces.findIndex((s: any) => s?.surface_id === out.surfaceId)
+      if (idx >= 0 && idx < media.length) {
+        out.gap = idx
+        delete out.surfaceId
+      }
+    }
+    if (out.scope === undefined && doc && typeof out.modelId === 'string') {
+      const users = usages[out.modelId] ?? []
+      if (users.length === 1) {
+        out.scope = 'all'
+      }
+    }
+  }
+
+  return out
 }
 
 export function formatFixedDecimal(num: number): string {
@@ -652,8 +932,8 @@ export function buildMutatingToolProposal(host: OpticalToolHost, toolName: strin
   }
 
   if (toolName === 'edit_optical_model') {
-    const intent = (args?.edit && typeof args.edit === 'object' && !Array.isArray(args.edit) ? args.edit : args) as Record<string, unknown> | null
-    const kind = typeof intent?.kind === 'string' ? intent.kind : 'unknown'
+    const intent = normalizeAgentModelEdit(args, doc)
+    const kind = typeof intent.kind === 'string' ? intent.kind : 'unknown'
     const fields: AgentProposalFieldDiff[] = []
     let scopeNote: string | undefined
     let warning: string | undefined
@@ -779,9 +1059,17 @@ export function createOpticalApprovalGate(host: OpticalToolHost): ApprovalGate {
       if (!context.annotations?.requiresApproval && !context.annotations?.destructive) {
         return { action: 'allow' }
       }
+      if (host.isAutoApproveEnabled?.() === true) {
+        return { action: 'allow' }
+      }
       const name = context.toolCall.function.name
       const args = parseCallArgs(context.toolCall.function.arguments)
       let proposal = buildMutatingToolProposal(host, name, args)
+      // Never pop up a manual approval card for a model edit that already failed dry-run validation;
+      // allow execute() to immediately return the exact Engine/schema error so the model self-corrects without interrupting the user.
+      if (name === 'edit_optical_model' && host.workspace.store.loaded && proposal.warning) {
+        return { action: 'allow' }
+      }
       if (name === 'apply_native_project_design' && typeof args?.zmxPrescription === 'string' && args.zmxPrescription.trim()) {
         try {
           const compiled = await compileAuditedPrescription(host, args.zmxPrescription, args.prescriptionFormat)
@@ -1577,13 +1865,49 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const editModelTool: DurableAgentTool = {
     name: 'edit_optical_model',
-    description: 'Propose and commit an Engine-validated native optical model/prescription edit (surface radius_mm/vertex_z_mm/clear_radius_mm/conic, asphere coefficients, medium materialId, source, observation, aperture, surfaceStructure, lifecycle, or catalog conversion; requires user approval). Pass string decimals for numeric values to preserve exact precision.',
+    description: [
+      'Propose and commit an Engine-validated native optical model/prescription edit (requires user approval).',
+      'Pass exact fields for one ModelEdit variant inside `edit` (use decimal strings for numeric values):',
+      '- surface: { kind:"surface", instanceId, modelId, surfaceId, field:"radius_mm"|"vertex_z_mm"|"clear_radius_mm"|"conic", value, scope:"all"|"instance" }',
+      '- asphere: { kind:"asphere", instanceId, modelId, surfaceId, coefficients:["A4",...], scope:"all" }',
+      '- medium: { kind:"medium", instanceId, modelId, gap:<int>, materialId, scope:"all"|"instance" } (materialId must be "AIR" or already declared in model_materials; to introduce a new catalog glass like N-BK7 not yet in model_materials, use apply_native_project_design)',
+      '- surfaceStructure: { kind:"surfaceStructure", instanceId, modelId, surfaceId, action:"insertAfter"|"delete", scope:"all" }',
+      '- componentPose: { kind:"componentPose", instanceId, field:"x"|"y"|"z", value }',
+      '- source: { kind:"source", instanceId, field:"wavelength_nm"|"power_w", value }',
+      '- observation: { kind:"observation", observationId, field:"x"|"y"|"z"|"half_width_mm"|"half_height_mm"|"radius_mm", value }',
+      '- aperture: { kind:"aperture", field:"value"|"entrance_pupil_z_mm"|"primary_wavelength_nm", value }',
+      '- lifecycle: { kind:"lifecycle", entity:"source"|"observation", id, action:"duplicate"|"remove", newId }',
+      '- catalog: { kind:"catalog", instanceId }',
+      'Optional `configurationId` is allowed only for configuration overlays (source, componentPose, observation x/y/z, aperture).',
+    ].join('\n'),
     parameters: {
       type: 'object',
       properties: {
         edit: {
           type: 'object',
-          description: 'Discriminated ModelEdit object, e.g. { "kind": "surface", "instanceId": "L1", "modelId": "M1", "surfaceId": "S1", "field": "radius_mm", "value": "52.4", "scope": "all" }.',
+          description: 'Discriminated ModelEdit object matching one exact variant above, e.g. { "kind": "surface", "instanceId": "L1", "modelId": "M1", "surfaceId": "S1", "field": "radius_mm", "value": "52.4", "scope": "all" }.',
+          properties: {
+            kind: {
+              type: 'string',
+              enum: ['surface', 'asphere', 'medium', 'surfaceStructure', 'componentPose', 'source', 'observation', 'aperture', 'lifecycle', 'catalog'],
+            },
+            instanceId: { type: 'string' },
+            modelId: { type: 'string' },
+            surfaceId: { type: 'string' },
+            observationId: { type: 'string' },
+            field: { type: 'string' },
+            value: { type: 'string' },
+            scope: { type: 'string', enum: ['all', 'instance'] },
+            coefficients: { type: 'array', items: { type: 'string' } },
+            gap: { type: 'integer' },
+            materialId: { type: 'string' },
+            action: { type: 'string' },
+            entity: { type: 'string', enum: ['source', 'observation'] },
+            id: { type: 'string' },
+            newId: { type: 'string' },
+            configurationId: { type: 'string' },
+          },
+          required: ['kind'],
         },
       },
       required: ['edit'],
@@ -1592,7 +1916,9 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     async execute(args) {
       const before = host.getBinding()
       if (!store.loaded) return failResult('Open a project first.')
-      const payload = (args.edit && typeof args.edit === 'object' && !Array.isArray(args.edit) ? args.edit : args) as ModelEdit
+      let doc: any = null
+      try { doc = JSON.parse(store.snapshot().text) } catch { doc = null }
+      const payload = normalizeAgentModelEdit(args, doc) as unknown as ModelEdit
       try {
         const project = await host.workspace.editModel(payload)
         host.onProjectMutated({ status: 'ok', project, action: 'saved' })

@@ -24,7 +24,19 @@ export function planModelEdit(text: string, input: unknown, catalog?: any): Edit
     surface: ['kind','instanceId','modelId','surfaceId','field','value','scope'], medium: ['kind','instanceId','modelId','gap','materialId','scope'],
     source: ['kind','instanceId','field','value'], observation: ['kind','observationId','field','value'], aperture: ['kind','field','value'], catalog: ['kind','instanceId']
   }
-  if (!allowed[v.kind] || Object.keys(v).sort().join() !== allowed[v.kind].sort().join()) throw new Error('Invalid model intent fields.')
+  if (!allowed[v.kind]) {
+    throw new Error(`Invalid model intent fields. Unsupported kind "${String(v.kind)}"; expected one of: ${Object.keys(allowed).join(', ')}.`)
+  }
+  const expectedKeys = [...allowed[v.kind]].sort()
+  const actualKeys = Object.keys(v).sort()
+  if (actualKeys.join() !== expectedKeys.join()) {
+    const missing = expectedKeys.filter(k => !actualKeys.includes(k))
+    const extra = actualKeys.filter(k => !expectedKeys.includes(k))
+    const parts = [`Expected [${allowed[v.kind].join(', ')}] for kind "${v.kind}"`]
+    if (missing.length > 0) parts.push(`missing [${missing.join(', ')}]`)
+    if (extra.length > 0) parts.push(`unexpected [${extra.join(', ')}]`)
+    throw new Error(`Invalid model intent fields. ${parts.join('; ')}.`)
+  }
   const ops: any[] = [], inverse: any[] = []
   const set = (address: string, value: any) => {
     const parts = address.split('/'); let obj = expected
@@ -145,7 +157,10 @@ export function planModelEdit(text: string, input: unknown, catalog?: any): Edit
   return { ops, inverse, expected }
 }
 function validateMedium(doc:any, entry:any, v:Extract<ModelEdit,{kind:'medium'}>) {
-  if (!Number.isInteger(v.gap)||v.gap<0||v.gap>=entry.model.media.length||!(v.materialId==='AIR'||doc.model_materials?.some((m:any)=>m.material_id===v.materialId))) throw new Error('Select an existing material and gap.')
+  if (!Number.isInteger(v.gap)||v.gap<0||v.gap>=entry.model.media.length||!(v.materialId==='AIR'||doc.model_materials?.some((m:any)=>m.material_id===v.materialId))) {
+    const declared = (doc.model_materials ?? []).map((m:any) => m?.material_id).filter(Boolean)
+    throw new Error(`Select an existing material and gap (valid gaps: 0..${Math.max(0, entry.model.media.length - 1)}; declared materials: AIR${declared.length ? `, ${declared.join(', ')}` : ''}).`)
+  }
 }
 // Engine 0.19 emits this optional default on every update. Remove only a
 // newly injected zero center offset; preserve original omission without JS reserialization.

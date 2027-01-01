@@ -36,7 +36,9 @@ import type { Locale } from '../shared/i18n'
 import {
   AgentProviderConfigStore,
   RimeOpticsLLMBackend,
+  isRetryableTransportError,
   type FetchLike,
+  type RimeOpticsLLMBackendOptions,
   type SecretCipher,
 } from './agent-backend'
 import {
@@ -53,6 +55,13 @@ import type { ToleranceService } from './tolerance'
 import type { Workspace } from './workspace'
 
 const OPTICS_ROLE_ID = 'optics-engineer'
+
+/**
+ * Maximum agent tool-calling iterations per run.
+ * Note: RimeAgent validates `Number.isSafeInteger(maxIterations) && maxIterations >= 0`
+ * (rejecting `Infinity`), so we configure 999 for effectively unbounded iterative design runs.
+ */
+export const AGENT_MAX_ITERATIONS = 999
 
 const BARE_CONTINUATION_RE = /^(继续|继续优化|继续调整|继续设计|下一步|好的?|行|可以|确认|没问题|ok|okay|yes|sure|continue|go ahead|proceed|next)[!！。.,，\s]*$/i
 const CONSTRAINT_HINT_RE = /(\d+(?:\.\d+)?\s*(?:mm|nm|um|μm|deg|°|lp\/mm|cyc\/mm|%|w|mw)\b|f\/\d|f#|efl|fov|hfov|ttl|bfl|mtf|rms|opd|na\b|1\/\d+(?:\.\d+)?|靶面|像面|像圆|焦距|视场|总长|后焦|光圈|通光|口径|波段|波长|色差|畸变|非球面|球面|片数|透镜|材料|玻璃|冕牌|火石|含铅|无铅|环保|公差|必须|不能|禁止|不要|限制|上限|下限|小于|大于|不超过|至少|范围|<=|>=|<|>|must|cannot|must not|avoid|forbid|limit|max|min|within|between|target|require|glass|material|sensor|aperture|wavelength|field)/i
@@ -257,7 +266,7 @@ function ensureOpticsExpertRole(): void {
       '2. 共享模型纪律：修改表面或材料前先用 inspect_project / inspect_optical_model 查看模型结构与共享使用者。COMPOUND 复合模型的子镜片必须使用 scope="all"；数值字段请传精确十进制字符串。',
       '3. 科学判定分离：project run 的 exit 0/1/2/3 分别表示目标满足(或无目标)/未满足/不确定/计算不完整，绝不将进程完成等同于物理量有效或设计达标；必须结合收敛状态与有效性与用户沟通。',
       '4. 镜头库证据纪律：search_lens_library 中的 UNCONFIRMED 代表索引缺失该指标证据，绝不能当作 0 或已满足约束；几何光线交点 (rays) 与瞳面 OPD (wavefront) 不得表述为衍射 PSF；Kit 优化候选必须检查 verificationPassed (REPRODUCED + dense 验证)。',
-      '5. 执行与审批策略：只读检索与不修改项目文件的技能文档查询/仿真/波动与鬼像分析/DFX 制造筛查/参数扫描/公差评估 (consult_optical_skill, run_simulation, analyze_simulation [含 imaging 衍射 PSF/MTF/圈入能量、ray-fans 扇形像差、ghosts 二次反射鬼像], screen_dfx_manufacturability, run_parameter_sweep, run_sensitivity_analysis, run_tolerance_study, run_kit_optimization) 可直接自动触发；任何创建或修改项目 JSON 的工具 (load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate) 会自动挂起并在右侧面板生成差异审批卡，等待用户确认后生效。',
+      '5. 执行与审批策略：只读检索、技能文档查询、仿真/波动与鬼像分析、DFX 筛查、参数扫描、公差评估与优化工具可直接自动触发；项目修改工具（load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate）默认启用免弹卡自动执行（每次写入均经过 Engine 正逆校验、自动生成备份并纳入 Ctrl+Z 撤销栈）；若用户手动切回“逐项审批”模式，则会自动挂起生成差异审批卡等待确认。',
       '6. 设计结果必须落地同步至左侧工作台（禁止仅在聊天输出文字处方）：当用户要求设计、选型、缩放或修改光学系统（如鱼眼镜头、成像物镜、激光扩束光路等）时，严禁只在对话中打印参数表就结束！必须将设计真正落地写入当前工作台项目：(a) 从 2,803 份处方库或 21 个 Kit 案例选型改造时，调用 load_library_resource_to_workspace（可用 scaleFactor = 目标焦距/库焦距 等比缩放几何与非球面系数，并用 observationHalfWidthMm/observationHalfHeightMm 或 observationRadiusMm 设定目标传感器靶面）；(b) 自主构建全新多片顺序处方或批量修改参数时，调用 apply_native_project_design（支持 zmxPrescription 顺序处方自动编译为 opensci.project 2.0、kitEdits 批量原子编辑或完整 projectJson）；(c) 单参数微调用 edit_optical_model 或 edit_component_pose。设计写入获批后，必须在同一轮紧接着调用 run_simulation（以及必要的 analyze_simulation），确保左侧项目树与中央“原生组件 / 光路 / 分析”视图完整同步最新设计结果！',
     ].join('\n'),
     systemPromptAdditionEn: [
@@ -267,7 +276,7 @@ function ensureOpticsExpertRole(): void {
       '2. Shared-model safety: inspect_project / inspect_optical_model before proposing edits. Child models inside COMPOUND assemblies require explicit scope="all"; pass exact decimal strings for numeric model fields.',
       '3. Separate execution from scientific validity: project run exit 0/1/2/3 means targets met(or none)/unmet/undetermined/incomplete—never equate exit 0 or optimizer CONVERGED with certified optical performance.',
       '4. Evidence discipline: UNCONFIRMED in lens search means missing indexed evidence, NEVER zero; geometric ray intersections and pupil wavefront OPD are NOT diffraction PSF; Kit optimization candidates require verificationPassed (REPRODUCED + dense feasibility).',
-      '5. Execution & approval policy: read-only tools and non-mutating skill-reference/simulation/wave-aberration/DFX/sweep/tolerance tools (consult_optical_skill, run_simulation, analyze_simulation [including imaging diffraction PSF/MTF/EE, ray-fans, and ghosts], screen_dfx_manufacturability, run_parameter_sweep, run_sensitivity_analysis, run_tolerance_study, run_kit_optimization) execute automatically; project-creating or project-mutating tools (load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate) suspend with a visual diff proposal card for explicit user approval.',
+      '5. Execution & approval policy: read-only, skill-reference, simulation, wave-aberration, DFX, sweep, tolerance, and optimization tools always execute automatically; project-mutating tools (load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate) also auto-execute by default (every write is Engine-validated with backup & Ctrl+Z undo) without interrupting the user with approval cards, unless the user explicitly switches to manual approval mode.',
       '6. Mandatory workspace materialization (NEVER leave a design only as chat text): whenever the user asks to design, select, scale, or modify an optical system, you MUST materialize the resulting design into the active RimeOptics workspace—use load_library_resource_to_workspace (supports uniform focal scaling via scaleFactor = targetEfl / libraryEfl and sensor sizing via observationHalfWidthMm/observationHalfHeightMm or observationRadiusMm), apply_native_project_design (supports compiling sequential zmxPrescription text into opensci.project 2.0, atomic kitEdits batches, or complete projectJson), edit_optical_model, or edit_component_pose. Immediately after the design is approved and loaded, call run_simulation (and analyze_simulation when relevant) in the same turn so the left Project Explorer and central Design / Optical Path / Analysis views synchronize live.',
     ].join('\n'),
   })
@@ -284,6 +293,9 @@ export interface AgentServiceOptions {
   readonly providerConfigPath: string
   readonly cipher: SecretCipher
   readonly fetchImpl?: FetchLike
+  readonly llmBackendOptions?: RimeOpticsLLMBackendOptions
+  readonly maxMidStreamRecoveries?: number
+  readonly midStreamRecoveryDelayMs?: number
   readonly getLocale: () => Locale
   readonly acquireBusy: () => boolean
   readonly releaseBusy: () => void
@@ -550,11 +562,26 @@ export class AgentService {
     runtime: AgentRuntime
     controller: AbortController
   } | null = null
+  private recoveryAbortController: AbortController | null = null
+  private readonly maxMidStreamRecoveries: number
+  private readonly midStreamRecoveryDelayMs: number
 
   constructor(private readonly options: AgentServiceOptions) {
     ensureOpticsExpertRole()
     this.providerStore = new AgentProviderConfigStore(options.providerConfigPath, options.cipher)
-    this.backend = new RimeOpticsLLMBackend(options.fetchImpl)
+    this.maxMidStreamRecoveries = options.maxMidStreamRecoveries ?? 2
+    this.midStreamRecoveryDelayMs = options.midStreamRecoveryDelayMs ?? 1200
+    const userOnRetry = options.llmBackendOptions?.onRetry
+    this.backend = new RimeOpticsLLMBackend(options.fetchImpl, {
+      ...options.llmBackendOptions,
+      onRetry: event => {
+        userOnRetry?.(event)
+        const text = this.options.getLocale() === 'zh-CN'
+          ? `AI 模型连接中断（${event.reason}），正在第 ${event.attempt}/${event.maxRetries} 次自动重试…`
+          : `LLM connection interrupted (${event.reason}); auto-retrying (${event.attempt}/${event.maxRetries})…`
+        this.options.emitProgress(text)
+      },
+    })
     this.unregisterBackend = registerLLMBackendFor(candidate => this.backend.handles(candidate), this.backend)
   }
 
@@ -779,6 +806,7 @@ export class AgentService {
       engineering: this.options.engineering,
       getBinding: () => this.currentBindingSync(stores),
       getSignal: () => this.activeRun?.controller.signal,
+      isAutoApproveEnabled: () => this.providerStore.isAutoApproveEnabled(),
       onRuntimePrepared: async () => { await this.refreshCachedEnvId() },
       onProgress: (text: string) => this.options.emitProgress(text),
       onProjectMutated: (result: ProjectResult) => {
@@ -817,7 +845,7 @@ export class AgentService {
       approval,
       ...(initialMessages && initialMessages.length > 0 ? { initialMessages: [...initialMessages] } : {}),
       executor: { parallelReadOnly: true },
-      maxIterations: 25,
+      maxIterations: AGENT_MAX_ITERATIONS,
       locale,
       context: {
         contextTokens: 65536,
@@ -845,6 +873,8 @@ export class AgentService {
               hints.push('Call run_simulation first on the currently open project in this session and pass its returned taskId to analyze_simulation.')
             } else if (/Select a monitor/i.test(f.errorMessage)) {
               hints.push('Pass a valid observationId in monitor (from inspect_project observations[].observationId), and for wavefront/rays pass a valid path ID from describe/simulationResult.')
+            } else if (/Invalid model intent fields|Unsupported surface field|Select an existing material and gap/i.test(f.errorMessage)) {
+              hints.push('edit_optical_model requires exact ModelEdit keys inside "edit" with decimal string values: surface={kind,instanceId,modelId,surfaceId,field:"radius_mm"|"vertex_z_mm"|"clear_radius_mm"|"conic",value,scope}, asphere={kind,instanceId,modelId,surfaceId,coefficients,scope:"all"}, medium={kind,instanceId,modelId,gap:<0-based int>,materialId,scope}, componentPose={kind,instanceId,field,value}, source={kind,instanceId,field,value}, observation={kind,observationId,field,value}, aperture={kind,field,value}, catalog={kind,instanceId}. Note: edit_optical_model(kind="medium") only selects "AIR" or an already-declared material_id in model_materials; to introduce new catalog glasses (e.g. N-BK7, N-SF11) or replace placeholder glasses across lenses, use apply_native_project_design (projectJson / zmxPrescription / kitEdits).')
             } else if (/resource identities changed/i.test(f.errorMessage)) {
               hints.push('This Save-As project has a locked .resources.json manifest: preserve declared FILE resource references when editing in place, or open/save a new standalone project destination.')
             }
@@ -934,24 +964,27 @@ export class AgentService {
     let resumableRunId: string | null = null
     let staleBindingConflict = false
 
+    const computeStaleBindingForRun = async (runId: string): Promise<boolean> => {
+      const checkpoints = await stores.sessionStore.listCheckpoints(sessionId)
+      const latestRunCp = checkpoints.findLast(cp => cp.runId === runId)
+      if (!latestRunCp) return false
+      let expected = latestRunCp.externalStateBinding
+      const cpSeq = latestRunCp.seq ?? 0
+      const runRecords = await stores.ledger.query(runId).catch(() => [])
+      for (const rec of runRecords) {
+        if (rec.seq <= cpSeq || rec.event.kind !== 'tool_exec') continue
+        const change = rec.event.receipt?.stateChange
+        if (change && sameExternalBinding(expected, change.before)) {
+          expected = change.after
+        }
+      }
+      return !sameExternalBinding(expected, currentBinding)
+    }
+
     if (this.activeRun && this.activeRun.sessionId === sessionId) {
       state = 'running'
     } else if (headRunId && !isTerminal) {
-      const checkpoints = await stores.sessionStore.listCheckpoints(sessionId)
-      const latestRunCp = checkpoints.findLast(cp => cp.runId === headRunId)
-      if (latestRunCp) {
-        let expected = latestRunCp.externalStateBinding
-        const cpSeq = latestRunCp.seq ?? 0
-        const runRecords = await stores.ledger.query(headRunId).catch(() => [])
-        for (const rec of runRecords) {
-          if (rec.seq <= cpSeq || rec.event.kind !== 'tool_exec') continue
-          const change = rec.event.receipt?.stateChange
-          if (change && sameExternalBinding(expected, change.before)) {
-            expected = change.after
-          }
-        }
-        staleBindingConflict = !sameExternalBinding(expected, currentBinding)
-      }
+      staleBindingConflict = await computeStaleBindingForRun(headRunId)
 
       const lastAwaiting = headEntries.findLast(e => e.kind === 'run_awaiting_approval' && e.runId === headRunId)
       if (lastAwaiting && lastAwaiting.kind === 'run_awaiting_approval') {
@@ -994,6 +1027,13 @@ export class AgentService {
       }
     } else if (entries.length > 0) {
       state = 'settled'
+      if (headRunId) {
+        const failedEntry = headEntries.findLast(e => e.kind === 'run_failed' && e.runId === headRunId)
+        if (failedEntry && failedEntry.kind === 'run_failed' && isRetryableTransportError(failedEntry.error)) {
+          staleBindingConflict = await computeStaleBindingForRun(headRunId)
+          if (!staleBindingConflict) resumableRunId = headRunId
+        }
+      }
     }
 
     return {
@@ -1008,6 +1048,7 @@ export class AgentService {
       resumableRunId,
       staleBindingConflict,
       pendingApproval,
+      autoApprove: this.providerStore.isAutoApproveEnabled(),
       items,
       provider,
     }
@@ -1032,6 +1073,9 @@ export class AgentService {
   }
 
   abort(): void {
+    if (this.recoveryAbortController) {
+      this.recoveryAbortController.abort('Stopped by user')
+    }
     if (!this.activeRun) return
     this.activeRun.controller.abort('Stopped by user')
     this.activeRun.runtime.abort('Stopped by user')
@@ -1041,16 +1085,33 @@ export class AgentService {
     }
   }
 
-  private async consumeStream(
+  private async delayForRecovery(ms: number, controller: AbortController): Promise<void> {
+    if (controller.signal.aborted) throw new Error('Stopped by user')
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(new Error('Stopped by user'))
+      }
+      const timer = setTimeout(() => {
+        controller.signal.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      timer.unref?.()
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  private async consumeStreamAttempt(
     stores: ManagedAgentWorkspaceStores,
     sessionId: string,
     runtime: AgentRuntime,
     generator: AsyncGenerator<AgentRuntimeEvent>,
     controller: AbortController,
-  ): Promise<AgentSessionView> {
+  ): Promise<{ failedError: unknown | null; aborted: boolean }> {
     const active = { sessionId, runId: null as string | null, runtime, controller }
     this.activeRun = active
     const callNames = new Map<string, string>()
+    let failedError: unknown | null = null
 
     try {
       for await (const event of generator) {
@@ -1092,6 +1153,8 @@ export class AgentService {
             success: Boolean(p.result.success),
             message: String(p.result.message ?? ''),
           })
+        } else if (event.type === 'run_failed') {
+          failedError = p?.error ?? new Error('Model request failed')
         }
       }
     } finally {
@@ -1099,6 +1162,71 @@ export class AgentService {
     }
 
     await this.migrateFinishedWorkbenchSessionIfLoaded(stores, sessionId).catch(() => {})
+    return { failedError, aborted: controller.signal.aborted }
+  }
+
+  private async consumeStreamWithRecovery(
+    stores: ManagedAgentWorkspaceStores,
+    sessionId: string,
+    runtime: AgentRuntime,
+    generator: AsyncGenerator<AgentRuntimeEvent>,
+    controller: AbortController,
+    boundConfig: Parameters<typeof createAgentRuntime>[0]['llmConfig'],
+  ): Promise<AgentSessionView> {
+    let currentStores = stores
+    let currentSessionId = sessionId
+    let currentRuntime = runtime
+    let currentGenerator = generator
+    let currentController = controller
+
+    for (let recovery = 0; ; recovery++) {
+      const bindingBefore = this.currentBindingSync(currentStores)
+      const outcome = await this.consumeStreamAttempt(
+        currentStores,
+        currentSessionId,
+        currentRuntime,
+        currentGenerator,
+        currentController,
+      )
+      const bindingAfter = this.currentBindingSync(currentStores)
+
+      if (
+        outcome.failedError !== null &&
+        !outcome.aborted &&
+        recovery < this.maxMidStreamRecoveries &&
+        sameExternalBinding(bindingBefore, bindingAfter) &&
+        isRetryableTransportError(outcome.failedError)
+      ) {
+        const errText = extractAgentErrorMessage(outcome.failedError, 'Connection closed')
+        const waitMs = Math.min(8_000, this.midStreamRecoveryDelayMs * 2 ** recovery)
+        this.options.emitProgress(
+          this.options.getLocale() === 'zh-CN'
+            ? `流式连接中断（${errText}），正在自动恢复并续接（${recovery + 1}/${this.maxMidStreamRecoveries}）…`
+            : `Stream interrupted (${errText}); automatically recovering and continuing (${recovery + 1}/${this.maxMidStreamRecoveries})…`,
+        )
+        const waitController = new AbortController()
+        this.recoveryAbortController = waitController
+        try {
+          await this.delayForRecovery(waitMs, waitController)
+        } catch {
+          break
+        } finally {
+          if (this.recoveryAbortController === waitController) this.recoveryAbortController = null
+        }
+
+        const rotated = await this.closeUnfinishedSessionAndRotate(currentStores, currentSessionId)
+        currentStores = rotated.targetStores
+        currentSessionId = rotated.nextSessionId
+        const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
+          forResumeFallback: true,
+        })
+        currentRuntime = this.createRuntimeInstance(currentStores, currentSessionId, boundConfig, seed.initialMessages)
+        currentController = new AbortController()
+        currentGenerator = currentRuntime.run(seed.continuationPrompt, currentController.signal)
+        continue
+      }
+      break
+    }
 
     const finalView = await this.getState()
     this.options.emitPacket({ kind: 'state', view: finalView })
@@ -1155,6 +1283,13 @@ export class AgentService {
       this.options.emitPacket({ kind: 'state', view })
       return provider
     }
+    if (request.kind === 'setAutoApprove') {
+      if (this.activeRun) throw new Error('Stop the active Agent run before changing approval mode.')
+      await this.providerStore.setAutoApprove(request.autoApprove)
+      const view = await this.getState()
+      this.options.emitPacket({ kind: 'state', view })
+      return view
+    }
     if (request.kind === 'newSession') {
       if (this.activeRun) throw new Error('Stop the active Agent run before starting a new session.')
       const stores = await this.activeStores()
@@ -1210,7 +1345,14 @@ export class AgentService {
         const boundConfig = this.backend.bindKind(llmConfig, kind)
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig, initialMessages)
         const controller = new AbortController()
-        return await this.consumeStream(stores, sessionId, runtime, runtime.run(request.message, controller.signal), controller)
+        return await this.consumeStreamWithRecovery(
+          stores,
+          sessionId,
+          runtime,
+          runtime.run(request.message, controller.signal),
+          controller,
+          boundConfig,
+        )
       }
 
       if (request.kind === 'resume') {
@@ -1227,7 +1369,14 @@ export class AgentService {
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
         const controller = new AbortController()
         try {
-          return await this.consumeStream(stores, sessionId, runtime, runtime.resume(request.runId, controller.signal), controller)
+          return await this.consumeStreamWithRecovery(
+            stores,
+            sessionId,
+            runtime,
+            runtime.resume(request.runId, controller.signal),
+            controller,
+            boundConfig,
+          )
         } catch (err) {
           const bindingAfterFailure = this.currentBindingSync(stores)
           if (
@@ -1243,12 +1392,13 @@ export class AgentService {
             })
             const followupRuntime = this.createRuntimeInstance(stores, sessionId, boundConfig, seed.initialMessages)
             const followupController = new AbortController()
-            return await this.consumeStream(
+            return await this.consumeStreamWithRecovery(
               stores,
               sessionId,
               followupRuntime,
               followupRuntime.run(seed.continuationPrompt, followupController.signal),
               followupController,
+              boundConfig,
             )
           }
           throw err
@@ -1264,12 +1414,13 @@ export class AgentService {
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
         await runtime.resolveApproval(request.toolCallId, request.decision, request.note)
         const controller = new AbortController()
-        return await this.consumeStream(
+        return await this.consumeStreamWithRecovery(
           stores,
           sessionId,
           runtime,
           runtime.resume(currentView.pendingApproval.runId, controller.signal),
           controller,
+          boundConfig,
         )
       }
 
