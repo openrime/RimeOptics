@@ -217,74 +217,380 @@ export function RayPlot({data,wave=false}:{data:Data;wave?:boolean}) {
   const extent=Math.max(...valid.flatMap((r:Data)=>[Math.abs(r[xkey]),Math.abs(r[ykey])]),1e-12), size=100/extent
   return <><svg className="ray-plot" viewBox="0 0 320 270" aria-label={wave?t('science.waveAria'):t('science.rayAria')}><path d="M30 130H290M160 20V240" stroke="currentColor" opacity=".3"/>{valid.map((r:Data,i:number)=><g key={i}><circle cx={160+r[xkey]*size} cy={130-r[ykey]*size} r={wave?4:2.5} fill={wave?(r.opd_waves>=0?'var(--plot-positive)':'var(--plot-negative)'):'var(--plot-positive)'}><title>{t('science.rayPoint', { xkey, x: r[xkey], ykey, y: r[ykey], opd: r.opd_waves ?? t('common.unavailable') })}</title></circle>{wave&&<text x={160+r[xkey]*size+4} y={130-r[ykey]*size} fontSize="7">{Number.isFinite(r.opd_waves)?r.opd_waves.toPrecision(2):'?'}</text>}</g>)}<text x="10" y="262">{wave?t('science.pupilLabel'):t('science.crossingsLabel')}</text></svg><p>{t('science.sampleCount', { shown: valid.length, total: data.total ?? data.ray_count ?? rows.length })} {wave?t('science.waveMetrics', { rms: data.rms_waves ?? t('common.unknown'), pv: data.pv_waves ?? t('common.unknown') }):''}</p></>
 }
-export function ScienceAnalysis({projectKey,report,externalAnalysis,bridge,busy,onBusy,onLog}:{projectKey?:string;report:Data|null;externalAnalysis?:Data|null;bridge?:ProjectBridge;busy:boolean;onBusy:(v:boolean)=>void;onLog:(v:string)=>void}) {
- const { t } = useI18n()
+function stopCandidatesFromScene(scene: Data | undefined): string[] {
+  if (!validScene(scene)) return []
+  const out: string[] = []
+  for (const el of scene?.elements ?? []) {
+    const eid = typeof el?.element_id === 'string' ? el.element_id : ''
+    if (!eid) continue
+    if (el.geometry?.kind === 'OPTICAL_UNIT' && Array.isArray(el.geometry.members)) {
+      for (const m of el.geometry.members) {
+        const mid = typeof m?.member_id === 'string' ? m.member_id : ''
+        const sid = m?.body?.surfaces?.[0]?.surface_id
+        if (mid && typeof sid === 'string') out.push(`${eid}/${mid}-${sid}`)
+      }
+    } else {
+      const sid = el.geometry?.surfaces?.[0]?.surface_id
+      if (typeof sid === 'string') out.push(`${eid}/${sid}`)
+      else if (el.optical_role === 'lens') out.push(`${eid}/S1`)
+    }
+    if (out.length >= 6) break
+  }
+  return [...new Set(out)].slice(0, 6)
+}
 
- const [kind,setKind]=useState('describe'),[monitor,setMonitor]=useState(''),[path,setPath]=useState(''),[crossing,setCrossing]=useState(0),[analysis,setAnalysis]=useState<Data|null>(null),[pinState,setPinState]=useState<{key?:string;values:Data[]}>({values:[]}),[view,setView]=useState('overview')
- const [sensor,setSensor]=useState(defaultSensor),[chromatic,setChromatic]=useState(defaultChromatic),[sensorFocus,setSensorFocus]=useState<SensorChartFocus>('all'),[stop,setStop]=useState(''),[runConfig,setRunConfig]=useState('')
- useEffect(()=>{
-   if(!externalAnalysis||!externalAnalysis.analysisId)return
-   const req=externalAnalysis.request
-   if(typeof req?.kind==='string'){setKind(req.kind);if(req.kind==='sensor-imaging')setSensorFocus('all')}
-   if(typeof req?.configuration==='string')setRunConfig(req.configuration)
-   if(typeof req?.monitor==='string')setMonitor(req.monitor)
-   if(typeof req?.path==='string')setPath(req.path)
-   if(typeof req?.crossing==='number'&&Number.isInteger(req.crossing))setCrossing(req.crossing)
-   if(req?.sensor&&typeof req.sensor==='object')setSensor(req.sensor)
-   if(req?.chromatic&&typeof req.chromatic==='object')setChromatic(req.chromatic)
-   setAnalysis(externalAnalysis)
-   setView('query')
- },[externalAnalysis])
- const runConfigs:string[]=Array.isArray(report?.runConfigurations)?report.runConfigurations:[]
- const selectedRunConfig=runConfigs.includes(runConfig)?runConfig:(report?.activeConfiguration??runConfigs[0]??'')
- const activeScience=(selectedRunConfig&&report?.configurationScience?.[selectedRunConfig])||report?.science
- const pins=pinState.key===projectKey?pinState.values:[]
- // Component-local single-flight state survives StrictMode effect replay, not project lifetimes.
- const readHistory=useRef(historyReader()).current
- useLayoutEffect(()=>{
-   let active=true
-   let retry:ReturnType<typeof setTimeout>|undefined
-   setPinState({key:projectKey,values:[]})
-   const load=async()=>{
-     if(!active||!bridge||!projectKey)return
-     try {
-       const r=await readHistory(bridge,projectKey)
-       if(!active)return
-       if(r.status==='ok')setPinState({key:projectKey,values:r.value as Data[]})
-       else if(r.code==='BUSY')retry=setTimeout(()=>void load(),100)
-       else onLog(r.message)
-     } catch(e) {if(active)onLog(e instanceof Error?e.message:t('science.historyFailed'))}
-   }
-   void load()
-   return ()=>{active=false;clearTimeout(retry)}
- },[bridge,projectKey,readHistory])
- const needsMonitor=['rays','wavefront','readings','sensor-imaging','chromatic-aberration'].includes(kind)
- const scene=activeScience?.['optical_scene.json'], {monitors,paths,selectedMonitor,selectedPath,validCrossing}=resolveSelection(scene,monitor,path,crossing)
- const selectionValid=(!needsMonitor||!!selectedMonitor)&&(!['rays','wavefront'].includes(kind)||(!!selectedPath&&validCrossing))
- const current=analysis?.taskId===report?.taskId?analysis:null
- async function query(){if(!report||!bridge||!selectionValid)return;setAnalysis(null);onBusy(true);try{const request:any={taskId:report.taskId,kind,...(runConfigs.length&&selectedRunConfig?{configuration:selectedRunConfig}:{})};if(needsMonitor)request.monitor=selectedMonitor;if(['rays','wavefront'].includes(kind)){request.path=selectedPath;request.crossing=crossing}if(kind==='sensor-imaging')Object.assign(request,{sensor,...(stop?{stop}:{})});if(kind==='chromatic-aberration')Object.assign(request,{chromatic,...(stop?{stop}:{})});const r=await bridge.analyze(request);if(r.status==='ok'){setAnalysis(r.value as Data);setView('query');onLog(t('science.returned', { taskId: report.taskId }))}else onLog(r.message)}catch(e){onLog(e instanceof Error?e.message:t('science.queryFailed'))}finally{onBusy(false)}}
- const pin=async()=>{if(current&&bridge){const r=await bridge.pin(current.analysisId);if(r.status==='ok')setPinState({key:projectKey,values:r.value as Data[]});else onLog(r.message)}}
- const exportResult=async(format:'json'|'svg')=>{if(current&&bridge){const r=await bridge.exportAnalysis({id:current.analysisId,format});onLog(r.status==='error'?r.message:t('science.exportComplete'))}}
- const selectQuickShortcut=(nextKind:string,nextFocus?:SensorChartFocus)=>{
-   if(nextKind!==kind){setKind(nextKind);setAnalysis(null)}
-   if(nextKind==='sensor-imaging')setSensorFocus(prev=>nextFocus&&(kind==='sensor-imaging'&&prev===nextFocus)?'all':(nextFocus??'all'))
-   if(view==='overview')setView('query')
- }
- const analysisOptions = ['describe','power-budget','targets','readings','rays','wavefront','sensor-imaging','chromatic-aberration'] as const
- const kindLabelKeys = {
-   describe: 'science.describe',
-   'power-budget': 'science.powerBudget',
-   targets: 'science.targets',
-   readings: 'science.readings',
-   rays: 'science.rays',
-   wavefront: 'science.wavefront',
-   'sensor-imaging': 'science.sensorImaging',
-   'chromatic-aberration': 'science.chromaticAberration',
- } as const
- const svgExportSupported = current && ['sensor-imaging','chromatic-aberration'].includes(current.request.kind)
- return <><div className="tabs" role="tablist">{['overview','query','compare','results'].map(v=><button type="button" role="tab" key={v} onClick={()=>setView(v)} aria-selected={view===v}>{t(({ overview: 'science.overview', query: 'science.query', compare: 'science.compareTab', results: 'science.results' } as const)[v as 'overview' | 'query' | 'compare' | 'results'])}</button>)}</div><div className="analysis-content" id="analysis-panel">{report&&<p><strong>{t('science.taskIdentity', { id: report.taskId })}</strong><br/>{t('science.inputHash', { hash: report.inputSha256 })}<br/>{t('science.execution', { exit: report.command?.exitCode ?? t('common.unknown') })}</p>}
- <div className="analysis-icon-bar" role="toolbar" aria-label={t('science.quickToolbar')}>{ANALYSIS_QUICK_SHORTCUTS.map(item=>{const active=item.kind==='sensor-imaging'?(kind==='sensor-imaging'&&(sensorFocus===item.sensorFocus||(sensorFocus==='all'&&item.id==='mtf'))):kind===item.kind;return <button key={item.id} type="button" className="analysis-icon-btn" aria-pressed={active} onClick={()=>selectQuickShortcut(item.kind,item.sensorFocus)}><OpticalAnalysisIcon icon={item.id}/><span>{t(item.labelKey)}</span></button>})}</div>
- <div className="query-form">{runConfigs.length>0&&<label>{t('science.runConfiguration')} <select aria-label={t('science.runConfiguration')} value={selectedRunConfig} onChange={e=>{setRunConfig(e.target.value);setAnalysis(null)}}>{runConfigs.map(id=><option key={id} value={id}>{id}</option>)}</select></label>}<label>{t('science.analysis')} <select aria-label={t('science.analysis')} value={kind} onChange={e=>{setKind(e.target.value);if(e.target.value==='sensor-imaging')setSensorFocus('all');setAnalysis(null)}}>{analysisOptions.map(k=><option key={k} value={k}>{t(kindLabelKeys[k])}</option>)}</select></label>{needsMonitor&&<label>{t('science.monitor')} <select aria-label={t('science.monitor')} value={selectedMonitor??''} onChange={e=>setMonitor(e.target.value)}>{monitors.map((m:Data)=><option key={m.observation_id}>{m.observation_id}</option>)}</select></label>}{['rays','wavefront'].includes(kind)&&<><label>{t('science.path')} <select aria-label={t('science.path')} value={selectedPath??''} onChange={e=>setPath(e.target.value)}>{paths.map((p:Data)=><option key={p.path_id}>{p.path_id}</option>)}</select></label><label>{t('science.crossing')} <input aria-label={t('science.crossing')} type="number" min="0" max="100" value={crossing} onChange={e=>setCrossing(Number(e.target.value))}/></label></>}{kind==='sensor-imaging'&&<><SensorEditor value={sensor} onChange={setSensor}/><label>{t('science.stop')} <input value={stop} onChange={e=>setStop(e.target.value)}/></label></>}{kind==='chromatic-aberration'&&<><ChromaticEditor value={chromatic} onChange={setChromatic}/><label>{t('science.stop')} <input value={stop} onChange={e=>setStop(e.target.value)}/></label></>}<button disabled={busy||!report||!selectionValid} onClick={()=>void query()}>{t('science.run')} </button><button disabled={!current||busy} onClick={()=>void pin()}>{t('science.pin')} </button></div>
- {view==='results'?(report?<JsonFold label={t('json.calculationReport')} value={report} resetKey={report.taskId} />:<p>{t('science.noCalculation')} </p>):view==='compare'?<><h3>{t('science.compare')} </h3><p>{t('science.compareHelp')} </p>{pins.length===2&&JSON.stringify(pins[0].request)!==JSON.stringify(pins[1].request)&&<strong className="warning">{t('science.different')} </strong>}<div className="comparison">{pins.map(p=><section key={p.analysisId}><h3>{p.request.kind} · {p.analysisId}</h3>{p.taskId!==report?.taskId&&<strong className="warning">{t('science.historical')} </strong>}<p>{t('science.taskIdentity', { id: p.taskId })}<br/>{t('science.inputHash', { hash: p.inputSha256 })}</p><JsonFold label={t('json.pinnedSettings')} value={{settings:p.settings,environment:p.environment}} resetKey={p.analysisId} /><DataTable data={p.data??p.error}/></section>)}</div></>:view==='query'?current?<><p>{t('science.analysisIdentity', { id: current.analysisId, exit: current.command.exitCode ?? t('common.unknown') })}</p><button onClick={()=>void exportResult('json')}>{t('science.exportJson')} </button><button disabled={!svgExportSupported} onClick={()=>void exportResult('svg')}>{t(current.request.kind==='chromatic-aberration'?'science.exportCaSvg':'science.exportSvg')} </button><JsonFold label={t('json.querySettings')} value={current.settings} resetKey={current.analysisId} />{current.error&&<p className="warning">{current.error}</p>}{current.data&&current.request.kind==='sensor-imaging'&&<SensorResult data={current.data} focus={sensorFocus} onFocusChange={setSensorFocus}/>}{current.data&&current.request.kind==='chromatic-aberration'&&<ChromaticResult data={current.data}/>} {current.data&&['rays','wavefront'].includes(current.request.kind)&&<RayPlot data={current.data} wave={current.request.kind==='wavefront'}/>}<DataTable data={current.data}/></>:<p>{t('science.noQuery')} </p>:<>{report?<DataTable data={{summary:report.summary,simulation:activeScience?.['simulation_result.json'],displayErrors:report.scienceErrors}}/>:<p>{t('science.calculateHelp')} </p>}</>}
- </div></>
+export function ScienceAnalysis({
+  projectKey,
+  hasProject = false,
+  report,
+  externalAnalysis,
+  bridge,
+  busy,
+  onBusy,
+  onLog,
+  onEnsureReport,
+}: {
+  projectKey?: string
+  hasProject?: boolean
+  report: Data | null
+  externalAnalysis?: Data | null
+  bridge?: ProjectBridge
+  busy: boolean
+  onBusy: (v: boolean) => void
+  onLog: (v: string) => void
+  onEnsureReport?: () => Promise<Data | null>
+}) {
+  const { t } = useI18n()
+
+  const [kind, setKind] = useState('describe')
+  const [monitor, setMonitor] = useState('')
+  const [path, setPath] = useState('')
+  const [crossing, setCrossing] = useState(0)
+  const [analysis, setAnalysis] = useState<Data | null>(null)
+  const [pinState, setPinState] = useState<{ key?: string; values: Data[] }>({ values: [] })
+  const [view, setView] = useState('overview')
+  const [sensor, setSensor] = useState(defaultSensor)
+  const [chromatic, setChromatic] = useState(defaultChromatic)
+  const [sensorFocus, setSensorFocus] = useState<SensorChartFocus>('all')
+  const [stop, setStop] = useState('')
+  const [runConfig, setRunConfig] = useState('')
+  const [paramsOpen, setParamsOpen] = useState(false)
+  const [runningChart, setRunningChart] = useState(false)
+
+  useEffect(() => {
+    if (!externalAnalysis || !externalAnalysis.analysisId) return
+    const req = externalAnalysis.request
+    if (typeof req?.kind === 'string') { setKind(req.kind); if (req.kind === 'sensor-imaging') setSensorFocus('all') }
+    if (typeof req?.configuration === 'string') setRunConfig(req.configuration)
+    if (typeof req?.monitor === 'string') setMonitor(req.monitor)
+    if (typeof req?.path === 'string') setPath(req.path)
+    if (typeof req?.crossing === 'number' && Number.isInteger(req.crossing)) setCrossing(req.crossing)
+    if (req?.sensor && typeof req.sensor === 'object') setSensor(req.sensor)
+    if (req?.chromatic && typeof req.chromatic === 'object') setChromatic(req.chromatic)
+    setAnalysis(externalAnalysis)
+    setParamsOpen(false)
+    setView('query')
+  }, [externalAnalysis])
+
+  const runConfigs: string[] = Array.isArray(report?.runConfigurations) ? report.runConfigurations : []
+  const selectedRunConfig = runConfigs.includes(runConfig) ? runConfig : (report?.activeConfiguration ?? runConfigs[0] ?? '')
+  const activeScience = (selectedRunConfig && report?.configurationScience?.[selectedRunConfig]) || report?.science
+  const pins = pinState.key === projectKey ? pinState.values : []
+  // Component-local single-flight state survives StrictMode effect replay, not project lifetimes.
+  const readHistory = useRef(historyReader()).current
+  useLayoutEffect(() => {
+    let active = true
+    let retry: ReturnType<typeof setTimeout> | undefined
+    setPinState({ key: projectKey, values: [] })
+    const load = async () => {
+      if (!active || !bridge || !projectKey) return
+      try {
+        const r = await readHistory(bridge, projectKey)
+        if (!active) return
+        if (r.status === 'ok') setPinState({ key: projectKey, values: r.value as Data[] })
+        else if (r.code === 'BUSY') retry = setTimeout(() => void load(), 100)
+        else onLog(r.message)
+      } catch (e) { if (active) onLog(e instanceof Error ? e.message : t('science.historyFailed')) }
+    }
+    void load()
+    return () => { active = false; clearTimeout(retry) }
+  }, [bridge, projectKey, readHistory])
+
+  const needsMonitor = ['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration'].includes(kind)
+  const scene = activeScience?.['optical_scene.json']
+  const { monitors, paths, selectedMonitor, selectedPath, validCrossing } = resolveSelection(scene, monitor, path, crossing)
+  const selectionValid = (!needsMonitor || !!selectedMonitor) && (!['rays', 'wavefront'].includes(kind) || (!!selectedPath && validCrossing))
+  const current = analysis?.taskId === report?.taskId ? analysis : null
+
+  async function executeQuery(targetKind = kind, stopOverride?: string, allowAutoCalculate = false) {
+    if (!bridge || busy) return
+    setAnalysis(null)
+    setView('query')
+    onBusy(true)
+    setRunningChart(true)
+    try {
+      let targetReport = report
+      if (!targetReport && allowAutoCalculate && onEnsureReport) {
+        targetReport = await onEnsureReport()
+      }
+      if (!targetReport) return
+      const tRunConfigs: string[] = Array.isArray(targetReport?.runConfigurations) ? targetReport.runConfigurations : []
+      const tConfig = tRunConfigs.includes(runConfig) ? runConfig : (targetReport?.activeConfiguration ?? tRunConfigs[0] ?? '')
+      const tScience = (tConfig && targetReport?.configurationScience?.[tConfig]) || targetReport?.science
+      const tScene = tScience?.['optical_scene.json']
+      const resolved = resolveSelection(tScene, monitor, path, crossing)
+      const tNeedsMonitor = ['rays', 'wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration'].includes(targetKind)
+      const tValid = (!tNeedsMonitor || !!resolved.selectedMonitor) && (!['rays', 'wavefront'].includes(targetKind) || (!!resolved.selectedPath && resolved.validCrossing))
+      if (!tValid) return
+
+      const effectiveStop = stopOverride !== undefined ? stopOverride : stop
+      const request: any = {
+        taskId: targetReport.taskId,
+        kind: targetKind,
+        ...(tRunConfigs.length && tConfig ? { configuration: tConfig } : {}),
+      }
+      if (tNeedsMonitor) request.monitor = resolved.selectedMonitor
+      if (['rays', 'wavefront'].includes(targetKind)) {
+        request.path = resolved.selectedPath
+        request.crossing = crossing
+      }
+      if (targetKind === 'sensor-imaging') Object.assign(request, { sensor, ...(effectiveStop ? { stop: effectiveStop } : {}) })
+      if (targetKind === 'chromatic-aberration') Object.assign(request, { chromatic, ...(effectiveStop ? { stop: effectiveStop } : {}) })
+
+      let r = await bridge.analyze(request)
+      for (let attempt = 0; r.status === 'error' && r.code === 'BUSY' && attempt < 15; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 80))
+        r = await bridge.analyze(request)
+      }
+      if (r.status === 'ok') {
+        setAnalysis(r.value as Data)
+        setParamsOpen(false)
+        setView('query')
+        onLog(t('science.returned', { taskId: targetReport.taskId }))
+      } else {
+        onLog(r.message)
+      }
+    } catch (e) {
+      onLog(e instanceof Error ? e.message : t('science.queryFailed'))
+    } finally {
+      setRunningChart(false)
+      onBusy(false)
+    }
+  }
+
+  const pin = async () => {
+    if (current && bridge) {
+      const r = await bridge.pin(current.analysisId)
+      if (r.status === 'ok') setPinState({ key: projectKey, values: r.value as Data[] })
+      else onLog(r.message)
+    }
+  }
+
+  const exportResult = async (format: 'json' | 'svg') => {
+    if (current && bridge) {
+      const r = await bridge.exportAnalysis({ id: current.analysisId, format })
+      onLog(r.status === 'error' ? r.message : t('science.exportComplete'))
+    }
+  }
+
+  const selectQuickShortcut = (nextKind: string, nextFocus?: SensorChartFocus) => {
+    setView('query')
+    if (nextKind === 'sensor-imaging' && current?.request?.kind === 'sensor-imaging' && !current.error) {
+      setKind('sensor-imaging')
+      setSensorFocus(prev => nextFocus && prev === nextFocus ? 'all' : (nextFocus ?? 'all'))
+      return
+    }
+    if (nextKind !== kind) {
+      setKind(nextKind)
+      setAnalysis(null)
+    }
+    if (nextKind === 'sensor-imaging') {
+      setSensorFocus(nextFocus ?? 'all')
+    }
+    if (!busy && bridge && (report || (hasProject && onEnsureReport))) {
+      void executeQuery(nextKind, undefined, true)
+    }
+  }
+
+  const analysisOptions = ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration'] as const
+  const kindLabelKeys = {
+    describe: 'science.describe',
+    'power-budget': 'science.powerBudget',
+    targets: 'science.targets',
+    readings: 'science.readings',
+    rays: 'science.rays',
+    wavefront: 'science.wavefront',
+    'sensor-imaging': 'science.sensorImaging',
+    'chromatic-aberration': 'science.chromaticAberration',
+  } as const
+  const hasVisualPlot = current && ['sensor-imaging', 'chromatic-aberration', 'rays', 'wavefront'].includes(current.request.kind)
+  const svgExportSupported = current && ['sensor-imaging', 'chromatic-aberration'].includes(current.request.kind)
+  const stopCandidates = stopCandidatesFromScene(scene)
+  const showStopSuggestions = !!current?.error && ['sensor-imaging', 'chromatic-aberration'].includes(current.request.kind) && !stop && stopCandidates.length > 0 && /stop/i.test(String(current.error))
+
+  return (
+    <>
+      <div className="tabs" role="tablist">
+        {(['overview', 'query', 'compare', 'results'] as const).map(v => (
+          <button type="button" role="tab" key={v} onClick={() => setView(v)} aria-selected={view === v}>
+            {t(({ overview: 'science.overview', query: 'science.query', compare: 'science.compareTab', results: 'science.results' } as const)[v])}
+          </button>
+        ))}
+      </div>
+      <div className="analysis-content" id="analysis-panel">
+        {report && (
+          <p className="analysis-task-meta">
+            <strong>{t('science.taskIdentity', { id: report.taskId })}</strong> · {t('science.execution', { exit: report.command?.exitCode ?? t('common.unknown') })}
+            <br /><small>{t('science.inputHash', { hash: report.inputSha256 })}</small>
+          </p>
+        )}
+
+        <div className="analysis-icon-bar" role="toolbar" aria-label={t('science.quickToolbar')}>
+          {ANALYSIS_QUICK_SHORTCUTS.map(item => {
+            const active = item.kind === 'sensor-imaging'
+              ? (kind === 'sensor-imaging' && (sensorFocus === item.sensorFocus || (sensorFocus === 'all' && item.id === 'mtf')))
+              : kind === item.kind
+            return (
+              <button key={item.id} type="button" className="analysis-icon-btn" disabled={busy} aria-pressed={active} onClick={() => selectQuickShortcut(item.kind, item.sensorFocus)}>
+                <OpticalAnalysisIcon icon={item.id} />
+                <span>{t(item.labelKey)}</span>
+              </button>
+            )
+          })}
+        </div>
+
+        <div className="query-form">
+          {runConfigs.length > 0 && (
+            <label>{t('science.runConfiguration')}
+              <select aria-label={t('science.runConfiguration')} value={selectedRunConfig} onChange={e => { setRunConfig(e.target.value); setAnalysis(null) }}>
+                {runConfigs.map(id => <option key={id} value={id}>{id}</option>)}
+              </select>
+            </label>
+          )}
+          <label>{t('science.analysis')}
+            <select aria-label={t('science.analysis')} value={kind} onChange={e => { setKind(e.target.value); if (e.target.value === 'sensor-imaging') setSensorFocus('all'); setAnalysis(null) }}>
+              {analysisOptions.map(k => <option key={k} value={k}>{t(kindLabelKeys[k])}</option>)}
+            </select>
+          </label>
+          {needsMonitor && (
+            <label>{t('science.monitor')}
+              <select aria-label={t('science.monitor')} value={selectedMonitor ?? ''} onChange={e => setMonitor(e.target.value)}>
+                {monitors.map((m: Data) => <option key={m.observation_id}>{m.observation_id}</option>)}
+              </select>
+            </label>
+          )}
+          {['rays', 'wavefront'].includes(kind) && (
+            <>
+              <label>{t('science.path')}
+                <select aria-label={t('science.path')} value={selectedPath ?? ''} onChange={e => setPath(e.target.value)}>
+                  {paths.map((p: Data) => <option key={p.path_id}>{p.path_id}</option>)}
+                </select>
+              </label>
+              <label>{t('science.crossing')}
+                <input aria-label={t('science.crossing')} type="number" min="0" max="100" value={crossing} onChange={e => setCrossing(Number(e.target.value))} />
+              </label>
+            </>
+          )}
+          <button className="primary" disabled={busy || !report || !selectionValid} onClick={() => void executeQuery()}>{t('science.run')} </button>
+          <button disabled={!current || busy} onClick={() => void pin()}>{t('science.pin')} </button>
+          {!report && hasProject && onEnsureReport && (
+            <button type="button" className="primary" disabled={busy} onClick={() => void executeQuery(kind, undefined, true)}>{t('science.autoRunCta')}</button>
+          )}
+          {kind === 'sensor-imaging' && (
+            <details className="analysis-params-drawer" open={paramsOpen} onToggle={e => setParamsOpen((e.currentTarget as HTMLDetailsElement).open)}>
+              <summary>{t('science.paramsSummarySensor', { colours: sensor.spectrum.length, fields: sensor.fields.length, freqs: sensor.frequencies_cyc_per_mm.length })}</summary>
+              <SensorEditor value={sensor} onChange={setSensor} />
+              <label>{t('science.stop')} <input value={stop} onChange={e => setStop(e.target.value)} /></label>
+            </details>
+          )}
+          {kind === 'chromatic-aberration' && (
+            <details className="analysis-params-drawer" open={paramsOpen} onToggle={e => setParamsOpen((e.currentTarget as HTMLDetailsElement).open)}>
+              <summary>{t('science.paramsSummaryCa', { colours: chromatic.wavelengths_nm.length, ref: chromatic.reference_wavelength_nm, fields: chromatic.fields.length })}</summary>
+              <ChromaticEditor value={chromatic} onChange={setChromatic} />
+              <label>{t('science.stop')} <input value={stop} onChange={e => setStop(e.target.value)} /></label>
+            </details>
+          )}
+        </div>
+
+        {runningChart && (
+          <div className="analysis-loading-card" role="status">{t('science.runningChart')}</div>
+        )}
+
+        {view === 'results' ? (
+          report ? <JsonFold label={t('json.calculationReport')} value={report} resetKey={report.taskId} /> : <p>{t('science.noCalculation')} </p>
+        ) : view === 'compare' ? (
+          <>
+            <h3>{t('science.compare')} </h3>
+            <p>{t('science.compareHelp')} </p>
+            {pins.length === 2 && JSON.stringify(pins[0].request) !== JSON.stringify(pins[1].request) && <strong className="warning">{t('science.different')} </strong>}
+            <div className="comparison">
+              {pins.map(p => (
+                <section key={p.analysisId}>
+                  <h3>{p.request.kind} · {p.analysisId}</h3>
+                  {p.taskId !== report?.taskId && <strong className="warning">{t('science.historical')} </strong>}
+                  <p>{t('science.taskIdentity', { id: p.taskId })}<br />{t('science.inputHash', { hash: p.inputSha256 })}</p>
+                  <JsonFold label={t('json.pinnedSettings')} value={{ settings: p.settings, environment: p.environment }} resetKey={p.analysisId} />
+                  <DataTable data={p.data ?? p.error} />
+                </section>
+              ))}
+            </div>
+          </>
+        ) : view === 'query' ? (
+          current ? (
+            <>
+              <div className="analysis-result-toolbar">
+                <span>{t('science.analysisIdentity', { id: current.analysisId, exit: current.command.exitCode ?? t('common.unknown') })}</span>
+                <div className="actions">
+                  <button onClick={() => void exportResult('json')}>{t('science.exportJson')} </button>
+                  <button disabled={!svgExportSupported} onClick={() => void exportResult('svg')}>{t(current.request.kind === 'chromatic-aberration' ? 'science.exportCaSvg' : 'science.exportSvg')} </button>
+                </div>
+              </div>
+              {current.error && <p className="warning">{current.error}</p>}
+              {showStopSuggestions && (
+                <div className="stop-suggestion-box">
+                  <p>{t('science.stopHint')}</p>
+                  <div className="preset-bar">
+                    {stopCandidates.map(cand => (
+                      <button key={cand} type="button" className="chip" disabled={busy} onClick={() => { setStop(cand); void executeQuery(current.request.kind, cand, false) }}>
+                        {cand}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {current.data && current.request.kind === 'sensor-imaging' && <SensorResult data={current.data} focus={sensorFocus} onFocusChange={setSensorFocus} />}
+              {current.data && current.request.kind === 'chromatic-aberration' && <ChromaticResult data={current.data} />}
+              {current.data && ['rays', 'wavefront'].includes(current.request.kind) && <RayPlot data={current.data} wave={current.request.kind === 'wavefront'} />}
+              {hasVisualPlot ? (
+                <details className="analysis-raw-drawer">
+                  <summary>{t('science.rawSummary')}</summary>
+                  <JsonFold label={t('json.querySettings')} value={current.settings} resetKey={current.analysisId} />
+                  <DataTable data={current.data} />
+                </details>
+              ) : (
+                <>
+                  <JsonFold label={t('json.querySettings')} value={current.settings} resetKey={current.analysisId} />
+                  <DataTable data={current.data} />
+                </>
+              )}
+            </>
+          ) : !runningChart ? (
+            <div className="analysis-empty-prompt">
+              <p>{t('science.clickIconHint')}</p>
+              <p>{t('science.noQuery')} </p>
+            </div>
+          ) : null
+        ) : (
+          report ? (
+            <>
+              <p className="source-note">{t('science.clickIconHint')}</p>
+              <DataTable data={{ summary: report.summary, simulation: activeScience?.['simulation_result.json'], displayErrors: report.scienceErrors }} />
+            </>
+          ) : (
+            <p>{t('science.calculateHelp')} </p>
+          )
+        )}
+      </div>
+    </>
+  )
 }

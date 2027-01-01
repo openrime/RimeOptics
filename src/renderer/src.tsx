@@ -314,6 +314,23 @@ export function WorkspaceApp() {
     finally { setBusy(false) }
   }
 
+  async function ensureCalculatedForAnalysis(): Promise<any | null> {
+    if (result) return result
+    if (!bridge || !project) return null
+    let response = await bridge.run()
+    for (let attempt = 0; response.status === 'error' && response.code === 'BUSY' && attempt < 15; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 80))
+      response = await bridge.run()
+    }
+    if (response.status === 'error') {
+      log(response.message)
+      return null
+    }
+    setResult(response.value)
+    log(t('app.calculated'))
+    return response.value
+  }
+
   async function importDeclaredFile(name: string) {
     if (!bridge || busy) return
     setBusy(true)
@@ -588,7 +605,7 @@ export function WorkspaceApp() {
                   <OpticalLayout report={result} onSelect={setSelected} />
                 </section>
                 <section id="workspace-panel-analysis" role="tabpanel" aria-labelledby="workspace-tab-analysis" className="analysis-area workspace-tab-panel" hidden={workspaceTab !== 'analysis'}>
-                  <ScienceAnalysis projectKey={project?.sessionId} report={result} externalAnalysis={externalAnalysis} bridge={bridge} busy={busy} onBusy={setBusy} onLog={log} />
+                  <ScienceAnalysis projectKey={project?.sessionId} hasProject={!!project} report={result} externalAnalysis={externalAnalysis} bridge={bridge} busy={busy} onBusy={setBusy} onLog={log} onEnsureReport={ensureCalculatedForAnalysis} />
                 </section>
               </>
             )}

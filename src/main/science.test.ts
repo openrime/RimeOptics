@@ -12,11 +12,28 @@ it('accepts only registered bounded analysis options, never renderer paths', () 
  const ca = chromaticSettings({taskId,kind:'chromatic-aberration',monitor:'sensor',stop:'DOUBLET/STOP-stop'})
  expect(ca.wavelengths_nm).toEqual([486.13, 532, 587.56, 656.27])
  expect(ca.stop_surface_id).toBe('DOUBLET/STOP-stop')
+ expect('coaxial_tolerance' in ca).toBe(false)
+ const caRelaxed = chromaticSettings({
+   taskId,
+   kind: 'chromatic-aberration',
+   monitor: 'sensor',
+   chromatic: {
+     wavelengths_nm: [486.13, 587.56, 656.27],
+     reference_wavelength_nm: 587.56,
+     fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }],
+     coaxial_tolerance: { lateral_mm: 0.5, tilt_rad: 0.02 },
+   },
+ })
+ expect(caRelaxed.coaxial_tolerance).toEqual({ lateral_mm: 0.5, tilt_rad: 0.02 })
  expect(() => validateChromatic({ wavelengths_nm: [486.13, 587.56, 656.27], reference_wavelength_nm: 587.56, fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }] })).not.toThrow()
+ expect(() => validateChromatic({ wavelengths_nm: [486.13, 587.56, 656.27], reference_wavelength_nm: 587.56, fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }], coaxial_tolerance: { lateral_mm: 0.5, tilt_rad: 0.02 } })).not.toThrow()
  for(const badCa of [
    { wavelengths_nm: [587.56], reference_wavelength_nm: 587.56, fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }] },
    { wavelengths_nm: [656.27, 486.13], reference_wavelength_nm: 587.56, fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }] },
    { wavelengths_nm: [486.13, 587.56], reference_wavelength_nm: 587.56, fields: [{ field_id: 'dup', angle_deg: 0, azimuth_deg: 0 }, { field_id: 'dup', angle_deg: 5, azimuth_deg: 0 }] },
+   { wavelengths_nm: [486.13, 587.56], reference_wavelength_nm: 587.56, fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }], coaxial_tolerance: { lateral_mm: 0, tilt_rad: 0.02 } },
+   { wavelengths_nm: [486.13, 587.56], reference_wavelength_nm: 587.56, fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }], coaxial_tolerance: { lateral_mm: 0.5, tilt_rad: 0.5 } },
+   { wavelengths_nm: [486.13, 587.56], reference_wavelength_nm: 587.56, fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }], coaxial_tolerance: { lateral_mm: 0.5, tilt_rad: 0.02, extra: 1 } },
    { wavelengths_nm: [486.13, 587.56], reference_wavelength_nm: 587.56, fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }], extra: 'C:/path' },
  ]) expect(() => validateChromatic(badCa)).toThrow()
  for(const r of [{taskId,kind:'rays',run_dir:'C:/other'},{taskId,kind:'power-budget',samples:20},{taskId,kind:'sensor-imaging',monitor:'output',samples:1000},{taskId,kind:'wavefront'},{taskId,kind:'chromatic-aberration'},{taskId,kind:'chromatic-aberration',monitor:'sensor',crossing:1},{taskId,kind:'rays',crossing:NaN}]) expect(()=>validateAnalysis(r)).toThrow()

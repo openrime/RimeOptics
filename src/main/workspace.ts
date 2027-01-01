@@ -173,6 +173,19 @@ afocal = False
 ref_bfl = None
 ref_efl = None
 axial_span = None
+explicit_tol_cfg = cfg.get('coaxial_tolerance')
+used_tol = None
+if isinstance(explicit_tol_cfg, dict) and isinstance(explicit_tol_cfg.get('lateral_mm'), (int, float)) and isinstance(explicit_tol_cfg.get('tilt_rad'), (int, float)):
+    used_tol = {
+        'lateral_mm': float(explicit_tol_cfg['lateral_mm']),
+        'tilt_rad': float(explicit_tol_cfg['tilt_rad']),
+    }
+long_basis = (
+    f"os-optics paraxial_analysis with explicit relaxed coaxial_tolerance (lateral <= {used_tol['lateral_mm']} mm, tilt <= {used_tol['tilt_rad']} rad)"
+    if used_tol is not None
+    else 'os-optics paraxial_analysis rear_focal_point_mm projected along outgoing optical axis relative to reference wavelength'
+)
+modeled_sample_status = 'APPROXIMATE_COAXIAL' if used_tol is not None else 'MODELED'
 
 if train_components and isinstance(doc, dict):
     def eval_parax(wl_nm, tol):
@@ -182,13 +195,7 @@ if train_components and isinstance(doc, dict):
         reply, _ = call_method('paraxial_analysis', {'document': doc, 'request': preq})
         return reply
 
-    used_tol = None
-    pref = eval_parax(ref_wl, None)
-    if pref.get('ok') is False:
-        pref_relaxed = eval_parax(ref_wl, {'lateral_mm': 1.0, 'tilt_rad': 0.05})
-        if pref_relaxed.get('ok') is not False and isinstance(pref_relaxed.get('system'), dict):
-            pref = pref_relaxed
-            used_tol = {'lateral_mm': 1.0, 'tilt_rad': 0.05}
+    pref = eval_parax(ref_wl, used_tol)
 
     sys_ref = pref.get('system') if isinstance(pref, dict) else None
     if pref.get('ok') is False or not isinstance(sys_ref, dict):
@@ -220,7 +227,7 @@ if train_components and isinstance(doc, dict):
                 shifts.append(fshift)
                 long_samples.append({
                     'wavelength_nm': wl,
-                    'status': 'MODELED',
+                    'status': modeled_sample_status,
                     'efl_mm': float(sw['efl_mm']) if isinstance(sw.get('efl_mm'), (int, float)) else None,
                     'sensor_efl_mm': sefl,
                     'bfl_mm': float(sw['bfl_mm']) if isinstance(sw.get('bfl_mm'), (int, float)) else None,
@@ -240,7 +247,7 @@ if train_components and isinstance(doc, dict):
                     'reason': 'WAVELENGTH_OUT_OF_BAND_OR_PARAXIAL_REFUSED',
                 })
         if shifts:
-            long_status = 'MODELED'
+            long_status = modeled_sample_status
             axial_span = max(shifts) - min(shifts)
 else:
     long_reason = 'NO_OPTICAL_TRAIN_COMPONENTS'
@@ -270,10 +277,11 @@ out_doc = {
     'train_components': train_components,
     'longitudinal': {
         'status': long_status,
-        'basis': 'os-optics paraxial_analysis rear_focal_point_mm projected along outgoing optical axis relative to reference wavelength',
+        'basis': long_basis,
         'unit': 'mm',
         'reason': long_reason,
         'afocal': afocal,
+        'coaxial_tolerance': used_tol,
         'reference_bfl_mm': ref_bfl,
         'reference_efl_mm': ref_efl,
         'axial_span_mm': axial_span,

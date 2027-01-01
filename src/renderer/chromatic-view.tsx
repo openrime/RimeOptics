@@ -91,6 +91,49 @@ export function ChromaticEditor({ value, onChange }: { value: ChromaticRequest; 
         </tbody>
       </table>
       <button type="button" disabled={value.fields.length >= 16} onClick={() => set({ fields: [...value.fields, { field_id: `field-${value.fields.length + 1}`, angle_deg: 5, azimuth_deg: 0 }] })}>{t('sensor.addField')}</button>
+      <label>
+        <input
+          type="checkbox"
+          checked={value.coaxial_tolerance !== undefined}
+          onChange={e => {
+            if (e.target.checked) {
+              set({ coaxial_tolerance: { lateral_mm: 0.5, tilt_rad: 0.02 } })
+            } else {
+              const { coaxial_tolerance: _, ...rest } = value
+              onChange(rest)
+            }
+          }}
+        />
+        {' '}{t('ca.relaxCoaxial')}
+      </label>
+      {value.coaxial_tolerance !== undefined && (
+        <div className="preset-bar">
+          <label>
+            {t('ca.coaxialLateralMm')}
+            <input
+              aria-label={t('ca.coaxialLateralMm')}
+              type="number"
+              step="0.01"
+              min="0.000001"
+              max="10"
+              value={value.coaxial_tolerance.lateral_mm}
+              onChange={e => set({ coaxial_tolerance: { ...value.coaxial_tolerance!, lateral_mm: Number(e.target.value) } })}
+            />
+          </label>
+          <label>
+            {t('ca.coaxialTiltRad')}
+            <input
+              aria-label={t('ca.coaxialTiltRad')}
+              type="number"
+              step="0.001"
+              min="0.000001"
+              max="0.2"
+              value={value.coaxial_tolerance.tilt_rad}
+              onChange={e => set({ coaxial_tolerance: { ...value.coaxial_tolerance!, tilt_rad: Number(e.target.value) } })}
+            />
+          </label>
+        </div>
+      )}
     </fieldset>
   )
 }
@@ -125,6 +168,12 @@ export function ChromaticResult({ data }: { data: NativeData }) {
   const latY = (um: number) => 125 - (um / latMaxAbs) * 85
 
   const dashStyles = [undefined, '6 3', '3 3', '8 3 2 3', '4 2']
+  const multiAzimuth = parsed.lateralCurves.some(c => c.azimuthDeg !== null)
+  const legendCols = multiAzimuth ? 4 : 5
+  const legendColWidth = multiAzimuth ? 160 : 122
+  const legendRows = Math.max(1, Math.ceil(parsed.lateralCurves.length / legendCols))
+  const latSvgHeight = 249 + legendRows * 16
+  const approxCoaxial = parsed.coaxialTolerance !== null || parsed.longitudinalStatus === 'APPROXIMATE_COAXIAL'
 
   return (
     <div className="chromatic-results">
@@ -135,7 +184,7 @@ export function ChromaticResult({ data }: { data: NativeData }) {
         </div>
         <div className="ca-metric-card">
           <span>{t('ca.summaryAxialSpan')}</span>
-          <strong>{parsed.axialSpanUm !== null ? `${parsed.axialSpanUm.toFixed(2)} µm` : t('common.unavailable')}</strong>
+          <strong>{parsed.axialSpanUm !== null ? `${parsed.axialSpanUm.toFixed(2)} µm${approxCoaxial ? ' (APPROX)' : ''}` : t('common.unavailable')}</strong>
         </div>
         <div className="ca-metric-card">
           <span>{t('ca.summaryMaxLateral')}</span>
@@ -149,6 +198,14 @@ export function ChromaticResult({ data }: { data: NativeData }) {
 
       <section className="chart-block">
         <h3>{t('ca.longTitle')}</h3>
+        {approxCoaxial && (
+          <p className="warning">
+            {t('ca.approxCoaxialWarning', {
+              lateral: parsed.coaxialTolerance?.lateral_mm ?? '?',
+              tilt: parsed.coaxialTolerance?.tilt_rad ?? '?',
+            })}
+          </p>
+        )}
         {validLong.length > 0 ? (
           <>
             <svg className="ca-longitudinal-plot optics-chart-svg" viewBox="0 0 720 245" aria-label={t('ca.longAria')}>
@@ -191,7 +248,7 @@ export function ChromaticResult({ data }: { data: NativeData }) {
         <h3>{t('ca.latTitle')}</h3>
         {validLat.length > 0 ? (
           <>
-            <svg className="ca-lateral-plot optics-chart-svg" viewBox="0 0 720 265" aria-label={t('ca.latAria')}>
+            <svg className="ca-lateral-plot optics-chart-svg" viewBox={`0 0 720 ${latSvgHeight}`} aria-label={t('ca.latAria')}>
               <path d="M68 35V212H680" stroke="currentColor" fill="none" />
               <line x1="68" y1={latY(0)} x2="680" y2={latY(0)} stroke="currentColor" strokeOpacity="0.38" strokeDasharray="4 3" />
               {minDeg < 0 && maxDeg > 0 && (
@@ -208,23 +265,26 @@ export function ChromaticResult({ data }: { data: NativeData }) {
               {parsed.lateralCurves.map((curve, cIdx) => {
                 const color = wavelengthStrokeColor(curve.wavelengthNm, cIdx)
                 const coords = curve.points.map(p => p.radialShiftUm !== null ? [latX(p.xDeg), latY(p.radialShiftUm)] as const : null)
-                const dash = curve.isReference ? '2 3' : dashStyles[cIdx % dashStyles.length]
+                const dash = curve.isReference ? '2 3' : dashStyles[(multiAzimuth ? curve.azimuthIndex : cIdx) % dashStyles.length]
+                const legX = 56 + (cIdx % legendCols) * legendColWidth
+                const legY = 260 + Math.floor(cIdx / legendCols) * 16
                 return (
-                  <g key={curve.wavelengthNm} stroke={color} fill={color}>
+                  <g key={curve.key} stroke={color} fill={color}>
                     {coords.map((pt, j) => {
                       if (!pt) return null
                       const prev = j > 0 ? coords[j - 1] : null
                       const p = curve.points[j]
                       return (
-                        <g key={`${curve.wavelengthNm}/${p.fieldId}`}>
+                        <g key={`${curve.key}/${p.fieldId}`}>
                           {prev && <line x1={prev[0]} y1={prev[1]} x2={pt[0]} y2={pt[1]} strokeWidth={curve.isReference ? 1.1 : 1.75} strokeDasharray={dash} />}
                           <circle cx={pt[0]} cy={pt[1]} r={curve.isReference ? 2.6 : 3.5}>
-                            <title>{`${curve.wavelengthNm} nm · ${p.fieldId} (${p.angleDeg}°, az ${p.azimuthDeg}°) · Δhr = ${p.radialShiftUm!.toFixed(3)} µm · |Δh| = ${p.magnitudeUm?.toFixed(3) ?? '?'} µm`}</title>
+                            <title>{`${curve.label} · ${p.fieldId} (${p.angleDeg}°, az ${p.azimuthDeg}°) · Δhr = ${p.radialShiftUm!.toFixed(3)} µm · |Δh| = ${p.magnitudeUm?.toFixed(3) ?? '?'} µm`}</title>
                           </circle>
                         </g>
                       )
                     })}
-                    <text x={74 + (cIdx % 5) * 122} y="260" stroke="none" fontSize="11">{curve.wavelengthNm} nm{curve.isReference ? ' (ref)' : ''}</text>
+                    <line x1={legX} y1={legY - 4} x2={legX + 12} y2={legY - 4} strokeWidth={curve.isReference ? 1.2 : 1.75} strokeDasharray={dash} />
+                    <text x={legX + 16} y={legY} stroke="none" fontSize="10.5">{curve.label}</text>
                   </g>
                 )
               })}
@@ -260,7 +320,7 @@ export function ChromaticResult({ data }: { data: NativeData }) {
         </tbody>
       </table>
 
-      {parsed.lateralCurves.length > 0 && parsed.lateralCurves[0].points.length > 0 && (
+      {parsed.lateralRows.length > 0 && (
         <table className="science-table">
           <caption>{t('ca.tableLatCaption')}</caption>
           <thead>
@@ -273,15 +333,15 @@ export function ChromaticResult({ data }: { data: NativeData }) {
             </tr>
           </thead>
           <tbody>
-            {parsed.lateralCurves.flatMap(curve => curve.points.map(pt => (
-              <tr key={`${pt.fieldId}/${curve.wavelengthNm}`}>
+            {parsed.lateralRows.map(pt => (
+              <tr key={`${pt.fieldId}/${pt.wavelengthNm}`}>
                 <td>{`${pt.fieldId} (${pt.angleDeg}°, az ${pt.azimuthDeg}°)`}</td>
-                <td style={{ color: wavelengthStrokeColor(curve.wavelengthNm) }}>{curve.wavelengthNm}</td>
+                <td style={{ color: wavelengthStrokeColor(pt.wavelengthNm) }}>{pt.wavelengthNm}</td>
                 <td>{pt.radialShiftUm !== null ? pt.radialShiftUm.toFixed(3) : t('common.null')}</td>
                 <td>{pt.magnitudeUm !== null ? pt.magnitudeUm.toFixed(3) : t('common.null')}</td>
                 <td>{pt.hitMm ? `[${pt.hitMm[0].toFixed(4)}, ${pt.hitMm[1].toFixed(4)}]` : (pt.reason ?? pt.status)}</td>
               </tr>
-            )))}
+            ))}
           </tbody>
         </table>
       )}

@@ -124,7 +124,7 @@ it('projects rectangular OPTIC_BODY, solid polyhedron and keeps ELEMENT_MARKER a
  expect(outlinePoints(marker)).toBeNull()
 })
 it('malformed sensor, ray and scene plot documents display diagnostics instead of throwing',()=>{
- for(const data of [{positions:{}},{positions:[{sensor_shift_mm:0,fields:{}}]},{positions:[{sensor_shift_mm:0,fields:[{field_id:'a',mtf:{}}]}]},{focal_length:{value:{}}}])
+ for(const data of [{ok:false,error:{code:'STOP_REQUIRED'}},{error:'refused'},{positions:{}},{positions:[{sensor_shift_mm:0,fields:{}}]},{positions:[{sensor_shift_mm:0,fields:[{field_id:'a',mtf:{}}]}]},{focal_length:{value:{}}}])
  expect(renderLocalized(createElement(SensorResult,{data}))).toContain('Malformed scientific sensor fields')
  for(const data of [{rows:{}},{rows:[null]},{rays:{}}]) expect(renderLocalized(createElement(RayPlot,{data,wave:'rays' in data}))).toContain('Malformed scientific ray fields')
  for(const badScene of [
@@ -203,6 +203,65 @@ it('renders optical analysis icon switcher, distortion/grid/illumination charts 
  expect(caHtml).toContain('class="ca-lateral-plot optics-chart-svg"')
  expect(caHtml).toContain('DOUBLET → POLYMER')
  expect(caHtml).toContain('22.60 µm')
+
+ // Strict non-coaxial refusal renders explicit unavailability diagnostic without fabricating a longitudinal curve
+ const strictRefusedCa={
+  ...caDoc,
+  longitudinal:{
+   status:'UNAVAILABLE',
+   reason:'POLYMER lateral offset 0.03 mm exceeds coaxial tolerance',
+   coaxial_tolerance:null,
+   axial_span_mm:null,
+   samples:caDoc.wavelengths_nm.map(w=>({wavelength_nm:w,status:'UNAVAILABLE',focus_shift_mm:null,bfl_mm:null,efl_mm:null,sensor_efl_mm:19.99,reason:'POLYMER lateral offset 0.03 mm exceeds coaxial tolerance'})),
+  },
+ }
+ const refusedHtml=renderLocalized(createElement(ChromaticResult,{data:strictRefusedCa}))
+ expect(refusedHtml).not.toContain('class="ca-longitudinal-plot optics-chart-svg"')
+ expect(refusedHtml).toContain('Longitudinal CA curve unavailable: POLYMER lateral offset 0.03 mm exceeds coaxial tolerance')
+
+ // Explicit relaxed tolerance + multi-azimuth fields render APPROXIMATE_COAXIAL warning and per-azimuth legend items
+ const approxMultiAzCa={
+  ...caDoc,
+  longitudinal:{
+   ...caDoc.longitudinal,
+   status:'APPROXIMATE_COAXIAL',
+   coaxial_tolerance:{lateral_mm:0.1,tilt_rad:0.01},
+  },
+  lateral:{
+   status:'MODELED',
+   max_displacement_mm:0.005,
+   fields:[
+    caDoc.lateral.fields[0],
+    {...caDoc.lateral.fields[1],field_id:'f5_0',angle_deg:5,azimuth_deg:0},
+    {...caDoc.lateral.fields[1],field_id:'f5_90',angle_deg:5,azimuth_deg:90},
+    {...caDoc.lateral.fields[1],field_id:'f10_0',angle_deg:10,azimuth_deg:0},
+    {...caDoc.lateral.fields[1],field_id:'f10_90',angle_deg:10,azimuth_deg:90},
+   ],
+  },
+ }
+ const approxHtml=renderLocalized(createElement(ChromaticResult,{data:approxMultiAzCa}))
+ expect(approxHtml).toContain('APPROXIMATE_COAXIAL')
+ expect(approxHtml).toContain('0.1 mm')
+ expect(approxHtml).toContain('0.01 rad')
+ expect(approxHtml).toContain('486.13 nm · az 0°')
+ expect(approxHtml).toContain('486.13 nm · az 90°')
+
+ // 3x3 grid with missing top-center node g_0_1 renders 10 polylines (5 ideal + 5 actual) instead of 12 bridging polylines
+ const coords=[-2,0,2]
+ const gridFields:any[]=[], gridPosFields:any[]=[]
+ for(const [ri,v] of coords.entries()){
+  for(const [ci,u] of coords.entries()){
+   const id=u===0&&v===0?'axis':`g_${ri}_${ci}`
+   const angle_deg=Math.atan(Math.hypot(u*0.05,v*0.05))*180/Math.PI
+   const azimuth_deg=angle_deg===0?0:Math.atan2(v,u)*180/Math.PI
+   gridFields.push({field_id:id,angle_deg,azimuth_deg})
+   gridPosFields.push(id==='g_0_1'
+    ? {field_id:id,chief_ray:{status:'UNAVAILABLE',value:null},distortion:{measured_focal_length:{status:'UNAVAILABLE',reason:'CLIPPED'}}}
+    : {field_id:id,chief_ray:{status:'MODELED',value:[u*0.98,v*0.98]},distortion:{measured_focal_length:u===0&&v===0?{status:'UNAVAILABLE',reason:'ON_AXIS'}:{status:'MODELED',value:-0.02,ideal_mm:[u,v],displacement_mm:[u*0.98,v*0.98]}}})
+  }
+ }
+ const brokenGridHtml=renderLocalized(createElement(SensorResult,{data:{fields:gridFields,positions:[{sensor_shift_mm:0,fields:gridPosFields}]},focus:'distortion'}))
+ expect(brokenGridHtml.match(/<polyline /g)).toHaveLength(10)
 })
 
 function renderLocalized(children: ReactNode) { return renderToStaticMarkup(createElement(I18nProvider, { initialLocale: 'en', children })) }
