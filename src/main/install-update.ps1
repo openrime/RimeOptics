@@ -18,6 +18,20 @@ function Resolve-CanonicalPath([string]$PathValue) {
     return $full.TrimEnd('\', '/')
 }
 
+function Get-Sha256Hex([string]$LiteralPath) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($LiteralPath)
+        try {
+            return [System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Get-ApplicationProcesses([string]$Name, [string]$Executable) {
     foreach ($candidate in [System.Diagnostics.Process]::GetProcessesByName($Name)) {
         try {
@@ -138,7 +152,7 @@ try {
     }
 
     if (-not [string]::Equals(
-        (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash, $Digest,
+        (Get-Sha256Hex $Installer), $Digest,
         [System.StringComparison]::OrdinalIgnoreCase
     )) {
         throw 'Installer SHA-256 verification failed.'
@@ -160,7 +174,7 @@ try {
         if (Test-Path -LiteralPath $nextTemp) { Remove-Item -LiteralPath $nextTemp -Force }
         [System.IO.File]::Copy($Installer, $nextTemp, $true)
         if (-not [string]::Equals(
-            (Get-FileHash -LiteralPath $nextTemp -Algorithm SHA256).Hash, $Digest,
+            (Get-Sha256Hex $nextTemp), $Digest,
             [System.StringComparison]::OrdinalIgnoreCase
         )) {
             Remove-Item -LiteralPath $nextTemp -Force -ErrorAction SilentlyContinue

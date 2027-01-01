@@ -157,6 +157,7 @@ public class InstallerProbe {
             stdio: 'ignore',
             env: {
               ...process.env,
+              PSModulePath: 'C:\\NonExistentPwsh7Modules',
               RIMEOPTICS_INSTALLER_MARKER: marker,
               RIMEOPTICS_TEST_PIDS: [parent.pid, sibling?.pid].filter(Boolean).join(','),
             },
@@ -279,6 +280,7 @@ public class InstallerProbe {
         stdio: 'ignore',
         env: {
           ...process.env,
+          PSModulePath: 'C:\\NonExistentPwsh7Modules',
           RIMEOPTICS_INSTALLER_MARKER: marker,
           RIMEOPTICS_TEST_PIDS: [innerProc.pid, wrapperProc.pid].join(','),
         },
