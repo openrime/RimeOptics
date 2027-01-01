@@ -1,4 +1,6 @@
 export const channels = {
+  appUpdate:'app:update',
+  appUpdateEvent:'app:update-event',
   agent:'agent:invoke',
   agentEvent:'agent:event',
   optimize:'task:optimize',
@@ -36,6 +38,8 @@ export interface UpdateStatus {
 export interface ProjectBridge {
   getLocale(): Promise<import('./i18n').Locale>
   setLocale(locale: import('./i18n').Locale): Promise<import('./i18n').Locale>
+  appUpdate(value: import('./release-advisory').AppUpdateRequest): Promise<ServiceResult>
+  onAppUpdateEvent(listener: (event: import('./release-advisory').AppUpdateEvent) => void): () => void
   agent(value: import('./agent').AgentRequest): Promise<ServiceResult>
   onAgentEvent(listener: (packet: import('./agent').AgentStreamPacket) => void): () => void
   optimize(value:import('./optimization').OptimizeRequest):Promise<ServiceResult | ProjectResult>

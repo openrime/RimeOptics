@@ -7,6 +7,8 @@ on:
       - '.github/workflows/release-tag-tests.yml'
       - 'scripts/release-tag.mjs'
       - 'scripts/release-tag.test.mjs'
+      - 'scripts/desktop-release.mjs'
+      - 'scripts/desktop-release.test.mjs'
       - 'package.json'
   push:
     branches: [main]
@@ -15,6 +17,8 @@ on:
       - '.github/workflows/release-tag-tests.yml'
       - 'scripts/release-tag.mjs'
       - 'scripts/release-tag.test.mjs'
+      - 'scripts/desktop-release.mjs'
+      - 'scripts/desktop-release.test.mjs'
       - 'package.json'
   workflow_dispatch:
 
@@ -31,4 +35,4 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-      - run: node --test scripts/release-tag.test.mjs
+      - run: node --test scripts/release-tag.test.mjs scripts/desktop-release.test.mjs

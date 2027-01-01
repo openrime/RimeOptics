@@ -1,6 +1,8 @@
 import { ResourcePanel, createInitialResourceState, type ResourcePanelState } from './resource-panel'
 import { NewProjectModal } from './new-project-modal'
 import { AgentDockPanel } from './agent-dock'
+import { AboutDialog, DesktopUpdateCard, UpdateIndicator, useDesktopUpdate } from './about-dialog'
+import { connectDesktopUpdater, desktopUpdater } from './desktop-updater'
 import { StrictMode, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { AgentStreamPacket } from '../shared/agent'
@@ -41,6 +43,7 @@ export function App() {
 export function WorkspaceApp() {
   const bridge = typeof window !== 'undefined' ? window.project : undefined
   const { locale, setLocale, t } = useI18n()
+  const updateState = useDesktopUpdate()
   const [theme, setTheme] = useState(() => { try { return localStorage.getItem('rimeoptics.theme') ?? 'dark' } catch { return 'dark' } })
   const [project, setProject] = useState<ProjectSnapshot | null>(null)
   const [tab, setTab] = useState('workspace')
@@ -118,6 +121,20 @@ export function WorkspaceApp() {
   receiveRef.current = receive
 
   useEffect(() => bridge?.onChanged(response => receiveRef.current(response)), [])
+  useEffect(() => {
+    if (!bridge?.appUpdate) return
+    let disposed = false
+    const unsubscribe = bridge.onAppUpdateEvent?.(packet => {
+      if (!disposed && packet.kind === 'openAbout') {
+        desktopUpdater.setAboutOpen(true)
+      }
+    })
+    void connectDesktopUpdater(bridge).catch(() => {})
+    return () => {
+      disposed = true
+      unsubscribe?.()
+    }
+  }, [bridge])
   useEffect(() => {
     const listener = () => { log(t('resources.projectOpened')); setTab('workspace'); setWorkspaceTab('components') }
     window.addEventListener('rimeoptics:project-opened', listener)
@@ -645,11 +662,17 @@ export function WorkspaceApp() {
         }}
       />
 
+      <AboutDialog />
+
       <footer className="status">
         <span><i className="runtime-dot" /> {project ? t('status.native') : t('status.ready')}</span>
         <span className="status-message" role="status" aria-live="polite">{busy ? t('status.runningEllipsis') : notice ?? t('workspace.start')}</span>
         {notice && !busy && <button type="button" className="status-dismiss" aria-label={t('common.dismiss')} onClick={() => setNotice(null)}>×</button>}
-        <span className="status-end">{t(theme === 'dark' ? 'app.darkName' : 'app.lightName')} · 0.1</span>
+        <UpdateIndicator />
+        <button type="button" className="status-version-btn" onClick={() => desktopUpdater.setAboutOpen(true)}>
+          {updateState.currentVersion || '0.1.0'}
+        </button>
+        <span className="status-end">{t(theme === 'dark' ? 'app.darkName' : 'app.lightName')}</span>
       </footer>
     </div>
   )
@@ -690,7 +713,7 @@ function UpdatesPanel({ busy, onBusy, onLog, bridge }: { busy: boolean; onBusy: 
   }
   const candidates = report?.candidates ?? []
   const selected = candidates.find((candidate: any) => candidate.envId === candidateId)
-  return <section className="runtime"><h1>{t('updates.title')} </h1><p>{t('updates.help')} </p><p>{t('updates.active')} <strong>{report?.active?.envId ?? t('updates.checkState')}</strong> · {report?.active?.root ?? ''}</p><p>{t('updates.components')} </p><div className="actions"><button disabled={busy} onClick={() => void call('updates')}>{t('updates.check')} </button><button disabled={busy} onClick={() => void call('prepareCandidate')}>{t('updates.prepare')} </button><button disabled={busy || !candidateId || selected?.state === 'validated'} onClick={() => void call('validateCandidate')}>{t('updates.validate')} </button><button disabled={busy || !candidateId || selected?.state !== 'validated' || !selected?.switchable} onClick={() => void call('activateCandidate')}>{t('updates.activate')} </button><button disabled={busy || !report?.rollback} onClick={() => void call('rollbackEnvironment')}>{t('updates.rollback')} </button></div><label>{t('updates.candidate')} <select aria-label={t('updates.candidate')} value={candidateId} disabled={busy} onChange={event => setCandidateId(event.target.value)}><option value="">{t('updates.choose')} </option>{candidates.map((candidate: any) => <option key={candidate.envId} value={candidate.envId}>{candidate.envId} · {candidateState(candidate.state)}{candidate.switchable ? t('updates.switchable') : ''}</option>)}</select></label><pre>{report ? JSON.stringify(report, null, 2) : t('updates.noCheck')}</pre></section>
+  return <section className="runtime"><DesktopUpdateCard /><h1>{t('updates.title')} </h1><p>{t('updates.help')} </p><p>{t('updates.active')} <strong>{report?.active?.envId ?? t('updates.checkState')}</strong> · {report?.active?.root ?? ''}</p><p>{t('updates.components')} </p><div className="actions"><button disabled={busy} onClick={() => void call('updates')}>{t('updates.check')} </button><button disabled={busy} onClick={() => void call('prepareCandidate')}>{t('updates.prepare')} </button><button disabled={busy || !candidateId || selected?.state === 'validated'} onClick={() => void call('validateCandidate')}>{t('updates.validate')} </button><button disabled={busy || !candidateId || selected?.state !== 'validated' || !selected?.switchable} onClick={() => void call('activateCandidate')}>{t('updates.activate')} </button><button disabled={busy || !report?.rollback} onClick={() => void call('rollbackEnvironment')}>{t('updates.rollback')} </button></div><label>{t('updates.candidate')} <select aria-label={t('updates.candidate')} value={candidateId} disabled={busy} onChange={event => setCandidateId(event.target.value)}><option value="">{t('updates.choose')} </option>{candidates.map((candidate: any) => <option key={candidate.envId} value={candidate.envId}>{candidate.envId} · {candidateState(candidate.state)}{candidate.switchable ? t('updates.switchable') : ''}</option>)}</select></label><pre>{report ? JSON.stringify(report, null, 2) : t('updates.noCheck')}</pre></section>
 }
 
 function PoseTable({ text, busy, onEdit }: { text: string; busy: boolean; onEdit: (id: string, position: [number, number, number]) => Promise<void> }) {

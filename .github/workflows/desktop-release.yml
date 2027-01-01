@@ -11,6 +11,9 @@ on:
       - '.github/workflows/release-tag-tests.yml'
       - 'scripts/release-tag.mjs'
       - 'scripts/release-tag.test.mjs'
+      - 'scripts/desktop-release.mjs'
+      - 'scripts/desktop-release.test.mjs'
+      - 'build/**'
       - 'package.json'
       - 'package-lock.json'
       - 'src/**'
@@ -29,6 +32,7 @@ jobs:
       tag: ${{ steps.release-meta.outputs.tag }}
       release_id: ${{ steps.release-meta.outputs.release_id }}
       commit: ${{ steps.release-meta.outputs.commit }}
+      built_at: ${{ steps.version.outputs.built_at }}
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout main history for release resolution
@@ -98,17 +102,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Read package version and release suffix
+      - name: Read package version, commit timestamp and release suffix
         id: version
         shell: pwsh
         env:
           RELEASE_ID: ${{ steps.release-meta.outputs.release_id }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           if ($env:EVENT_NAME -eq 'pull_request') { $releaseId = 'pr' } else { $releaseId = $env:RELEASE_ID }
+          $builtAtRaw = (git show -s --format=%ct HEAD | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $builtAtRaw -notmatch '^[1-9][0-9]*$') { throw 'Unable to resolve release commit unix timestamp.' }
           "version=$version" >> $env:GITHUB_OUTPUT
           "release_id=$releaseId" >> $env:GITHUB_OUTPUT
+          "built_at=$builtAtRaw" >> $env:GITHUB_OUTPUT
 
       - name: Setup Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -122,30 +130,53 @@ jobs:
       - name: Bootstrap official uv and redistribution licenses
         run: npm run runtime:bootstrap
 
-      - name: Build portable Windows x64 executable
-        run: npm run dist:win -- --publish never
-
-      - name: Verify executable and create SHA-256
+      - name: Prepare release configuration and build Windows x64 packages
         shell: pwsh
+        env:
+          RIMEOPTICS_UPDATE_BUILT_AT: ${{ steps.version.outputs.built_at }}
+          RIMEOPTICS_RELEASE_ID: ${{ steps.version.outputs.release_id }}
+          RIMEOPTICS_REPO: ${{ github.repository }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/desktop-release.mjs prepare
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare desktop release configuration.' }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
+          npx electron-builder --win nsis portable --x64 --config .stage/desktop-release.json --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
+
+      - name: Verify executables, create SHA-256 checksums and release manifest
+        shell: pwsh
+        env:
+          RIMEOPTICS_UPDATE_BUILT_AT: ${{ steps.version.outputs.built_at }}
+          RIMEOPTICS_RELEASE_ID: ${{ steps.version.outputs.release_id }}
+          RIMEOPTICS_RELEASE_TAG: ${{ steps.release-meta.outputs.tag }}
+          RIMEOPTICS_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
           $version = '${{ steps.version.outputs.version }}'
           $releaseId = '${{ steps.version.outputs.release_id }}'
-          $built = "release/RimeOptics-$version-win-x64-portable.exe"
-          $exe = "release/RimeOptics-$version-$releaseId-win-x64-portable.exe"
-          if (!(Test-Path $built -PathType Leaf)) { throw "Expected portable executable missing: $built" }
-          if (Test-Path $exe) { throw "Release-named executable already exists: $exe" }
-          Move-Item -LiteralPath $built -Destination $exe
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path $exe -Leaf)" | Set-Content "$exe.sha256" -Encoding ascii
-          Get-Content "$exe.sha256" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          $setup = "release/RimeOptics-$version-$releaseId-win-x64-setup.exe"
+          $portable = "release/RimeOptics-$version-$releaseId-win-x64-portable.exe"
+          foreach ($artifact in @($setup, $portable)) {
+            if (!(Test-Path $artifact -PathType Leaf)) { throw "Expected Windows executable missing: $artifact" }
+            $hash = (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $artifact -Leaf)" | Set-Content "$artifact.sha256" -Encoding ascii
+            Get-Content "$artifact.sha256" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
+          node scripts/desktop-release.mjs manifest release
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path 'release/latest.json' -PathType Leaf)) { throw 'Failed to generate release/latest.json.' }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: RimeOptics-${{ steps.version.outputs.version }}-${{ steps.version.outputs.release_id }}-win-x64
           path: |
+            release/RimeOptics-*-win-x64-setup.exe
+            release/RimeOptics-*-win-x64-setup.exe.sha256
             release/RimeOptics-*-win-x64-portable.exe
             release/RimeOptics-*-win-x64-portable.exe.sha256
+            release/latest.json
           if-no-files-found: error
           retention-days: 14
 
@@ -190,9 +221,14 @@ jobs:
           if ($releaseViewExit -eq 0) { throw "Release for $env:TAG already exists; refusing to mutate it." }
           if ($releaseViewExit -ne 1) { throw 'Unable to determine whether a release already exists.' }
           $suffix = $env:TAG.Substring(8)
-          $exe = "release/RimeOptics-$env:VERSION-$suffix-win-x64-portable.exe"
-          $sum = "$exe.sha256"
-          if (!(Test-Path $exe -PathType Leaf) -or !(Test-Path $sum -PathType Leaf)) { throw 'Build artifact or checksum missing.' }
+          $setup = "release/RimeOptics-$env:VERSION-$suffix-win-x64-setup.exe"
+          $setupSum = "$setup.sha256"
+          $portable = "release/RimeOptics-$env:VERSION-$suffix-win-x64-portable.exe"
+          $portableSum = "$portable.sha256"
+          $manifest = "release/latest.json"
+          foreach ($file in @($setup, $setupSum, $portable, $portableSum, $manifest)) {
+            if (!(Test-Path $file -PathType Leaf)) { throw "Build artifact missing: $file" }
+          }
           $existingTag = (git for-each-ref --format="%(objectname)" "refs/tags/$env:TAG" | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "Unable to inspect tag $env:TAG." }
           if (![string]::IsNullOrEmpty($existingTag)) {
@@ -202,6 +238,6 @@ jobs:
             gh api "repos/$env:REPO/git/refs" -X POST -f "ref=refs/tags/$env:TAG" -f "sha=$env:COMMIT" >$null
             if ($LASTEXITCODE -ne 0) { throw "Failed to create tag $env:TAG for commit $env:COMMIT." }
           }
-          $releaseUrl = gh release create $env:TAG $exe $sum --repo $env:REPO --verify-tag --title "RimeOptics $env:TAG" --notes "Windows x64 portable executable. Verify with the accompanying SHA-256 file. First environment preparation requires network access."
+          $releaseUrl = gh release create $env:TAG $setup $setupSum $portable $portableSum $manifest --repo $env:REPO --verify-tag --latest --title "RimeOptics $env:TAG" --notes "Windows x64 NSIS setup installer and portable executable with in-app automatic update manifest (latest.json). Verify with the accompanying SHA-256 files. First environment preparation requires network access."
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed.' }
           "Published release: $releaseUrl" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append

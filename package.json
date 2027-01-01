@@ -16,7 +16,7 @@
     "test:desktop": "npm run build && tsx --test scripts/desktop-smoke.desktop.ts",
     "runtime:bootstrap": "node scripts/bootstrap-runtime.mjs",
     "runtime:validate": "tsx scripts/validate-runtime.ts",
-    "dist:win": "node scripts/bootstrap-runtime.mjs && npm run build && electron-builder --win portable --x64"
+    "dist:win": "node scripts/bootstrap-runtime.mjs && npm run build && electron-builder --win nsis portable --x64"
   },
   "dependencies": {
     "react": "19.3.1",
@@ -54,6 +54,12 @@
       "icon": "docs/images/rimeoptics-icon.png",
       "target": [
         {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
           "target": "portable",
           "arch": [
             "x64"
@@ -61,6 +67,13 @@
         }
       ],
       "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "RimeOptics-${version}-win-x64-setup.exe",
+      "include": "build/installer.nsh"
     },
     "portable": {
       "artifactName": "RimeOptics-${version}-win-x64-portable.exe"
