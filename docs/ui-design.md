@@ -4,6 +4,18 @@ type: module-design
 title: RimeOptics 界面与交互设计
 status: draft
 parent: rimeoptics-architecture
+covers:
+  - src/renderer/src.tsx
+  - src/renderer/science-view.tsx
+  - src/renderer/sensor-view.tsx
+  - src/renderer/chromatic-view.tsx
+  - src/renderer/optical-icons.tsx
+  - src/renderer/new-project-modal.tsx
+  - src/renderer/optimization-panel.tsx
+  - src/renderer/about-dialog.tsx
+  - src/renderer/json-fold.tsx
+  - src/renderer/i18n.tsx
+  - src/shared/i18n.ts
 ---
 # 界面与交互设计
 

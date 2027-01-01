@@ -3,6 +3,10 @@ id: rimeoptics-goals
 type: goal-and-requirements
 title: RimeOptics 产品目标与需求
 status: draft
+parent: rimeoptics
+references:
+  - rimeoptics-upstream
+  - rimeoptics-opensci-audit
 ---
 # RimeOptics 产品目标与需求
 
