@@ -15,7 +15,7 @@ covers:
 
 ## Responsibility
 
-管理 RimeOptics 对应用私有运行时内离线镜头处方库（`os-optics-lens`）与可复现工程案例库（`os-optics-kit cases`）的只读发现、多维检索、安全暂存预览及带归属存证（`.notices.json`）的新项目落地，并提供带审计与损失日志的顺序处方导入（`.zmx` / `.seq` / `.len`）与受限子集导出（`zmx` / `manufacturing`）。
+管理 RimeOptics 对应用私有运行时内离线镜头处方库（`os-optics-lens`）与可复现工程案例库（`os-optics-kit cases`）的只读发现、多维检索、含即时真比例 2D 光学剖面（`2D optical layout`）的安全暂存预览及带归属存证（`.notices.json`）的新项目落地，并提供带审计与损失日志的顺序处方导入（`.zmx` / `.seq` / `.len`）与受限子集导出（`zmx` / `manufacturing` / `tolerance-report`）。
 
 ## Boundary
 
@@ -48,7 +48,7 @@ No script, case workflow, verify, pattern-generation or arbitrary launcher execu
 
 Discovery auto-loads on opening Resources and remains persisted in workspace state across tab switches. Lens search combines read-only SQLite keyword matching (record ID, title, patent/source metadata, attribution corpus and bilingual optical synonyms), visual facet dropdowns, numeric range filters (`first_order.effective_focal_length_mm`, `aperture.entrance_pupil_f_number`, `first_order.total_track_mm`, `first_order.back_focal_length_mm`, `spectrum.primary_wavelength_nm`, `image_format.image_circle_diameter_mm`), target focal-length proximity ranking (`starting_point`), sort preferences, cursor pagination, and an optional advanced drawer accepting up to eight `FACET=VALUE` and eight `FACT OP VALUE` clauses (normalizing comparison symbols like `<=`/`>=` and common field aliases like `efl`, `f_number`, `ttl`, `bfl`). `UNCONFIRMED` outcomes are excluded by default so sparse indexed fields return only verified `MATCH` candidates, with an explicit toggle to include `UNCONFIRMED`. Missing evidence stays `UNCONFIRMED`, never zero. Upstream evaluates criteria together on one candidate configuration; project handoff copies the complete native project (all configurations), and multi-configuration `project run` / `results` resolve `configurations/<id>/` outputs. Package version and license metadata are resolved dynamically via `importlib.metadata` rather than hardcoded version paths. Candidates and Kit cases can be pinned to the right-side AI Agent context dock without mutating the active project.
 
-Search results expose one explicit “Inspect & preview native project” action per candidate. Search, case and audited-import previews share one native JSON / metrics-and-evidence / source-and-notices viewer; complete native JSON is directly readable in the window and SHA-256 is visible. Preview tokens remain main-owned and are validated by renderer only for expected envelope shape. A user can save an exact native JSON copy plus its immutable notices sidecar (without switching the active project), or separately request explicit consent and a new destination to copy/open it as the active project. Busy, cancellation, malformed preview, bridge errors and copied/opened state are displayed inline; new searches clear stale candidates/previews. Lens inspect includes metrics, evidence, source, original record and applicable record-specific attribution + exact referenced notice texts. Native `project --revision --out` bytes must match inspect's SHA-256. Kit uses actual cases
+Search results expose one explicit “Inspect & preview native project” action per candidate. Search, case and audited-import previews share one 2D optical layout / native JSON / metrics-and-evidence / source-and-notices viewer: valid `opensci.project` optical designs render an instant true-scale 2D Prototype Layout cross-section (and Multi-Config stack for zoom prescriptions) without requiring file copy or full Engine trace, while complete native JSON remains directly readable (collapsed by default in `JsonFold`) and SHA-256 is visible. Preview tokens remain main-owned and are validated by renderer only for expected envelope shape. A user can save an exact native JSON copy plus its immutable notices sidecar (without switching the active project), or separately request explicit consent and a new destination to copy/open it as the active project. Busy, cancellation, malformed preview, bridge errors and copied/opened state are displayed inline; new searches clear stale candidates/previews. Lens inspect includes metrics, evidence, source, original record and applicable record-specific attribution + exact referenced notice texts. Native `project --revision --out` bytes must match inspect's SHA-256. Kit uses actual cases
 list/show/copy; native hash must match the case index. CASE.md, native parameters,
 case evidence text files and installed Kit license are previewed/preserved. Scripts
 may exist in private Kit copy staging but are not executed or published.
@@ -74,7 +74,10 @@ The audit, source name/hash and provenance are retained in the origin sidecar.
 Export chooses a NEW directory via OS dialog and an optional native configuration.
 Kit `export zmx` writes its coaxial subset and surface-table.json; Kit `export
 manufacturing` provides native manufacturing JSON/CSV/Markdown with missing-field
-loss entries. Neither is a commercial CODE V/OpticStudio compatibility claim.
+loss entries; `export tolerance-report` exports completed Monte Carlo tolerance
+studies (`os-optics-kit export tolerance-report` for declared target studies, or
+audited `tolerance-report.json`/`.md`/`samples.csv`/`tolerance-histogram.svg`/`loss-log.json`
+for `sensor-mtf` studies, bound to the current project's `inputSha256`). None is a commercial CODE V/OpticStudio compatibility claim.
 Exports snapshot exact loaded native bytes, preserve loss-log.json, source notices
 and input SHA-256. REFUSED output contains evidence, never an invented ZMX.
 Directories are staged then renamed as one publication. Active project is unchanged.

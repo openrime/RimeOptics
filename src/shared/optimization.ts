@@ -1,14 +1,33 @@
+import { TOLERANCE_TIERS, validateToleranceConfig, type ToleranceSpecConfig, type ToleranceTier } from './tolerance'
+
 export type StudyCandidate = { kind:'current' } | { kind:'adopted'; taskId:string }
 export type StudyRequest =
  {kind:'load'} | {kind:'run';spec:unknown} | {kind:'read';taskId:string} | {kind:'adopt';taskId:string}
  | {kind:'studyCandidates'; candidates:StudyCandidate[]; targets?:string[]; planOnly?:boolean}
  | {kind:'studyRun'; studyId:string; workers:number; resume?:boolean}
  | {kind:'studyStatus'|'studyAggregate'; studyId:string}
+ | {kind:'toleranceDefault'; tier?:ToleranceTier}
+ | {kind:'sensitivityRun'; config:ToleranceSpecConfig}
+ | {kind:'toleranceRun'; config:ToleranceSpecConfig}
+ | {kind:'toleranceRead'; taskId:string}
 export type OptimizeRequest = StudyRequest
 export interface OptimizeReport { taskId:string; inputSha256:string; execution:'completed'|'failed'; exitCode:number|null; verified:boolean; candidateAvailable:boolean; result:any; error:string|null; cancelled?:boolean }
 export interface StudyReport { studyId:string; execution:'planned'|'completed'|'failed'; exitCode:number|null; summary:any; error:string|null }
 export function validateOptimizeRequest(v:any):OptimizeRequest {
  if(!v||typeof v!=='object'||Array.isArray(v)||typeof v.kind!=='string')throw new Error('Invalid optimization request.')
+ if(v.kind==='toleranceDefault'){
+  if(Object.keys(v).some(k=>k!=='kind'&&k!=='tier'))throw new Error('Invalid optimization request.')
+  if(v.tier!==undefined&&!TOLERANCE_TIERS.includes(v.tier))throw new Error('Invalid tolerance tier.')
+  return v
+ }
+ if(v.kind==='sensitivityRun'||v.kind==='toleranceRun'){
+  if(Object.keys(v).sort().join(',')!=='config,kind')throw new Error('Invalid optimization request.')
+  return {kind:v.kind,config:validateToleranceConfig(v.config)}
+ }
+ if(v.kind==='toleranceRead'){
+  if(Object.keys(v).sort().join(',')!=='kind,taskId'||typeof v.taskId!=='string'||!/^[a-f0-9-]{36}$/.test(v.taskId))throw new Error('Invalid optimization identity.')
+  return {kind:'toleranceRead',taskId:v.taskId}
+ }
  const allowed=['load','run','read','adopt','studyCandidates','studyRun','studyStatus','studyAggregate']
  if(!allowed.includes(v.kind))throw new Error('Invalid optimization request.')
  const keys=v.kind==='run'?['kind','spec']:v.kind==='read'||v.kind==='adopt'?['kind','taskId']:v.kind==='studyCandidates'?['kind','candidates','planOnly','targets']:v.kind==='studyRun'?['kind','studyId','workers','resume']:v.kind==='studyStatus'||v.kind==='studyAggregate'?['kind','studyId']:['kind']

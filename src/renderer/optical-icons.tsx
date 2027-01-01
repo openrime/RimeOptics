@@ -1,13 +1,13 @@
 import type { AnalysisKind } from '../main/science'
 import type { MessageArgs, MessageKey } from '../shared/i18n'
 
-export type OpticalIconKind = 'mtf' | 'ca' | 'distortion' | 'illumination' | 'spot' | 'wavefront' | 'power' | 'targets'
+export type OpticalIconKind = 'mtf' | 'ca' | 'distortion' | 'illumination' | 'spot' | 'wavefront' | 'power' | 'targets' | 'tolerance'
 export type SensorChartFocus = 'all' | 'mtf' | 'distortion' | 'illumination'
 export type PlainMessageKey = { [K in MessageKey]: MessageArgs<K> extends [] ? K : never }[MessageKey]
 
 export interface AnalysisQuickShortcut {
   id: OpticalIconKind
-  kind: AnalysisKind
+  kind: AnalysisKind | 'tolerance'
   sensorFocus?: SensorChartFocus
   labelKey: PlainMessageKey
 }
@@ -17,6 +17,7 @@ export const ANALYSIS_QUICK_SHORTCUTS: readonly AnalysisQuickShortcut[] = [
   { id: 'ca', kind: 'chromatic-aberration', labelKey: 'science.quickCa' },
   { id: 'distortion', kind: 'sensor-imaging', sensorFocus: 'distortion', labelKey: 'science.quickDistortion' },
   { id: 'illumination', kind: 'sensor-imaging', sensorFocus: 'illumination', labelKey: 'science.quickIllumination' },
+  { id: 'tolerance', kind: 'tolerance', labelKey: 'science.quickTolerance' },
   { id: 'spot', kind: 'rays', labelKey: 'science.quickSpot' },
   { id: 'wavefront', kind: 'wavefront', labelKey: 'science.quickWavefront' },
   { id: 'power', kind: 'power-budget', labelKey: 'science.quickPower' },
@@ -93,6 +94,18 @@ export function OpticalAnalysisIcon({ icon, size = 18 }: { icon: OpticalIconKind
           <circle cx="10" cy="10" r="6.8" stroke="currentColor" strokeWidth="1.35" />
           <circle cx="10" cy="10" r="3.4" stroke="currentColor" strokeOpacity="0.6" strokeWidth="1.2" />
           <path d="M7.6 10.2L9.3 11.9L12.8 8.2" stroke="var(--plot-positive)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      )
+    case 'tolerance':
+      return (
+        <svg className="optical-icon" width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="8.5" y="3" width="8.5" height="13.5" fill="var(--plot-negative)" fillOpacity="0.18" />
+          <line x1="8.5" y1="3" x2="8.5" y2="16.5" stroke="var(--plot-negative)" strokeWidth="1.2" strokeDasharray="1.8 1.4" />
+          <path d="M2.5 16.5H17.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+          <rect x="4" y="12.5" width="2.5" height="4" rx="0.5" fill="var(--plot-positive)" />
+          <rect x="7.5" y="9" width="2.5" height="7.5" rx="0.5" fill="currentColor" />
+          <rect x="11" y="5.5" width="2.5" height="11" rx="0.5" fill="currentColor" />
+          <rect x="14.5" y="8" width="2.5" height="8.5" rx="0.5" fill="currentColor" fillOpacity="0.8" />
         </svg>
       )
   }

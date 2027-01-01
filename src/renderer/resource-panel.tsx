@@ -1,4 +1,4 @@
-import { ResourcePreview } from './resource-preview'
+import { ResourcePreview, type ResourcePreviewTab } from './resource-preview'
 import { JsonFold } from './json-fold'
 import { useI18n } from './i18n'
 import type { MessageKey } from '../shared/i18n'
@@ -12,7 +12,7 @@ export interface ResourcePanelState {
   answer: any
   preview: any
   selectedCandidate: any
-  previewTab: 'native' | 'details' | 'notices'
+  previewTab: ResourcePreviewTab
   keyword: string
   designType: string
   imageFormat: string
@@ -817,9 +817,9 @@ export function ResourcePanel({
         </label>
         {configurationState && <p role="status">{t(configurationState)}</p>}
         <div className="actions" style={{ justifyContent: 'flex-start' }}>
-          {(['zmx', 'manufacturing'] as const).map(format => (
+          {(['zmx', 'manufacturing', 'tolerance-report'] as const).map(format => (
             <button key={format} disabled={panelBusy || !text} onClick={() => void call({ kind: 'export', format, configuration: configuration || null })}>
-              {t(format === 'zmx' ? 'resources.exportZmx' : 'resources.exportManufacturing')}
+              {t(format === 'zmx' ? 'resources.exportZmx' : format === 'manufacturing' ? 'resources.exportManufacturing' : 'resources.exportToleranceReport')}
             </button>
           ))}
         </div>

@@ -31,7 +31,7 @@ const bridge: ProjectBridge = Object.freeze({
   taskExport: (id:string) => ipcRenderer.invoke(channels.taskExport,id),
   history: () => ipcRenderer.invoke(channels.history),
   pin: (id: string) => ipcRenderer.invoke(channels.pin,id),
-  exportAnalysis: (value: { id: string; format: 'json' | 'svg' }) => ipcRenderer.invoke(channels.exportAnalysis,value),
+  exportAnalysis: (value: import('../shared/contracts').ExportAnalysisRequest) => ipcRenderer.invoke(channels.exportAnalysis,value),
   createImaging: () => ipcRenderer.invoke(channels.createImaging),
   create: (template?: import('../shared/project').ProjectTemplateId) => template === undefined ? ipcRenderer.invoke(channels.create) : ipcRenderer.invoke(channels.create, template),
   edit: (value: { instanceId: string; position: [number, number, number] }) => ipcRenderer.invoke(channels.edit, value),
