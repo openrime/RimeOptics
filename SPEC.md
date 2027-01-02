@@ -84,6 +84,7 @@ flowchart TD
   ARCH --> UPSTREAM["rimeoptics-upstream (docs/upstream-integration.md, local)"]
   ARCH --> AUDIT["rimeoptics-opensci-audit (docs/opensci-audit.md, local)"]
   ARCH --> AGENT_DESIGN["rimeoptics-optics-agent-design (docs/optics-agent-design.md, local)"]
+  ROOT --> P4["rimeoptics-cases-lenses-charts (docs/cases-lenses-chart-design.md, local)"]
 ```
 
 - 产品目标与需求（`docs/goal-and-requirements.md`，`rimeoptics-goals`，本地保留）：用户画像、关键顺序成像与自由空间场景、成功判据与非功能约束。
@@ -95,11 +96,32 @@ flowchart TD
 - 上游来源、能力映射与兼容边界（`docs/upstream-integration.md`，`rimeoptics-upstream`，本地保留）：上游四仓源码证据、命令映射、退出码语义与许可证边界。
 - OpenSci 对标审计与 Prototype Layout / 公差分析借鉴方案（`docs/opensci-audit.md`，`rimeoptics-opensci-audit`，本地保留）：对照 `https://opensci-optics.com/` 全站生态与 30 组工程案例的系统化差距审计、真比例光学剖面图（Prototype Layout）与蒙特卡洛公差/灵敏度分析图落地架构及分阶段路线图。
 - OS Optics Connect / Harness / Agent 对标分析与 RimeAgent 下一代演进设计方案（`docs/optics-agent-design.md`，`rimeoptics-optics-agent-design`，`draft` 提案，本地保留）：对照 `opensci-optics.com/connect/`、`os-optics-harness` 与 `os-optics-agent` 的深度源码审计，以及面向 `openrime/RimeAgent` 内核层与 `RimeOptics` 光学智能体宿主层的分层演进蓝图（Phase A1–A4）。
+- OpenSci `/cases/`、`/lenses/` 与极限大光圈案例图谱借鉴及 Phase P4 架构与交互设计（`docs/cases-lenses-chart-design.md`，`rimeoptics-cases-lenses-charts`，`draft` 提案，本地保留）：对标 `/lenses/`、`/cases/` 与 `/cases/full-frame-f1-quartet/` 的处方卡片毫秒级直出 2D 剖面缩略图、23 语料集合与 18 精选图谱、双语案例核验看板及 7 项新增高阶光学分析图表完整规格。
 
-## OpenSci 对标路线图交付状态与外部边界（Phase P0–P3 全量落地）
+## OpenSci 对标路线图交付状态与外部边界（Phase P0–P3 全量落地，Phase P4 提案待评审）
 
-对照 `https://opensci-optics.com/` 工程生态审计（完整本地架构记录位于 `docs/opensci-audit.md`），**Phase P0、Phase P1、Phase P2 与 Phase P3 全部规划子系统均已完成代码交付、独立审查加固与实时 `.runtime` 集成验证**：
+对照 `https://opensci-optics.com/` 工程生态审计（完整本地架构记录位于 `docs/opensci-audit.md` 与 `docs/cases-lenses-chart-design.md`），**Phase P0、Phase P1、Phase P2 与 Phase P3 全部规划子系统均已完成代码交付、独立审查加固与实时 `.runtime` 集成验证**，Phase P4 已完成架构与交互设计提案：
 
 1. **Phase P0 & P1（真比例 Prototype Layout、蒙特卡洛公差/灵敏度、第一性原理实体/DFX 台账、核心波动/扇形/鬼像分析、1D/2D 扫描与通用优化）**：已交付并完成 10 项边界不变量加固（含 `best.candidate` 重放等价采纳绑定、未知显式 DFX 构型拒绝、亚微米非跨零补偿行程精确钳制、全失败补偿零良率保留、剖面 `3px` 延迟指针捕获单击选择、三维四元数旋转轴向空气间隔计算、单反射镜 `-Z` 反射预览射线、倾斜光阑挡片、鬼像 `completeness.complete` 完备性标志及扇形像差 `null` 缺口分段折线）。
 2. **Phase P2（扩展波动/焦场/实景卷积、多处方对比与 CSV 导入、物理耦合公差分组与干预归因、`os-optics-kit node` 设计树）**：已接入 `through-focus-imaging`、`focal-field`、`field-aberrations`、`image-simulate`（兼容多谱线 RGB 与单/双谱线激光源，内置纯标准库 PNG 编码）、`handoff`、`os-optics-lens compare`（`2..10` 处方并排对比）、`csv-surface-table/1` 导入、`physical_groups`（`shared` / `radial` / `surface_pv`）完备划分、`sensitivity --intervene` 归因以及隔离在 `.rimeoptics/design-tree/` 下的多分支设计树工作台与 `RimeAgent` 协同工具。
 3. **Phase P3（三维 `optical_scene.glb` 半透明实体查看器、光机装配规划、科学联用/调制器目录、可选 `os-optics-lc` 与全离线发行包）**：已在光路面板集成零外部引擎依赖的二进制 glTF 2.0 半透明实体渲染器（`glb` 投影模式），接入 `os-optics assembly plan`（支持自定义 `opensci.public_mechanical_catalog` 1.0 JSON 与设计/采购 BOM 汇总；当运行时机械件目录处于上游 `NOT_OFFERED` 状态时如实报告目录前置要求）、`os-optics interop list/show`、`os-optics-kit modulator profiles/profile`、`os-optics project network`（`opensci-linear-optical-network/v1`），将 `os-optics-lc` 调整为可选扩展包，并提供 `npm run runtime:bundle-offline` 与 `electron-builder.offline.json` 全离线一体式打包流水线（冻结的 `window.project` Preload 39 键契约保持零膨胀）。
+
+### Phase P4 待评审架构与图表扩展蓝图（对标 `/cases/`、`/lenses/` 与 `full-frame-f1-quartet`，尚未实现）
+
+在严守 `Object.keys(window.project)` 39 键冻结契约、`connect-src 'self'` CSP、零 `matplotlib` 依赖与五维科学诚实性不变量的前提下，Phase P4 规划分 **P4-A → P4-B → P4-C** 三批落地以下能力（完整接口与交互细节留存于本地 `docs/cases-lenses-chart-design.md`）：
+
+- **处方库直出 2D 光学剖面图谱与 23 语料集合工作台**（`src/main/interop.ts`、`src/shared/interop.ts`、`src/renderer/resource-panel.tsx`、`src/renderer/resource-preview.tsx`）：
+  - **卡片级 `0.61 ms` 直出 2D 剖面缩略图**：在 `LENS_SEARCH_SCRIPT` 与 `discover` 中直接 `JOIN` `os_optics_lens/_data/index.sqlite` 的 `projects.content` 原生工程列（实测 20 条解码仅 `0.61 ms`），按命中 `configuration_id` 提取 `1.5–4.5 KB`/卡的只读 `compact_layout_slice` 交前端 `buildPrototypeLayout` 渲染精确矢高、胶合界面、光阑 T 型挡板、物理比例尺与 3 视场光线扇缩略图，消除逐卡派生 `inspect` 子进程开销；
+  - **23 个专题语料集合导航与收录透明度**：动态聚合已安装 wheel `_data/corpus/maintenance/manifests/intake-0001..0039.json`、`original_sources` 与 `attributions.json` 还原全部 23 个品牌专利与开源语料集合（`canon-full-frame`、`nikon-fx`、`sigma-ff`、`sony-fe`、`zeiss`、`opensci-design-studies`、`yutong-cup`、`phone-modules`、`phone-telephoto`、`patent-machine-vision`、`endoscopic-imaging`、`dry-microscope-objectives`、`telescope-observation`、`lens-designs`、`lenslibrary`、`flaresim-*`、`patent-examples`），如实展示当前快照实装记录数及每批次 `accepted / deferred / reason_counts`；
+  - **零空态首屏 18 款跨领域精选图谱与双模检索漏斗**：首屏默认呈现 18 款跨领域代表处方图谱（动态校验 `index.sqlite` 实装 `lens-<hash>` 身份）；显式暴露 `starting_point`（优化起点邻近度 + 低片数/少非球面偏好 `--prefer`）与 `specification`（硬规格匹配）双模式切换及 `result.total.excluded` 五类排除漏斗统计。
+- **三层工程案例图谱、双语核验看板与单任务 AI 协同**（`src/main/interop.ts`、`src/renderer/resource-panel.tsx`、`src/main/agent-tools.ts`）：
+  - 解析 21 个内置 `os-optics-kit` 案例的 `README.zh-CN.md`/`README.md` 双语标题与物理机制说明、`expected.json` **`目标 M/N MET`** 徽章、`images.json` SHA-256 校验系统视图，并通过 `interop({ kind: 'verifyCase', id })` 在临时沙箱调用只读 `os-optics-kit cases verify <id>`；
+  - 提供可直达内置处方（如 `lens-6d2d03b5ab3c` 18mm f/2、`lens-771b7ff7eac9` 85mm 纯球面 Sonnar、`lens-b4353539c496` 28mm 饼干头）的旗舰导览卡，以及一键注入右侧 `RimeAgent` 的「单任务处方复算/改型优化」与「第一性原理极限规格可行性预审（入瞳直径 → 拉格朗日不变量 → 回转玻璃质量 → 艾里斑极限 → 过填充 TIR 与公差诚实披露）」提示词模板。
+- **源于 `/cases/full-frame-f1-quartet/` 及关联案例的七大新增/升级光学分析图表**（复用 `analyze`、`optimize`、`exportAnalysis` 既有通道）：
+  1. **图 C1 — `MTF vs 视场像高 / 视场角曲线`**（对标 `85mm-series-mtf.webp` 右幅）：零额外仿真开销复用 `sensor-imaging` / `field-points` 数据，按选定特征频率（如 `10 / 30 / 50 lp/mm`）绘制中心至边角的 S（实线）/ T（虚线）反差走势（非 `KNOWN` 点严格断开），直观暴露大光圈中场反差谷与像散分裂；
+  2. **图 C2 — `统一比例尺多视场 × 多波长（× 多构型）几何点列图矩阵`**（`kind: 'spot-matrix'`，对标四定焦统一格宽 & `28-70-spots.webp`）：锁定 `Auto-Shared / 50 / 100 / 250 / 1000 µm` 统一物理框宽（超框光线显式标注 `clipped K of N`），同格叠绘 F/d/C 光谱语义色交点、已知工作 $F/\#$ 下的**参考波长衍射艾里斑虚线圆**及三色 RMS / GEO 半径；
+  3. **图 C3 — `Log10 高动态范围多视场星点衍射 PSF 图谱`**（升级 `DiffractionImagingResult`，对标 `24mm-f1-corner-star.webp`）：新增 `Linear / Sqrt / Log10 (10⁻³..10⁰, 10⁻⁴..10⁰)` 动态范围切换、定量垂直色标尺、微米坐标刻度、$D_{80}$ 包围能量圆及多视场同窗星点横条，清晰揭示边角弧矢彗差飞鸟翼；
+  4. **图 C4 — `只读沙箱同处方光圈收档序列对比联图`**（`kind: 'stop-down-series'`，对标 `50mm-f07-vector-psf.webp` & `24mm-f1-corner-star.webp`）：在 `.rimeoptics/tasks/<uuid>/stop-down/` 临时副本按最多 5 档目标 F/# 等比缩放 `APERTURE_STOP` 通光半径（零触碰活动项目），输出轴上标量/高 NA 矢量 PSF 1D 径向截线叠绘、多档光圈（含高 NA 矢量焦场 2D FFT 导出并截断于 $2\text{NA}/\lambda$ 与网格 Nyquist 内的 Vector MTF）反差回升曲线及离轴星点/`D80`/RI 收档演化条；
+  5. **图 C5 — `焦外散景光斑与机械渐晕「口径蚀（Cat's-Eye Bokeh）」多视场阵列图`**（`kind: 'bokeh-field'`，对标 `85mm-bokeh.webp`）：盘活 `os-optics results geometric-psf`（`--weighting transmitted` 产出浮点探测器光强栅格 NPZ，降采样至 `<= 96×96`），支持「对焦物距 + 背景物距」或「传感器离焦量 $\Delta z$」双输入，同毫米框宽展示中心至角点散景并量化**短长轴比（$b/a$）**、相对通光比与边缘二线性亮环指标；
+  6. **图 C6 — `分波长衍射极限对照 MTF 叠层图`**（`kind: 'spectral-mtf-stack'`，对标 `/lenses/` 标准图 `canon34-mtf.webp`）：盘活 `os-optics-kit field-points` + `os-optics-kit mtf --no-figures`（`os-optics-kit.mtf v1`），按单谱线与 `#poly` 纵向分栏共享频率横轴，同图叠绘全视场 T/S 曲线与黑色点线衍射极限包络（并复用于 `ResourcePreview` 按需 MTF 速览）；
+  7. **图 C7 — `连续变焦 / 浮动对焦凸轮轨迹、最小运动气隙包络与 AF 动子推力预算四联图`**（`optimize` 新增 `'zoomTrajectoryRun'`，对标 `85mm-layout.webp` & `28-70-cam.webp`）：盘活 `os-optics-kit zoom`（`trajectory.json`，对 `CONTINUITY_UNVERIFIED` 区间严格分段警示）与 `engineering-ledger` 动子裸玻璃回转积分质量，联动绘制各群凸轮位移、最小运动净隙防撞红线、AF 行程及竖拍含重力 vs 水平纯惯性双 VCM 刚体推力曲线（显式标注 `RIGID_BODY_ESTIMATE`），并配套增强 `Prototype 2D` 辅助实体消光环（Baffle Ring）符号与边缘过填充全反射（Overfill TIR）风险面高亮。
