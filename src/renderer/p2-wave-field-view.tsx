@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useI18n } from './i18n'
 import { JsonFold } from './json-fold'
 import {
+  getThroughFocusFrequencyRange,
   parseFieldAberrations,
   parseFocalField,
   parseThroughFocusImaging,
@@ -163,7 +164,18 @@ export function FieldAberrationsResult({ data }: { data: unknown }) {
 
 export function ThroughFocusResult({ data }: { data: unknown }) {
   const { t } = useI18n()
-  const [freq, setFreq] = useState(30)
+  const freqRange = validThroughFocusResult(data) ? getThroughFocusFrequencyRange(data) : null
+  const minFreq = freqRange ? freqRange[0] : 0
+  const maxFreq = freqRange ? freqRange[1] : 500
+  const [freq, setFreq] = useState(() => {
+    if (!freqRange) return 30
+    return 30 >= freqRange[0] && 30 <= freqRange[1] ? 30 : freqRange[1]
+  })
+
+  useEffect(() => {
+    if (!freqRange) return
+    setFreq(prev => (prev >= freqRange[0] && prev <= freqRange[1] ? prev : (30 >= freqRange[0] && 30 <= freqRange[1] ? 30 : freqRange[1])))
+  }, [freqRange?.[0], freqRange?.[1]])
 
   if (!validThroughFocusResult(data)) {
     return <p className="warning">{t('p2.badThroughFocus')}</p>
@@ -172,6 +184,7 @@ export function ThroughFocusResult({ data }: { data: unknown }) {
   if (!paths.length) {
     return <p className="source-note">{t('p2.emptyThroughFocus')}</p>
   }
+  const isOutOfRange = freqRange !== null && (freq < freqRange[0] || freq > freqRange[1])
 
   const allZ = paths.flatMap(p => p.points.map(pt => pt.focusOffsetMm))
   const minZ = Math.min(-0.1, ...allZ), maxZ = Math.max(0.1, ...allZ)
@@ -188,14 +201,27 @@ export function ThroughFocusResult({ data }: { data: unknown }) {
           {t('tolerance.mtfFreq')}{' '}
           <input
             type="number"
-            min={1}
-            max={500}
+            min={minFreq}
+            max={maxFreq}
             step={5}
             value={freq}
-            onChange={e => setFreq(Math.max(1, Math.min(500, Number(e.target.value) || 30)))}
+            onChange={e => {
+              const next = Number(e.target.value)
+              if (Number.isFinite(next)) setFreq(Math.max(minFreq, Math.min(maxFreq, next)))
+            }}
           />
         </label>
-        {paths[0]?.bestFocusOffsetMm !== null && paths[0]?.bestFocusOffsetMm !== undefined && (
+        {freqRange && (
+          <span className="source-note">
+            {`[${freqRange[0]}..${freqRange[1]} cycles/mm]`}
+          </span>
+        )}
+        {isOutOfRange && (
+          <span className="warning" role="alert">
+            {`Frequency ${freq} cycles/mm is outside computed range [${freqRange[0]}..${freqRange[1]} cycles/mm].`}
+          </span>
+        )}
+        {!isOutOfRange && paths[0]?.bestFocusOffsetMm !== null && paths[0]?.bestFocusOffsetMm !== undefined && (
           <span className="spec-pill">
             {`Best focus Δz = ${paths[0].bestFocusOffsetMm.toFixed(4)} mm (peak ${(paths[0].peakMtf ?? 0).toFixed(3)})`}
           </span>

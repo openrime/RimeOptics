@@ -1215,4 +1215,251 @@ describe('Prototype 2D Layout, ResourcePreview 2D tab, and Tolerance UI renderin
       Object.assign(globalThis as any, prevGlobals)
     }
   })
+
+  it('invalidates assemblyPlan and linearNetwork reports when projectText changes within the same session and drops stale async responses', async () => {
+    const { ScientificInteropAndAssemblyWorkbench } = await import('./interop-modulator-view')
+    class MiniNode {
+      nodeType: number
+      nodeName: string
+      parentNode: MiniNode | null = null
+      childNodes: MiniNode[] = []
+      ownerDocument: any
+      nodeValue: string | null = null
+      constructor(nodeType: number, nodeName: string, doc: any) {
+        this.nodeType = nodeType
+        this.nodeName = nodeName
+        this.ownerDocument = doc
+      }
+      get firstChild(): MiniNode | null { return this.childNodes[0] ?? null }
+      get lastChild(): MiniNode | null { return this.childNodes[this.childNodes.length - 1] ?? null }
+      get nextSibling(): MiniNode | null {
+        if (!this.parentNode) return null
+        const idx = this.parentNode.childNodes.indexOf(this)
+        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+      }
+      appendChild(child: MiniNode) {
+        if (child.parentNode) child.parentNode.removeChild(child)
+        child.parentNode = this
+        this.childNodes.push(child)
+        return child
+      }
+      insertBefore(child: MiniNode, ref: MiniNode | null) {
+        if (child.parentNode) child.parentNode.removeChild(child)
+        child.parentNode = this
+        const idx = ref ? this.childNodes.indexOf(ref) : -1
+        if (idx >= 0) this.childNodes.splice(idx, 0, child)
+        else this.childNodes.push(child)
+        return child
+      }
+      removeChild(child: MiniNode) {
+        const idx = this.childNodes.indexOf(child)
+        if (idx >= 0) this.childNodes.splice(idx, 1)
+        child.parentNode = null
+        return child
+      }
+      get textContent(): string {
+        if (this.nodeType === 3) return this.nodeValue ?? ''
+        return this.childNodes.map(c => c.textContent).join('')
+      }
+      set textContent(v: string) {
+        this.childNodes = []
+        if (v) this.appendChild(new MiniNode(3, '#text', this.ownerDocument))
+        if (this.childNodes[0]) this.childNodes[0].nodeValue = v
+      }
+    }
+    class MiniElement extends MiniNode {
+      tagName: string
+      attrs = new Map<string, string>()
+      listeners = new Map<string, Set<(ev: any) => void>>()
+      style: Record<string, string> = {}
+      value = ''
+      disabled = false
+      open = false
+      constructor(tag: string, doc: any) {
+        super(1, tag.toUpperCase(), doc)
+        this.tagName = tag.toUpperCase()
+      }
+      setAttribute(name: string, val: string) { this.attrs.set(name, String(val)) }
+      getAttribute(name: string) { return this.attrs.get(name) ?? null }
+      removeAttribute(name: string) { this.attrs.delete(name) }
+      addEventListener(type: string, fn: (ev: any) => void) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set())
+        this.listeners.get(type)!.add(fn)
+      }
+      removeEventListener(type: string, fn: (ev: any) => void) {
+        this.listeners.get(type)?.delete(fn)
+      }
+      dispatchEvent(ev: any) {
+        ev.target = this
+        let cur: MiniNode | null = this
+        while (cur) {
+          ev.currentTarget = cur
+          if (cur instanceof MiniElement) {
+            for (const fn of [...(cur.listeners.get(ev.type) ?? [])]) fn(ev)
+          }
+          cur = ev.bubbles ? cur.parentNode : null
+        }
+        return !ev.defaultPrevented
+      }
+    }
+    class MiniIFrameElement extends MiniElement {}
+    const fakeDoc: any = {
+      nodeType: 9,
+      nodeName: '#document',
+      documentElement: null,
+      body: null,
+      defaultView: null,
+      createElement: (tag: string) => new MiniElement(tag, fakeDoc),
+      createElementNS: (_ns: string, tag: string) => new MiniElement(tag, fakeDoc),
+      createTextNode: (text: string) => {
+        const n = new MiniNode(3, '#text', fakeDoc)
+        n.nodeValue = text
+        return n
+      },
+      createComment: (text: string) => {
+        const n = new MiniNode(8, '#comment', fakeDoc)
+        n.nodeValue = text
+        return n
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+    fakeDoc.documentElement = new MiniElement('html', fakeDoc)
+    fakeDoc.body = new MiniElement('body', fakeDoc)
+    const rootDiv = new MiniElement('div', fakeDoc)
+    fakeDoc.body.appendChild(rootDiv)
+
+    const prevGlobals = {
+      window: (globalThis as any).window,
+      document: (globalThis as any).document,
+      IS_REACT_ACT_ENVIRONMENT: (globalThis as any).IS_REACT_ACT_ENVIRONMENT,
+      HTMLElement: (globalThis as any).HTMLElement,
+      HTMLIFrameElement: (globalThis as any).HTMLIFrameElement,
+      Element: (globalThis as any).Element,
+      Node: (globalThis as any).Node,
+    }
+    const fakeWin: any = {
+      document: fakeDoc,
+      Event: class {
+        type: string
+        bubbles: boolean
+        cancelable: boolean
+        defaultPrevented = false
+        constructor(type: string, init?: any) {
+          this.type = type
+          this.bubbles = Boolean(init?.bubbles)
+          this.cancelable = Boolean(init?.cancelable)
+        }
+        preventDefault() { this.defaultPrevented = true }
+        stopPropagation() {}
+      },
+      navigator: { userAgent: 'node' },
+      HTMLElement: MiniElement,
+      HTMLIFrameElement: MiniIFrameElement,
+      Element: MiniElement,
+      Node: MiniNode,
+    }
+    fakeDoc.defaultView = fakeWin
+    ;(globalThis as any).window = fakeWin
+    ;(globalThis as any).document = fakeDoc
+    ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+    ;(globalThis as any).HTMLElement = MiniElement
+    ;(globalThis as any).HTMLIFrameElement = MiniIFrameElement
+    ;(globalThis as any).Element = MiniElement
+    ;(globalThis as any).Node = MiniNode
+
+    const findAll = (node: MiniNode, pred: (el: MiniElement) => boolean): MiniElement[] => {
+      const out: MiniElement[] = []
+      if (node instanceof MiniElement && pred(node)) out.push(node)
+      for (const c of node.childNodes) out.push(...findAll(c, pred))
+      return out
+    }
+
+    try {
+      const { createRoot } = await import('react-dom/client')
+      let resolveDelayedNetwork: ((res: any) => void) | null = null
+      const bridge: any = {
+        optimize: async (req: any) => {
+          if (req.kind === 'assemblyPlanRun') {
+            return {
+              status: 'ok',
+              value: {
+                taskId: 'asm-v1',
+                execution: 'completed',
+                planSummary: { totalMounts: 2 },
+                designBom: [{ id: 'M1' }],
+                purchaseBom: [{ sku: 'SKU-OLD' }],
+                planDocument: {},
+              },
+            }
+          }
+          if (req.kind === 'linearNetworkRun') {
+            return await new Promise(resolve => {
+              resolveDelayedNetwork = resolve
+            })
+          }
+          return { status: 'error', message: 'unexpected' }
+        },
+      }
+      const root = createRoot(rootDiv as any)
+      const projectV1 = JSON.stringify({ components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 10] } }] })
+      const projectV2 = JSON.stringify({ components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 25] } }] })
+      const renderWorkbench = (projectText: string) =>
+        createElement(I18nProvider, {
+          initialLocale: 'en',
+          children: createElement(ScientificInteropAndAssemblyWorkbench, {
+            bridge,
+            hasProject: true,
+            projectKey: 'same-session-id',
+            projectText,
+            busy: false,
+            onBusy: () => {},
+            onLog: () => {},
+          }),
+        })
+
+      await act(async () => { root.render(renderWorkbench(projectV1)) })
+
+      // 1. Switch to Assembly tab and generate BOM on projectV1
+      const assemblyTab = findAll(rootDiv, el => el.tagName === 'BUTTON' && el.getAttribute('role') === 'tab')[3]!
+      await act(async () => {
+        assemblyTab.dispatchEvent(new fakeWin.Event('click', { bubbles: true, cancelable: true }))
+      })
+      const deriveBtn = findAll(rootDiv, el => el.tagName === 'BUTTON' && el.getAttribute('role') !== 'tab')[0]!
+      await act(async () => {
+        deriveBtn.dispatchEvent(new fakeWin.Event('click', { bubbles: true, cancelable: true }))
+      })
+      expect(rootDiv.textContent).toContain('os-optics assembly plan + BOM')
+
+      // 2. Edit project in-place (SAME projectKey, NEW projectText) -> stale assembly BOM MUST immediately clear!
+      await act(async () => { root.render(renderWorkbench(projectV2)) })
+      expect(rootDiv.textContent).not.toContain('os-optics assembly plan + BOM')
+
+      // 3. Start async linearNetworkRun on projectV2, mutate project BEFORE response resolves -> stale async response MUST be dropped!
+      const networkTab = findAll(rootDiv, el => el.tagName === 'BUTTON' && el.getAttribute('role') === 'tab')[2]!
+      await act(async () => {
+        networkTab.dispatchEvent(new fakeWin.Event('click', { bubbles: true, cancelable: true }))
+      })
+      const netBtn = findAll(rootDiv, el => el.tagName === 'BUTTON' && el.getAttribute('role') !== 'tab')[0]!
+      await act(async () => {
+        netBtn.dispatchEvent(new fakeWin.Event('click', { bubbles: true, cancelable: true }))
+      })
+      expect(resolveDelayedNetwork).not.toBeNull()
+
+      const projectV3 = JSON.stringify({ components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 40] } }] })
+      await act(async () => { root.render(renderWorkbench(projectV3)) })
+      await act(async () => {
+        resolveDelayedNetwork!({
+          status: 'ok',
+          value: { taskId: 'net-v2', network: { schema: 'opensci-linear-optical-network/v1', staleMarker: 'MUST_NOT_APPEAR' } },
+        })
+      })
+      expect(findAll(rootDiv, el => el.tagName === 'DETAILS')).toHaveLength(0)
+      expect(rootDiv.textContent).not.toContain('MUST_NOT_APPEAR')
+
+      await act(async () => { root.unmount() })
+    } finally {
+      Object.assign(globalThis as any, prevGlobals)
+    }
+  })
 })

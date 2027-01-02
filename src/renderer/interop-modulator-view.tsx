@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useI18n } from './i18n'
 import { JsonFold } from './json-fold'
 import type { ProjectBridge } from '../shared/contracts'
@@ -105,15 +105,25 @@ export function LensCompareMatrix({
   )
 }
 
+interface BoundProjectReport {
+  projectKey: string
+  projectText: string
+  report: any
+}
+
 export function ScientificInteropAndAssemblyWorkbench({
   bridge,
   hasProject,
+  projectKey,
+  projectText,
   busy,
   onBusy,
   onLog,
 }: {
   bridge?: ProjectBridge
   hasProject: boolean
+  projectKey?: string | null
+  projectText?: string | null
   busy: boolean
   onBusy: (v: boolean) => void
   onLog: (msg: string) => void
@@ -124,10 +134,38 @@ export function ScientificInteropAndAssemblyWorkbench({
   const [selectedInteropEntry, setSelectedInteropEntry] = useState<any | null>(null)
   const [modulatorData, setModulatorData] = useState<any | null>(null)
   const [selectedProfile, setSelectedProfile] = useState<any | null>(null)
-  const [networkReport, setNetworkReport] = useState<any | null>(null)
-  const [assemblyReport, setAssemblyReport] = useState<any | null>(null)
+  const [networkState, setNetworkState] = useState<BoundProjectReport | null>(null)
+  const [assemblyState, setAssemblyState] = useState<BoundProjectReport | null>(null)
   const [beamHeightMm, setBeamHeightMm] = useState(75)
   const [customMechJson, setCustomMechJson] = useState('')
+
+  const boundProjectKey = projectKey ?? ''
+  const boundProjectText = projectText ?? ''
+  const effectiveHasProject = hasProject || boundProjectText.length > 0
+  const currentProjectRef = useRef({ projectKey: boundProjectKey, projectText: boundProjectText })
+  currentProjectRef.current = { projectKey: boundProjectKey, projectText: boundProjectText }
+  const networkReqIdRef = useRef(0)
+  const assemblyReqIdRef = useRef(0)
+
+  useEffect(() => {
+    networkReqIdRef.current += 1
+    assemblyReqIdRef.current += 1
+    setNetworkState(null)
+    setAssemblyState(null)
+  }, [boundProjectKey, boundProjectText])
+
+  const networkReport =
+    networkState &&
+    networkState.projectKey === boundProjectKey &&
+    networkState.projectText === boundProjectText
+      ? networkState.report
+      : null
+  const assemblyReport =
+    assemblyState &&
+    assemblyState.projectKey === boundProjectKey &&
+    assemblyState.projectText === boundProjectText
+      ? assemblyState.report
+      : null
 
   const loadInteropList = async (entryId?: string) => {
     if (!bridge || busy) return
@@ -171,14 +209,24 @@ export function ScientificInteropAndAssemblyWorkbench({
   }
 
   const runLinearNetwork = async () => {
-    if (!bridge || busy || !hasProject) return
+    if (!bridge || busy || !effectiveHasProject) return
+    const reqId = ++networkReqIdRef.current
+    const reqKey = boundProjectKey
+    const reqText = boundProjectText
     onBusy(true)
     try {
       const r = await bridge.optimize({ kind: 'linearNetworkRun' })
+      if (
+        networkReqIdRef.current !== reqId ||
+        currentProjectRef.current.projectKey !== reqKey ||
+        currentProjectRef.current.projectText !== reqText
+      ) {
+        return
+      }
       if (r.status === 'error') onLog(r.message)
       else if (r.status === 'ok' && 'value' in r) {
         const rep = r.value as any
-        setNetworkReport(rep)
+        setNetworkState({ projectKey: reqKey, projectText: reqText, report: rep })
         if (rep?.error) onLog(rep.error)
       }
     } finally {
@@ -187,7 +235,7 @@ export function ScientificInteropAndAssemblyWorkbench({
   }
 
   const runAssemblyPlan = async () => {
-    if (!bridge || busy || !hasProject) return
+    if (!bridge || busy || !effectiveHasProject) return
     let mechObj: Record<string, unknown> | undefined
     if (customMechJson.trim()) {
       try {
@@ -199,6 +247,9 @@ export function ScientificInteropAndAssemblyWorkbench({
         return
       }
     }
+    const reqId = ++assemblyReqIdRef.current
+    const reqKey = boundProjectKey
+    const reqText = boundProjectText
     onBusy(true)
     try {
       const r = await bridge.optimize({
@@ -209,10 +260,17 @@ export function ScientificInteropAndAssemblyWorkbench({
           ...(mechObj ? { mechanicalCatalog: mechObj } : {}),
         },
       })
+      if (
+        assemblyReqIdRef.current !== reqId ||
+        currentProjectRef.current.projectKey !== reqKey ||
+        currentProjectRef.current.projectText !== reqText
+      ) {
+        return
+      }
       if (r.status === 'error') onLog(r.message)
       else if (r.status === 'ok' && 'value' in r) {
         const rep = r.value as any
-        setAssemblyReport(rep)
+        setAssemblyState({ projectKey: reqKey, projectText: reqText, report: rep })
         if (rep?.error) onLog(rep.error)
       }
     } finally {
@@ -342,7 +400,7 @@ export function ScientificInteropAndAssemblyWorkbench({
         <div>
           <p className="source-note">{t('p3.networkHelp')}</p>
           <div className="actions">
-            <button type="button" className="primary" disabled={busy || !hasProject} onClick={() => void runLinearNetwork()}>
+            <button type="button" className="primary" disabled={busy || !effectiveHasProject} onClick={() => void runLinearNetwork()}>
               {t('p3.exportNetworkBtn')}
             </button>
           </div>
@@ -367,7 +425,7 @@ export function ScientificInteropAndAssemblyWorkbench({
                 onChange={e => setBeamHeightMm(Math.max(15, Number(e.target.value) || 75))}
               />
             </label>
-            <button type="button" className="primary" disabled={busy || !hasProject} onClick={() => void runAssemblyPlan()}>
+            <button type="button" className="primary" disabled={busy || !effectiveHasProject} onClick={() => void runAssemblyPlan()}>
               {t('p3.deriveAssemblyBtn')}
             </button>
           </div>

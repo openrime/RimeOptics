@@ -218,6 +218,7 @@ export function ResourcePanel({
   onProject,
   onLog,
   onOpenedCopy,
+  projectKey,
   text,
   persistedState,
   onStateChange,
@@ -231,6 +232,7 @@ export function ResourcePanel({
   onProject: (v: ProjectResult) => void
   onLog: (v: string) => void
   onOpenedCopy: () => void
+  projectKey?: string | null
   text?: string
   persistedState?: ResourcePanelState
   onStateChange?: (updater: (prev: ResourcePanelState) => ResourcePanelState) => void
@@ -862,6 +864,8 @@ export function ResourcePanel({
         <ScientificInteropAndAssemblyWorkbench
           bridge={bridge}
           hasProject={Boolean(text)}
+          projectKey={projectKey}
+          projectText={text}
           busy={panelBusy}
           onBusy={onBusy}
           onLog={onLog}

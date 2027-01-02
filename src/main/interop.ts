@@ -621,12 +621,15 @@ export class Interop {
    samplesCsv:Buffer|null
    histogramSvg:string
   },
+  signal?:AbortSignal,
  ){
+  if(signal?.aborted)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
   validateInterop({kind:'export',format,configuration})
   await safeResourcePath(dirname(destination),basename(destination))
   try{await lstat(destination);throw Object.assign(new Error('Export requires a NEW directory.'),{code:'EEXIST'})}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
   const stage=await mkdtemp(join(dirname(destination),'.rimeoptics-export-'))
   try{
+   if(signal?.aborted)throw Object.assign(new Error('The operation was aborted.'),{name:'AbortError'})
    const input=join(stage,'input.json');await writeFile(input,bytes,{flag:'wx'})
    const output=join(stage,'output')
    let reply:any
@@ -635,7 +638,7 @@ export class Interop {
     if(!toleranceCtx)throw new Error('Run a Monte Carlo tolerance study first before exporting a tolerance report.')
     if(toleranceCtx.mode==='kit-targets'){
      const args=['export','tolerance-report',input,'--tolerance',toleranceCtx.studyDir,...(toleranceCtx.sensitivityStudyDir?['--sensitivity',toleranceCtx.sensitivityStudyDir]:[]),'--out',output]
-     reply=await this.command('os_optics_kit',args,stage,true)
+     reply=await this.command('os_optics_kit',args,stage,true,signal)
      loss=JSON.parse(await readFile(join(output,'loss-log.json'),'utf8'))
      await writeFile(join(output,'tolerance-histogram.svg'),toleranceCtx.histogramSvg,'utf8')
      if(toleranceCtx.samplesCsv)await writeFile(join(output,'samples.csv'),toleranceCtx.samplesCsv)
@@ -670,7 +673,7 @@ export class Interop {
      await writeFile(join(output,'loss-log.json'),JSON.stringify(loss,null,2),'utf8')
     }
    }else{
-    reply=await this.command('os_optics_kit',['export',format,input,'--out',output,...(configuration?['--configuration',configuration]:[])],stage,true)
+    reply=await this.command('os_optics_kit',['export',format,input,'--out',output,...(configuration?['--configuration',configuration]:[])],stage,true,signal)
     loss=JSON.parse(await readFile(join(output,'loss-log.json'),'utf8'))
    }
    if(!['REFUSED','EXACT','DEGRADED','EXPORTED','INVALID'].includes(loss.status)&&!loss.entries)throw new Error('Missing conversion loss audit.')

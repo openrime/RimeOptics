@@ -248,6 +248,8 @@ export function OptimizationPanel({
       <ScientificInteropAndAssemblyWorkbench
         bridge={bridge ?? (typeof window !== 'undefined' ? window.project : undefined)}
         hasProject={Boolean(projectText)}
+        projectKey={projectKey}
+        projectText={projectText}
         busy={busy}
         onBusy={onBusy}
         onLog={msg => { setMessage(msg); onLog?.(msg) }}

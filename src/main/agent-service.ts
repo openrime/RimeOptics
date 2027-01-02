@@ -385,6 +385,84 @@ export function isRecoverableReplayRejection(error: unknown): boolean {
   return false
 }
 
+export const SESSION_LINEAGE_SCHEMA = 'rimeoptics.session_lineage'
+
+export function sessionLineageArtifactId(sessionId: string): string {
+  return `lineage_${sessionId}`
+}
+
+export interface CompactedHistoryRecord {
+  id: string
+  kind: 'user_message' | 'assistant_message' | 'tool_result'
+  ts: number
+  content?: string
+  toolCalls?: Array<{ id: string; name: string; arguments: string }>
+  toolCallId?: string
+  success?: boolean
+  message?: string
+  artifactId?: string
+}
+
+export interface PersistedSessionLineage {
+  schema: typeof SESSION_LINEAGE_SCHEMA
+  version: 1
+  ancestorSessionIds: string[]
+  compactedHistory: CompactedHistoryRecord[]
+  compactionCount: number
+  latestSummary?: string
+}
+
+function summarizeCompactedEntryForLineage(
+  e: Extract<AgentSessionEntry, { kind: 'user_message' | 'assistant_message' | 'tool_result' }>,
+): CompactedHistoryRecord {
+  if (e.kind === 'user_message') {
+    return { id: e.id, kind: e.kind, ts: e.ts, content: e.content.slice(0, 2000) }
+  }
+  if (e.kind === 'assistant_message') {
+    return {
+      id: e.id,
+      kind: e.kind,
+      ts: e.ts,
+      content: e.content.slice(0, 2000),
+      ...(e.toolCalls && e.toolCalls.length > 0
+        ? {
+            toolCalls: e.toolCalls.map(tc => ({
+              id: tc.id,
+              name: tc.function.name,
+              arguments: tc.function.arguments.slice(0, 400),
+            })),
+          }
+        : {}),
+    }
+  }
+  return {
+    id: e.id,
+    kind: e.kind,
+    ts: e.ts,
+    toolCallId: e.toolCallId,
+    success: Boolean(e.result.success),
+    message: String(e.result.message ?? '').slice(0, 1500),
+    ...(e.artifactId ? { artifactId: e.artifactId } : {}),
+  }
+}
+
+function parsePersistedSessionLineage(raw: unknown): PersistedSessionLineage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  if (v.schema !== SESSION_LINEAGE_SCHEMA || v.version !== 1 || !Array.isArray(v.ancestorSessionIds)) return null
+  const ancestorSessionIds = v.ancestorSessionIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
+  const compactedHistory = Array.isArray(v.compactedHistory) ? (v.compactedHistory as CompactedHistoryRecord[]) : []
+  const compactionCount = typeof v.compactionCount === 'number' && Number.isFinite(v.compactionCount) ? v.compactionCount : 0
+  return {
+    schema: SESSION_LINEAGE_SCHEMA,
+    version: 1,
+    ancestorSessionIds,
+    compactedHistory,
+    compactionCount,
+    ...(typeof v.latestSummary === 'string' && v.latestSummary ? { latestSummary: v.latestSummary } : {}),
+  }
+}
+
 export interface SessionContinuationSeed {
   initialMessages: AgentMessage[]
   continuationPrompt: string
@@ -692,12 +770,12 @@ export class AgentService {
   private async migrateFinishedWorkbenchSessionIfLoaded(
     stores: ManagedAgentWorkspaceStores,
     wbSessionId: string,
-  ): Promise<void> {
-    if (stores.scopeMode !== 'workbench') return
+  ): Promise<string | null> {
+    if (stores.scopeMode !== 'workbench') return null
     const store = this.options.workspace.store
-    if (!store.loaded || !store.path) return
+    if (!store.loaded || !store.path) return null
     const snap = await stores.sessionStore.load(wbSessionId)
-    if (!snap || snap.entries.length === 0) return
+    if (!snap || snap.entries.length === 0) return null
     const headStartIdx = snap.entries.findLastIndex(e => e.kind === 'run_started')
     if (headStartIdx >= 0) {
       const headStart = snap.entries[headStartIdx]
@@ -706,7 +784,7 @@ export class AgentService {
         const isTerminal = snap.entries
           .slice(headStartIdx)
           .some(e => (e.kind === 'run_completed' || e.kind === 'run_failed') && e.runId === headRunId)
-        if (!isTerminal) return
+        if (!isTerminal) return null
       }
     }
 
@@ -721,7 +799,44 @@ export class AgentService {
       targetSessionId = await targetStores.createNewSession()
     }
 
-    const artifacts = await stores.artifactStore.list(wbSessionId)
+    const directArtifacts = await stores.artifactStore.list(wbSessionId)
+    const priorLineageArt = directArtifacts.find(a => a.artifactId === sessionLineageArtifactId(wbSessionId))
+    const priorLineage = parsePersistedSessionLineage(priorLineageArt?.value)
+    const artifacts: typeof directArtifacts = []
+    const seenArtifactIds = new Set<string>()
+    for (const art of directArtifacts) {
+      if (art.artifactId === sessionLineageArtifactId(wbSessionId)) continue
+      if (seenArtifactIds.has(art.artifactId)) continue
+      seenArtifactIds.add(art.artifactId)
+      artifacts.push(art)
+    }
+    if (priorLineage) {
+      for (const ancId of priorLineage.ancestorSessionIds) {
+        const ancArts = await stores.artifactStore.list(ancId).catch(() => [])
+        for (const art of ancArts) {
+          if (art.artifactId.startsWith('lineage_') && parsePersistedSessionLineage(art.value)) continue
+          if (seenArtifactIds.has(art.artifactId)) continue
+          seenArtifactIds.add(art.artifactId)
+          artifacts.push(art)
+        }
+      }
+      if (priorLineage.compactedHistory.length > 0 || priorLineage.compactionCount > 0 || priorLineage.latestSummary) {
+        const migratedLineage: PersistedSessionLineage = {
+          schema: SESSION_LINEAGE_SCHEMA,
+          version: 1,
+          ancestorSessionIds: [],
+          compactedHistory: priorLineage.compactedHistory,
+          compactionCount: priorLineage.compactionCount,
+          ...(priorLineage.latestSummary ? { latestSummary: priorLineage.latestSummary } : {}),
+        }
+        artifacts.push({
+          artifactId: sessionLineageArtifactId(targetSessionId),
+          sessionId: targetSessionId,
+          contentType: 'application/json',
+          value: migratedLineage as unknown as import('rimeagent').JsonValue,
+        })
+      }
+    }
     const checkpoints = await stores.sessionStore.listCheckpoints(wbSessionId)
     const runIds = [
       ...new Set(
@@ -756,6 +871,7 @@ export class AgentService {
       }
     }
     await this.workbenchStores.createNewSession()
+    return targetSessionId
   }
 
   private async activeStores(): Promise<ManagedAgentWorkspaceStores> {
@@ -1180,15 +1296,31 @@ export class AgentService {
         activeChars += Math.min(JSON.stringify(e.result).length, 65_536)
       }
     }
-    const artifacts = await stores.artifactStore.list(sessionId).catch(() => [])
+    const rawArtifacts = await stores.artifactStore.list(sessionId).catch(() => [])
+    const lineageArt = rawArtifacts.find(a => a.artifactId === sessionLineageArtifactId(sessionId))
+    const lineage = parsePersistedSessionLineage(lineageArt?.value)
+    const visibleArtifactIds = new Set<string>()
+    for (const a of rawArtifacts) {
+      if (a.artifactId === sessionLineageArtifactId(sessionId) && parsePersistedSessionLineage(a.value)) continue
+      visibleArtifactIds.add(a.artifactId)
+    }
+    if (lineage) {
+      for (const ancId of lineage.ancestorSessionIds) {
+        const ancArts = await stores.artifactStore.list(ancId).catch(() => [])
+        for (const a of ancArts) {
+          if (a.artifactId.startsWith('lineage_') && parsePersistedSessionLineage(a.value)) continue
+          visibleArtifactIds.add(a.artifactId)
+        }
+      }
+    }
     const contextStatus: AgentContextStatus = {
       contextTokens,
       reserveOutputTokens,
       triggerTokens,
       estimatedUsedTokens: Math.ceil(activeChars / 4),
-      compactionCount: compactions.length,
-      compactedEntryCount: lastCompaction ? lastCompaction.compactedEntryIds.length : 0,
-      artifactCount: artifacts.length,
+      compactionCount: compactions.length + (lineage?.compactionCount ?? 0),
+      compactedEntryCount: (lastCompaction ? lastCompaction.compactedEntryIds.length : 0) + (lineage?.compactedHistory.length ?? 0),
+      artifactCount: visibleArtifactIds.size,
     }
 
     return {
@@ -1574,12 +1706,86 @@ export class AgentService {
     }
 
     if (signal?.aborted) return null
-    await this.migrateFinishedWorkbenchSessionIfLoaded(stores, sessionId).catch(() => {})
+    const priorLineageArt = await stores.artifactStore.get(sessionLineageArtifactId(sessionId)).catch(() => null)
+    const priorLineage = priorLineageArt && priorLineageArt.sessionId === sessionId
+      ? parsePersistedSessionLineage(priorLineageArt.value)
+      : null
+    const priorCompactions = priorEntries.filter(
+      (e): e is Extract<AgentSessionEntry, { kind: 'compaction' }> => e.kind === 'compaction',
+    )
+    const lastPriorCompaction = priorCompactions.at(-1)
+    const compactedIdSet = new Set(lastPriorCompaction?.compactedEntryIds ?? [])
+    const mergedCompacted: CompactedHistoryRecord[] = []
+    const seenCompactedIds = new Set<string>()
+    for (const item of priorLineage?.compactedHistory ?? []) {
+      if (!seenCompactedIds.has(item.id)) {
+        seenCompactedIds.add(item.id)
+        mergedCompacted.push(item)
+      }
+    }
+    for (const e of priorEntries) {
+      if (
+        compactedIdSet.has(e.id) &&
+        (e.kind === 'user_message' || e.kind === 'assistant_message' || e.kind === 'tool_result') &&
+        !seenCompactedIds.has(e.id)
+      ) {
+        seenCompactedIds.add(e.id)
+        mergedCompacted.push(summarizeCompactedEntryForLineage(e))
+      }
+    }
+
+    const migratedSessionId = await this.migrateFinishedWorkbenchSessionIfLoaded(stores, sessionId).catch(() => null)
     if (signal?.aborted) return null
     const targetStores = await this.activeStores()
     if (signal?.aborted) return null
     const nextSessionId = await targetStores.createNewSession()
     if (signal?.aborted) return null
+
+    // Preserve bounded read access to offloaded artifacts & compacted history across rotated sessions.
+    const ancestorSessionIds: string[] = []
+    if (stores === targetStores) {
+      ancestorSessionIds.push(sessionId, ...(priorLineage?.ancestorSessionIds ?? []))
+    } else if (migratedSessionId) {
+      ancestorSessionIds.push(migratedSessionId)
+    } else {
+      // Cross-store rotation without prior migration: copy visible artifacts directly into targetStores.
+      const toCopySessions = [sessionId, ...(priorLineage?.ancestorSessionIds ?? [])]
+      const copiedIds = new Set<string>()
+      for (const sid of toCopySessions) {
+        const list = await stores.artifactStore.list(sid).catch(() => [])
+        for (const art of list) {
+          if (art.artifactId.startsWith('lineage_') && parsePersistedSessionLineage(art.value)) continue
+          if (copiedIds.has(art.artifactId)) continue
+          copiedIds.add(art.artifactId)
+          const existing = await targetStores.artifactStore.get(art.artifactId).catch(() => null)
+          if (!existing) {
+            await targetStores.artifactStore.put({ ...art, sessionId: nextSessionId }).catch(() => {})
+          }
+        }
+      }
+    }
+    const dedupAncestors = ancestorSessionIds
+      .filter((id, idx, arr) => id !== nextSessionId && arr.indexOf(id) === idx)
+      .slice(0, 16)
+    const totalCompactionCount = (priorLineage?.compactionCount ?? 0) + priorCompactions.length
+    const carriedLatestSummary = lastPriorCompaction?.summary ?? priorLineage?.latestSummary
+    if (dedupAncestors.length > 0 || mergedCompacted.length > 0 || totalCompactionCount > 0 || carriedLatestSummary) {
+      const nextLineage: PersistedSessionLineage = {
+        schema: SESSION_LINEAGE_SCHEMA,
+        version: 1,
+        ancestorSessionIds: dedupAncestors,
+        compactedHistory: mergedCompacted.slice(-500),
+        compactionCount: totalCompactionCount,
+        ...(carriedLatestSummary ? { latestSummary: carriedLatestSummary } : {}),
+      }
+      await targetStores.artifactStore.put({
+        artifactId: sessionLineageArtifactId(nextSessionId),
+        sessionId: nextSessionId,
+        contentType: 'application/json',
+        value: nextLineage as unknown as import('rimeagent').JsonValue,
+      }).catch(() => {})
+    }
+
     this.backend.rememberToolCallIds(await targetStores.knownToolCallIds())
     if (signal?.aborted) return null
     return { targetStores, nextSessionId, priorEntries }
