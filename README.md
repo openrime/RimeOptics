@@ -86,4 +86,4 @@ Once the desktop window opens (an internet connection is required on first setup
 - **Credential & Sidecar Data Isolation**: AI provider API keys are encrypted via OS `safeStorage` (Windows DPAPI) inside `userData` and are never written to project directories or exposed to the renderer. Compute tasks and project-scoped AI sessions are stored separately in `.rimeoptics/tasks/` and `.rimeoptics/agent/` beside the project file.
 - **Scientific Honesty Boundaries**: Process exit codes (`0/1/2/3`) strictly distinguish execution status from optical target evaluation. Prescription imports enforce `--unknown-glass refuse` to reject silent substitutions of unknown glasses, and export workflows make no compatibility certification claims for third-party commercial optical software.
 
-For detailed module contracts, see [docs/README.md](docs/README.md) (including [UI Design](docs/ui-design.md), [Model Editing](docs/model-editing.md), [Resources & Interoperability](docs/resources-interop.md), and [RimeAgent Dock](docs/agent-dock.md)).
+For system specifications and subsystem boundaries, see [SPEC.md](SPEC.md).

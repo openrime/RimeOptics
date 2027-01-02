@@ -13,11 +13,6 @@ covers:
   - build
   - package.json
 tags: [desktop, electron, optics, os-optics, rimeagent]
-references:
-  - rimeoptics-goals
-  - rimeoptics-architecture
-  - rimeoptics-opensci-audit
-  - rimeoptics-optics-agent-design
 ---
 
 # RimeOptics 系统总规格与架构边界
@@ -74,36 +69,36 @@ RimeOptics 是面向光学工程师与研究人员的本地优先（Local-First�
 | **内置 RimeAgent AI 协同面板** | 右侧独立常驻边栏，Main 托管 `openrime/RimeAgent`（`0.9.0`，单轮工具迭代上限 `maxIterations = 999`，云端默认 `1M`（`1,000,000`）上下文窗口与 `32,768` 输出预算，模型设置卡片提供紧邻模型 ID 的上下文窗口与最大输出手动输入框——支持精确整数与 `128K`/`256K`/`1M` 简写解析及快捷按钮，可按供应商配置 `16K–2M` 上下文与 `1K–128K` 输出并兼容 OpenAI 网关 `max_tokens` 拒收自动回退）、BYOK（`openai_compatible`/`anthropic`/`ollama`）、流式连接韧性（`Accept: text/event-stream`、`net::ERR_CONNECTION_CLOSED` / TLS 握手失败自动回退 Node OpenSSL 并经专用单次 `https.Agent` 复用系统 HTTP `CONNECT` 代理隧道、对 101/204/205/304 无响应体状态安全构造 `null` body 并捕获响应转换异常、`teardownSSEStream` 在所有 SSE 退出路径先非阻塞取消读取器并中止请求控制器再释放锁与解绑外部取消信号、拒绝将仅含思考 token/`max_tokens` 截断或无文本无工具调用的空响应静默视为正常完成而自动按可重试异常重试或续接、工具执行后若模型未输出最终总结则自动触发一次续接提示并在仍未收束/达迭代上限/中断且项目快照失配时显式展示告警与一键继续运行入口、输出后断流/截断 EOF 经 checkpoint 与已提交 `tool_exec` `stateChange` 链核验区分 Agent 自身合法写事务与外部修改后自动续接及一键继续运行，并以贯穿整次运行与退避/会话轮换/续接全周期的取消控制器 `runLifecycleAbortController` 确保任意异步恢复边界内点击停止立即中止且绝不发起后续模型请求或工具调用（点击停止时同步经 `operations.cancelActive()` 立即中止底层 Python 子进程树，若后端已空闲则立刻回传并推送最新非 `running` `state` 快照以解冻任何陈旧前端状态））、1M 上下文自动压缩与按需加载（80% 阈值自动压缩及 HTTP 400/413/SSE `context_length_exceeded` 归类为 `context_overflow` 自动触发 `rimeagent` `forceCompact` 摘要压缩 + 输出减半 + 核心工具过滤三级恢复，支持手动一键 `compact`、会话轮换经 `carriedSummary` 继承已压缩摘要而不重膨胀历史，并提供 `read_context_artifact` 按需分页加载已卸出大工具产物与被压缩原始记录）、多轮工具执行实时回显（`consumeStreamAttempt` 在 `run_started`/`run_resumed`、包含工具调用的 `message_end`、`tool_result` 与 `compaction_completed` 持久边界同步推送运行态 `state` 快照，而最终纯文本 `message_end` 不再抢先推送 `running` 快照以免在最终答复下方闪现假性“正在思考”卡片；跨项目落盘迁移通过 `importSessionBatch` 一次性批量原子写入 `entries`/`checkpoints`/`ledger`/`index.json` 消除长会话逐条落盘卡死，且 `AgentService.handle` `finally` 与前端 `reconcileStateAfterFailure` 共同保证任何异常退出都能立即解除 `running` 态并恢复用户输入条；Renderer 统一通过 `applyAgentStreamPacket` 实时展示并保留每轮工具调用芯片与 `✓`/`✕` 执行结果，不在连续自动执行时丢失历史工具状态）、端到端完整交付与不可行判定纪律（布置设计任务后在同一轮内自主推进落地、优化与仿真验证，收尾必须交付完整实测设计或明确指出约束冲突原因并给出可量化条件放宽建议）、真实公开玻璃库检索（`search_glass_catalog` 直接调用私有运行时 `os_optics.catalog` + `design_index` + `ir_selection` + `copy_catalog_material`，支持按名称/厂商/`nd`/`vd`/玻璃图邻近度/波段与指定波长透射率检索并可选返回完整 `opensci.project` `model_materials` 条目，杜绝猜测玻璃牌号）、按需只读查阅 `os-optics-kit skills`（`consult_optical_skill`，对 `PAGE_UNKNOWN` 仅在唯一无歧义别名匹配时自动重定向，歧义或不存在页返回精简候选列表而不盲猜）、多处方并排对比（`compare_library_lenses`）、乐观状态链绑定（`<projectSha256>@<envId>`）、处方库等比缩放落地、`.zmx` 与 `csv-surface-table/1` CSV 处方审计编译落地、项目/模型探查直接披露权威光路表面 ID 与 `APERTURE_STOP` 开口参数（含 `COMPOUND` 复合体 `<instanceId>/<memberId>-<surfaceId>` 如 `LENS/STOP-stop`）、全谱系仿真与高阶波动/离焦/矢量焦场/实景卷积/光束交接分析（`analyze_simulation` 规范化无歧义 `stop_surface_id` 别名、提取嵌套 `stop_surface_id`/`observation_id`/`monitor` 并规范化 `sensor`/`chromatic` 简写请求，歧义或不存在表面绝不猜测而交由 Engine 权威拒收，并附 `STOP_UNKNOWN`/`STOP_REQUIRED` 恢复引导）、DFX 筛查、光机装配规划（`plan_optomechanical_assembly`）、线性光学网络导出（`export_linear_optical_network`）、1D/2D 扫描、含 `physical_groups` 的公差与 `--intervene` 干预归因（`run_tolerance_intervention`）、多变量与成像多目标有界优化（`run_kit_optimization` 支持 `list_variables` 发现全部可调变量与组件、`run_generic` 自定义变量/上下界/`surface_asphere` 非球面系数及 `paraxial`/`solids`/`target` 目标与 `mtf`/`solids`/`rays` 约束，无预置 target 项目亦可优化并通过 `adopt_optimization_candidate` 复核采纳）、受控交付包导出（`export_design_deliverable` 在 `.rimeoptics/deliverables/<slug>/` 内安全导出 `.zmx` / `manufacturing` / `tolerance-report` / `bundle` 含 `layout.svg`、分析 SVG、`loss-log.json` 与 `DELIVERABLE_MANIFEST.json`，不触碰活动工程且防符号链接越界）、`.rimeoptics/design-tree/` 沙箱设计树分支提交/对比/复现（`manage_design_tree`）及检出（`checkout_design_tree_node`）、`edit_optical_model` 参数规范化（兼容 snake_case / 简写字段 / `surface.medium` 自动转为 `medium` / `surfaceIndex` 解析，仅对直接挂载于唯一组件且不存在任何复合体成员共享的独占模型自动补齐 `scope="all"`，对 `COMPOUND` 子模型始终保留显式 `scope` 门禁）以及默认免弹卡自动执行写事务（可随时切换回“逐项审批”可视化 Diff 审批卡模式） | `src/main/agent-service.ts`, `src/main/agent-tools.ts`, `src/main/agent-store.ts`, `src/main/agent-backend.ts`, `src/renderer/agent-dock.tsx`, `src/shared/agent.ts`, `src/shared/agent-context.ts` | `rimeoptics-agent-dock` |
 | **桌面发行版与安全应用内自更新** | 基于 commit 指纹标签 `release-YYYYMMDD-abcdef` 发布 NSIS 安装包、Portable 便携单文件及 `latest.json` 清单；应用内自动/手动检查更新、重定向协议校验、流式字节长度与 SHA-256 校验、更新前自动保存活动项目、独立 PowerShell Helper 进程句柄握手与二次哈希核验静默升级/原子替换（完整保留私有 `runtime/`） | `src/main/desktop-updater.ts`, `src/main/install-update.ps1`, `src/renderer/desktop-updater.ts`, `src/renderer/about-dialog.tsx`, `src/shared/release-advisory.ts`, `scripts/desktop-release.mjs`, `.github/workflows/desktop-release.yml` | `rimeoptics-architecture`, `rimeoptics-ui` |
 
-## Spec-Graph 规格拓扑
+## Spec-Graph 规格拓扑与本地设计文档边界
 
-本仓库已启用以根文件 `SPEC.md`（`id: rimeoptics`）为顶点的层级 `spec-graph`：
+本仓库以根文件 `SPEC.md`（`id: rimeoptics`）作为纳入版本控制的唯一顶层系统规格（不向未跟踪文件声明出向 `references`，确保远端克隆与新建 Git Worktree 均可独立通过 `spec-validate`）；`docs/` 下的详细模块设计文档仅保留在本地开发工作区中（通过 `.gitignore` 的 `docs/*` 与 `!docs/images/` 规则排除远端提交，仅保留应用图标与 README 截图所在的 `docs/images/` 受版本控制）。当本地存在上述设计文档时，各子规格通过 `parent` 链自下而上挂载至 `rimeoptics`：
 
 ```mermaid
 flowchart TD
-  ROOT["rimeoptics (SPEC.md)"] --> GOALS["rimeoptics-goals (docs/goal-and-requirements.md)"]
-  GOALS --> ARCH["rimeoptics-architecture (docs/architecture-design.md)"]
-  ARCH --> UI["rimeoptics-ui (docs/ui-design.md)"]
-  ARCH --> EDIT["rimeoptics-model-editing (docs/model-editing.md)"]
-  ARCH --> INTEROP["rimeoptics-resources-interop (docs/resources-interop.md)"]
-  ARCH --> AGENT["rimeoptics-agent-dock (docs/agent-dock.md)"]
-  ARCH --> UPSTREAM["rimeoptics-upstream (docs/upstream-integration.md)"]
-  ARCH --> AUDIT["rimeoptics-opensci-audit (docs/opensci-audit.md)"]
-  ARCH --> AGENT_DESIGN["rimeoptics-optics-agent-design (docs/optics-agent-design.md)"]
+  ROOT["rimeoptics (SPEC.md)"] --> GOALS["rimeoptics-goals (docs/goal-and-requirements.md, local)"]
+  GOALS --> ARCH["rimeoptics-architecture (docs/architecture-design.md, local)"]
+  ARCH --> UI["rimeoptics-ui (docs/ui-design.md, local)"]
+  ARCH --> EDIT["rimeoptics-model-editing (docs/model-editing.md, local)"]
+  ARCH --> INTEROP["rimeoptics-resources-interop (docs/resources-interop.md, local)"]
+  ARCH --> AGENT["rimeoptics-agent-dock (docs/agent-dock.md, local)"]
+  ARCH --> UPSTREAM["rimeoptics-upstream (docs/upstream-integration.md, local)"]
+  ARCH --> AUDIT["rimeoptics-opensci-audit (docs/opensci-audit.md, local)"]
+  ARCH --> AGENT_DESIGN["rimeoptics-optics-agent-design (docs/optics-agent-design.md, local)"]
 ```
 
-- [产品目标与需求](docs/goal-and-requirements.md)（`rimeoptics-goals`）：用户画像、关键顺序成像与自由空间场景、成功判据与非功能约束。
-- [系统架构设计](docs/architecture-design.md)（`rimeoptics-architecture`）：进程边界、数据所有权、科学结果 IPC、四包环境治理与验证体系。
-- [界面与交互设计](docs/ui-design.md)（`rimeoptics-ui`）：工作台布局、分屏标签、科学图表、双主题与中英文本地化契约。
-- [原生模型编辑与可移植资源契约](docs/model-editing.md)（`rimeoptics-model-editing`）：已实现表面/模型/构型编辑事务、外部资源校验与便携目录包边界。
-- [资源库与处方互操作契约](docs/resources-interop.md)（`rimeoptics-resources-interop`）：`os-optics-lens` 检索、Kit 案例预览复制、ZMX/SEQ/LEN 审计导入导出与 `.notices.json` 溯源契约。
-- [RimeAgent 协同面板与持久化执行契约](docs/agent-dock.md)（`rimeoptics-agent-dock`）：内置 AI 光学工程师运行时、分片旁置存储、审批门禁与中断恢复契约。
-- [上游来源、能力映射与兼容边界](docs/upstream-integration.md)（`rimeoptics-upstream`）：上游四仓源码证据、命令映射、退出码语义与许可证边界。
-- [OpenSci 对标审计与 Prototype Layout / 公差分析借鉴方案](docs/opensci-audit.md)（`rimeoptics-opensci-audit`）：对照 `https://opensci-optics.com/` 全站生态与 30 组工程案例的系统化差距审计、真比例光学剖面图（Prototype Layout）与蒙特卡洛公差/灵敏度分析图落地架构及分阶段路线图。
-- [OS Optics Connect / Harness / Agent 对标分析与 RimeAgent 下一代演进设计方案](docs/optics-agent-design.md)（`rimeoptics-optics-agent-design`，`draft` 提案）：对照 `opensci-optics.com/connect/`、`os-optics-harness` 与 `os-optics-agent` 的深度源码审计，以及面向 `openrime/RimeAgent` 内核层与 `RimeOptics` 光学智能体宿主层的分层演进蓝图（Phase A1–A4）。
+- 产品目标与需求（`docs/goal-and-requirements.md`，`rimeoptics-goals`，本地保留）：用户画像、关键顺序成像与自由空间场景、成功判据与非功能约束。
+- 系统架构设计（`docs/architecture-design.md`，`rimeoptics-architecture`，本地保留）：进程边界、数据所有权、科学结果 IPC、四包环境治理与验证体系。
+- 界面与交互设计（`docs/ui-design.md`，`rimeoptics-ui`，本地保留）：工作台布局、分屏标签、科学图表、双主题与中英文本地化契约。
+- 原生模型编辑与可移植资源契约（`docs/model-editing.md`，`rimeoptics-model-editing`，本地保留）：已实现表面/模型/构型编辑事务、外部资源校验与便携目录包边界。
+- 资源库与处方互操作契约（`docs/resources-interop.md`，`rimeoptics-resources-interop`，本地保留）：`os-optics-lens` 检索、Kit 案例预览复制、ZMX/SEQ/LEN 审计导入导出与 `.notices.json` 溯源契约。
+- RimeAgent 协同面板与持久化执行契约（`docs/agent-dock.md`，`rimeoptics-agent-dock`，本地保留）：内置 AI 光学工程师运行时、分片旁置存储、审批门禁与中断恢复契约。
+- 上游来源、能力映射与兼容边界（`docs/upstream-integration.md`，`rimeoptics-upstream`，本地保留）：上游四仓源码证据、命令映射、退出码语义与许可证边界。
+- OpenSci 对标审计与 Prototype Layout / 公差分析借鉴方案（`docs/opensci-audit.md`，`rimeoptics-opensci-audit`，本地保留）：对照 `https://opensci-optics.com/` 全站生态与 30 组工程案例的系统化差距审计、真比例光学剖面图（Prototype Layout）与蒙特卡洛公差/灵敏度分析图落地架构及分阶段路线图。
+- OS Optics Connect / Harness / Agent 对标分析与 RimeAgent 下一代演进设计方案（`docs/optics-agent-design.md`，`rimeoptics-optics-agent-design`，`draft` 提案，本地保留）：对照 `opensci-optics.com/connect/`、`os-optics-harness` 与 `os-optics-agent` 的深度源码审计，以及面向 `openrime/RimeAgent` 内核层与 `RimeOptics` 光学智能体宿主层的分层演进蓝图（Phase A1–A4）。
 
 ## OpenSci 对标路线图交付状态与外部边界（Phase P0–P3 全量落地）
 
-对照 `https://opensci-optics.com/` 工程生态审计（完整架构记录见 [docs/opensci-audit.md](docs/opensci-audit.md)），**Phase P0、Phase P1、Phase P2 与 Phase P3 全部规划子系统均已完成代码交付、独立审查加固与实时 `.runtime` 集成验证**：
+对照 `https://opensci-optics.com/` 工程生态审计（完整本地架构记录位于 `docs/opensci-audit.md`），**Phase P0、Phase P1、Phase P2 与 Phase P3 全部规划子系统均已完成代码交付、独立审查加固与实时 `.runtime` 集成验证**：
 
 1. **Phase P0 & P1（真比例 Prototype Layout、蒙特卡洛公差/灵敏度、第一性原理实体/DFX 台账、核心波动/扇形/鬼像分析、1D/2D 扫描与通用优化）**：已交付并完成 10 项边界不变量加固（含 `best.candidate` 重放等价采纳绑定、未知显式 DFX 构型拒绝、亚微米非跨零补偿行程精确钳制、全失败补偿零良率保留、剖面 `3px` 延迟指针捕获单击选择、三维四元数旋转轴向空气间隔计算、单反射镜 `-Z` 反射预览射线、倾斜光阑挡片、鬼像 `completeness.complete` 完备性标志及扇形像差 `null` 缺口分段折线）。
 2. **Phase P2（扩展波动/焦场/实景卷积、多处方对比与 CSV 导入、物理耦合公差分组与干预归因、`os-optics-kit node` 设计树）**：已接入 `through-focus-imaging`、`focal-field`、`field-aberrations`、`image-simulate`（兼容多谱线 RGB 与单/双谱线激光源，内置纯标准库 PNG 编码）、`handoff`、`os-optics-lens compare`（`2..10` 处方并排对比）、`csv-surface-table/1` 导入、`physical_groups`（`shared` / `radial` / `surface_pv`）完备划分、`sensitivity --intervene` 归因以及隔离在 `.rimeoptics/design-tree/` 下的多分支设计树工作台与 `RimeAgent` 协同工具。

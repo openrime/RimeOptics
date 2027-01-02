@@ -10,3 +10,6 @@ coverage/
 .runtime/
 
 resources/tools/
+
+docs/*
+!docs/images/
