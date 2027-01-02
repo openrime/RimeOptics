@@ -166,6 +166,8 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
   const [providerKind, setProviderKind] = useState<AgentProviderKind>('openai_compatible')
   const [baseUrl, setBaseUrl] = useState(DEFAULT_AGENT_PROVIDERS.openai_compatible.baseUrl)
   const [model, setModel] = useState(DEFAULT_AGENT_PROVIDERS.openai_compatible.model)
+  const [contextTokens, setContextTokens] = useState(String(DEFAULT_AGENT_PROVIDERS.openai_compatible.contextTokens))
+  const [maxOutputTokens, setMaxOutputTokens] = useState(String(DEFAULT_AGENT_PROVIDERS.openai_compatible.maxOutputTokens))
   const [apiKeyDraft, setApiKeyDraft] = useState('')
 
   const [draft, setDraft] = useState('')
@@ -180,9 +182,12 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
   }
 
   function syncSettingsFromView(next: AgentSessionView) {
+    const def = DEFAULT_AGENT_PROVIDERS[next.provider.provider]
     setProviderKind(next.provider.provider)
     setBaseUrl(next.provider.baseUrl)
     setModel(next.provider.model)
+    setContextTokens(String(next.provider.contextTokens ?? def.contextTokens))
+    setMaxOutputTokens(String(next.provider.maxOutputTokens ?? def.maxOutputTokens))
   }
 
   useEffect(() => {
@@ -250,20 +255,27 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
   function switchProviderTab(nextKind: AgentProviderKind) {
     setProviderKind(nextKind)
     const saved = view?.provider.profiles[nextKind]
-    setBaseUrl(saved?.baseUrl ?? DEFAULT_AGENT_PROVIDERS[nextKind].baseUrl)
-    setModel(saved?.model ?? DEFAULT_AGENT_PROVIDERS[nextKind].model)
+    const def = DEFAULT_AGENT_PROVIDERS[nextKind]
+    setBaseUrl(saved?.baseUrl ?? def.baseUrl)
+    setModel(saved?.model ?? def.model)
+    setContextTokens(String(saved?.contextTokens ?? def.contextTokens))
+    setMaxOutputTokens(String(saved?.maxOutputTokens ?? def.maxOutputTokens))
     setApiKeyDraft('')
   }
 
   async function saveProvider(clearApiKey = false) {
     if (!bridge?.agent) return
     setAgentError(null)
+    const parsedCtx = Math.round(Number(contextTokens))
+    const parsedOut = Math.round(Number(maxOutputTokens))
     const res = await bridge.agent({
       kind: 'setProvider',
       config: {
         provider: providerKind,
         baseUrl,
         model,
+        ...(Number.isSafeInteger(parsedCtx) && parsedCtx > 0 ? { contextTokens: parsedCtx } : {}),
+        ...(Number.isSafeInteger(parsedOut) && parsedOut > 0 ? { maxOutputTokens: parsedOut } : {}),
         ...(clearApiKey ? { clearApiKey: true } : apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
       },
     })
@@ -380,6 +392,20 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
     else setAgentError(res.message)
   }
 
+  async function handleCompactContext() {
+    if (!bridge?.agent || isRunning) return
+    setAgentError(null)
+    const res = await bridge.agent({ kind: 'compact' })
+    if (res.status === 'ok') setView(res.value as AgentSessionView)
+    else setAgentError(res.message)
+  }
+
+  function formatCompactTokenCount(n: number): string {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`
+    if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 100_000 ? 0 : 1)}K`
+    return String(n)
+  }
+
   const pinnedResource = agentContext.pinnedResource
 
   return (
@@ -437,6 +463,17 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
             ? `${view.provider.provider === 'anthropic' ? 'Anthropic' : view.provider.provider === 'ollama' ? 'Ollama' : 'OpenAI'} · ${view.provider.model}`
             : t('agent.needConfig')}
         </button>
+        {view?.contextStatus && (
+          <button
+            type="button"
+            className="agent-provider-pill ready"
+            disabled={isRunning || view.items.length === 0}
+            title={t('agent.compactContextTitle')}
+            onClick={() => void handleCompactContext()}
+          >
+            {`${formatCompactTokenCount(view.contextStatus.estimatedUsedTokens)} / ${formatCompactTokenCount(view.contextStatus.contextTokens)}${view.contextStatus.compactionCount > 0 ? ` · ${t('agent.contextCompactedBadge', { count: view.contextStatus.compactionCount })}` : ''} · ${t('agent.compactContext')}`}
+          </button>
+        )}
       </div>
 
       {settingsOpen && (
@@ -469,6 +506,35 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
               value={model}
               disabled={isRunning}
               onChange={e => setModel(e.target.value)}
+            />
+          </label>
+          <label>
+            {t('agent.contextTokens')}
+            <input
+              type="number"
+              min={16384}
+              max={2000000}
+              step={8192}
+              value={contextTokens}
+              disabled={isRunning}
+              onChange={e => setContextTokens(e.target.value)}
+            />
+            <div className="agent-settings-actions">
+              <button type="button" className="agent-mini-btn" disabled={isRunning} onClick={() => setContextTokens('131072')}>128K</button>
+              <button type="button" className="agent-mini-btn" disabled={isRunning} onClick={() => setContextTokens('262144')}>256K</button>
+              <button type="button" className="agent-mini-btn" disabled={isRunning} onClick={() => setContextTokens('1000000')}>1M</button>
+            </div>
+          </label>
+          <label>
+            {t('agent.maxOutputTokens')}
+            <input
+              type="number"
+              min={1024}
+              max={131072}
+              step={1024}
+              value={maxOutputTokens}
+              disabled={isRunning}
+              onChange={e => setMaxOutputTokens(e.target.value)}
             />
           </label>
           <label>
@@ -722,6 +788,12 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
           <div className="agent-resume-banner">
             <span>{t('agent.interruptedBanner')}</span>
             <button type="button" onClick={() => void handleResume()}>{t('agent.resume')}</button>
+          </div>
+        )}
+
+        {view?.state === 'interrupted' && view.staleBindingConflict && !view.pendingApproval && !isRunning && (
+          <div className="agent-note agent-note-warning">
+            {t('agent.interruptedStaleBanner')}
           </div>
         )}
 

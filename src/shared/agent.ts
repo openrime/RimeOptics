@@ -3,16 +3,45 @@ import { DEFAULT_DESIGN_BRIEF, type DesignBrief, type PinnedResourceRef } from '
 export const AGENT_PROVIDER_KINDS = ['openai_compatible', 'anthropic', 'ollama'] as const
 export type AgentProviderKind = (typeof AGENT_PROVIDER_KINDS)[number]
 
-export const DEFAULT_AGENT_PROVIDERS: Record<AgentProviderKind, { baseUrl: string; model: string }> = {
-  openai_compatible: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
-  anthropic: { baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-20250514' },
-  ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+export const MIN_AGENT_CONTEXT_TOKENS = 16_384
+export const MAX_AGENT_CONTEXT_TOKENS = 2_000_000
+export const DEFAULT_AGENT_CONTEXT_TOKENS = 1_000_000
+export const DEFAULT_OLLAMA_CONTEXT_TOKENS = 131_072
+export const MIN_AGENT_MAX_OUTPUT_TOKENS = 1_024
+export const MAX_AGENT_MAX_OUTPUT_TOKENS = 131_072
+export const DEFAULT_AGENT_MAX_OUTPUT_TOKENS = 32_768
+export const DEFAULT_OLLAMA_MAX_OUTPUT_TOKENS = 16_384
+
+export const DEFAULT_AGENT_PROVIDERS: Record<
+  AgentProviderKind,
+  { baseUrl: string; model: string; contextTokens: number; maxOutputTokens: number }
+> = {
+  openai_compatible: {
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4.1',
+    contextTokens: DEFAULT_AGENT_CONTEXT_TOKENS,
+    maxOutputTokens: DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
+  },
+  anthropic: {
+    baseUrl: 'https://api.anthropic.com',
+    model: 'claude-sonnet-4-20250514',
+    contextTokens: DEFAULT_AGENT_CONTEXT_TOKENS,
+    maxOutputTokens: DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
+  },
+  ollama: {
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'qwen2.5:14b',
+    contextTokens: DEFAULT_OLLAMA_CONTEXT_TOKENS,
+    maxOutputTokens: DEFAULT_OLLAMA_MAX_OUTPUT_TOKENS,
+  },
 }
 
 export interface AgentProviderProfileView {
   provider: AgentProviderKind
   baseUrl: string
   model: string
+  contextTokens?: number
+  maxOutputTokens?: number
   hasApiKey: boolean
   maskedApiKey: string
   ready: boolean
@@ -27,6 +56,8 @@ export interface AgentProviderUpdate {
   provider: AgentProviderKind
   baseUrl: string
   model: string
+  contextTokens?: number
+  maxOutputTokens?: number
   apiKey?: string
   clearApiKey?: boolean
 }
@@ -76,6 +107,16 @@ export interface AgentSessionSummary {
   entryCount: number
 }
 
+export interface AgentContextStatus {
+  contextTokens: number
+  reserveOutputTokens: number
+  triggerTokens: number
+  estimatedUsedTokens: number
+  compactionCount: number
+  compactedEntryCount: number
+  artifactCount: number
+}
+
 export interface AgentSessionView {
   sessionId: string
   sessions: AgentSessionSummary[]
@@ -89,6 +130,7 @@ export interface AgentSessionView {
   staleBindingConflict: boolean
   pendingApproval: AgentPendingApproval | null
   autoApprove?: boolean
+  contextStatus?: AgentContextStatus
   items: AgentChatItem[]
   provider: AgentProviderView
 }
@@ -114,6 +156,7 @@ export type AgentRequest =
   | { kind: 'resume'; runId: string; context?: AgentUiContextInput }
   | { kind: 'resolveApproval'; toolCallId: string; decision: 'allow' | 'deny'; note?: string; context?: AgentUiContextInput }
   | { kind: 'abort' }
+  | { kind: 'compact' }
   | { kind: 'newSession' }
   | { kind: 'selectSession'; sessionId: string }
 
@@ -190,7 +233,10 @@ export function validateAgentBaseUrl(rawUrl: unknown): string {
 }
 
 export function validateAgentProviderUpdate(value: unknown): AgentProviderUpdate {
-  if (!isPlainObject(value) || !hasExactKeys(value, ['provider', 'baseUrl', 'model'], ['apiKey', 'clearApiKey'])) {
+  if (
+    !isPlainObject(value) ||
+    !hasExactKeys(value, ['provider', 'baseUrl', 'model'], ['contextTokens', 'maxOutputTokens', 'apiKey', 'clearApiKey'])
+  ) {
     throw new Error('Invalid provider configuration schema.')
   }
   if (typeof value.provider !== 'string' || !(AGENT_PROVIDER_KINDS as readonly string[]).includes(value.provider)) {
@@ -199,6 +245,33 @@ export function validateAgentProviderUpdate(value: unknown): AgentProviderUpdate
   const baseUrl = validateAgentBaseUrl(value.baseUrl)
   if (!isNoControlString(value.model, 200, false)) {
     throw new Error('Enter a valid model identifier.')
+  }
+  if (value.contextTokens !== undefined) {
+    if (
+      typeof value.contextTokens !== 'number' ||
+      !Number.isSafeInteger(value.contextTokens) ||
+      value.contextTokens < MIN_AGENT_CONTEXT_TOKENS ||
+      value.contextTokens > MAX_AGENT_CONTEXT_TOKENS
+    ) {
+      throw new Error(`Context window must be an integer between ${MIN_AGENT_CONTEXT_TOKENS} and ${MAX_AGENT_CONTEXT_TOKENS} tokens.`)
+    }
+  }
+  if (value.maxOutputTokens !== undefined) {
+    if (
+      typeof value.maxOutputTokens !== 'number' ||
+      !Number.isSafeInteger(value.maxOutputTokens) ||
+      value.maxOutputTokens < MIN_AGENT_MAX_OUTPUT_TOKENS ||
+      value.maxOutputTokens > MAX_AGENT_MAX_OUTPUT_TOKENS
+    ) {
+      throw new Error(`Max output tokens must be an integer between ${MIN_AGENT_MAX_OUTPUT_TOKENS} and ${MAX_AGENT_MAX_OUTPUT_TOKENS}.`)
+    }
+  }
+  if (
+    value.contextTokens !== undefined &&
+    value.maxOutputTokens !== undefined &&
+    value.maxOutputTokens >= value.contextTokens
+  ) {
+    throw new Error('Max output tokens must be strictly smaller than the context window.')
   }
   if (value.apiKey !== undefined && (!isNoControlString(value.apiKey, 4096, true))) {
     throw new Error('Invalid API key format.')
@@ -210,6 +283,8 @@ export function validateAgentProviderUpdate(value: unknown): AgentProviderUpdate
     provider: value.provider as AgentProviderKind,
     baseUrl,
     model: value.model.trim(),
+    ...(value.contextTokens !== undefined ? { contextTokens: value.contextTokens } : {}),
+    ...(value.maxOutputTokens !== undefined ? { maxOutputTokens: value.maxOutputTokens } : {}),
     ...(value.apiKey !== undefined && value.apiKey.trim().length > 0 ? { apiKey: value.apiKey.trim() } : {}),
     ...(value.clearApiKey === true ? { clearApiKey: true } : {}),
   }
@@ -281,6 +356,7 @@ export function validateAgentRequest(value: unknown): AgentRequest {
   switch (value.kind) {
     case 'getState':
     case 'abort':
+    case 'compact':
     case 'newSession':
       if (!hasExactKeys(value, ['kind'])) throw new Error('Invalid Agent request keys.')
       return { kind: value.kind }

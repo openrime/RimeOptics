@@ -17,6 +17,10 @@ import {
 import {
   AGENT_PROVIDER_KINDS,
   DEFAULT_AGENT_PROVIDERS,
+  MAX_AGENT_CONTEXT_TOKENS,
+  MAX_AGENT_MAX_OUTPUT_TOKENS,
+  MIN_AGENT_CONTEXT_TOKENS,
+  MIN_AGENT_MAX_OUTPUT_TOKENS,
   isLoopbackHttpUrl,
   validateAgentBaseUrl,
   type AgentProviderKind,
@@ -54,7 +58,15 @@ export interface RimeOpticsLLMBackendOptions {
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504])
 const ABORT_ERROR_RE = /\b(?:abort_err|err_aborted|err_canceled)\b|^(?:aborted|stopped by user|(?:the )?(?:operation|request) (?:was |has been )?(?:aborted|cancelled|canceled)[.!]?)$/i
 const RETRYABLE_TRANSPORT_CODE_RE = /\b(?:net::)?err_(?:connection_closed|connection_reset|connection_aborted|connection_timed_out|timed_out|empty_response|incomplete_chunked_encoding|http2_protocol_error|http2_ping_failed|http2_server_refused_stream|http2_rst_stream|spdy_protocol_error|socket_not_connected|network_changed|network_io_suspended|ssl_protocol_error|ssl_version_or_cipher_mismatch|ssl_bad_record_mac_alert)\b|\b(?:econnreset|econnrefused|econnaborted|etimedout|esockettimedout|epipe|eai_again|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|sse_interrupted|stream_interrupted)\b/i
-const RETRYABLE_TRANSPORT_MSG_RE = /(?:socket hang up|other side closed|terminated|failed to fetch|fetch failed|network error|network request failed|connection reset by peer|connection closed|premature close|unexpected eof|unexpected end of|llm connection timed out|llm stream stalled|llm stream closed unexpectedly|stream closed unexpectedly|handshake failed)/i
+const RETRYABLE_TRANSPORT_MSG_RE = /(?:socket hang up|other side closed|terminated|failed to fetch|fetch failed|network error|network request failed|connection reset by peer|connection closed|premature close|unexpected eof|unexpected end of|llm connection timed out|llm stream stalled|llm stream closed unexpectedly|stream closed unexpectedly|handshake failed|llm returned an empty response|llm response hit max_tokens|llm tool call arguments truncated)/i
+const CONTEXT_OVERFLOW_MSG_RE = /(?:context_length_exceeded|maximum context length|context window|prompt is too long|too many tokens|exceeds? (?:the )?(?:max(?:imum)? )?(?:context|token|input)|input is too long|request_too_large|tokens? exceed|token limit)/i
+const MAX_TOKENS_PARAM_ERROR_RE = /\b(?:max_tokens|max_completion_tokens)\b/i
+
+export function isProviderContextOverflowError(status: number | undefined, bodyText: string): boolean {
+  if (status === 413) return true
+  if (status !== undefined && status !== 400 && status !== 422) return false
+  return CONTEXT_OVERFLOW_MSG_RE.test(bodyText)
+}
 const ELECTRON_TLS_OR_CONN_CLOSED_RE = /\b(?:net::)?err_(?:connection_closed|connection_reset|empty_response|http2_protocol_error|http2_ping_failed|http2_server_refused_stream|http2_rst_stream|spdy_protocol_error|ssl_protocol_error|ssl_version_or_cipher_mismatch|ssl_bad_record_mac_alert)\b|handshake failed/i
 
 export function isRetryableTransportError(error: unknown): boolean {
@@ -726,6 +738,8 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 interface StoredProfile {
   baseUrl: string
   model: string
+  contextTokens?: number
+  maxOutputTokens?: number
   encryptedApiKey?: string | null
 }
 
@@ -747,7 +761,10 @@ function maskKey(key: string | undefined): string {
 export class AgentProviderConfigStore {
   private activeProvider: AgentProviderKind = 'openai_compatible'
   private autoApprove = true
-  private readonly profiles: Record<AgentProviderKind, { baseUrl: string; model: string }> = {
+  private readonly profiles: Record<
+    AgentProviderKind,
+    { baseUrl: string; model: string; contextTokens: number; maxOutputTokens: number }
+  > = {
     openai_compatible: { ...DEFAULT_AGENT_PROVIDERS.openai_compatible },
     anthropic: { ...DEFAULT_AGENT_PROVIDERS.anthropic },
     ollama: { ...DEFAULT_AGENT_PROVIDERS.ollama },
@@ -783,6 +800,23 @@ export class AgentProviderConfigStore {
           if (typeof item.model === 'string' && item.model.trim().length > 0 && item.model.length <= 200) {
             this.profiles[kind].model = item.model.trim()
           }
+          if (
+            typeof item.contextTokens === 'number' &&
+            Number.isSafeInteger(item.contextTokens) &&
+            item.contextTokens >= MIN_AGENT_CONTEXT_TOKENS &&
+            item.contextTokens <= MAX_AGENT_CONTEXT_TOKENS
+          ) {
+            this.profiles[kind].contextTokens = item.contextTokens
+          }
+          if (
+            typeof item.maxOutputTokens === 'number' &&
+            Number.isSafeInteger(item.maxOutputTokens) &&
+            item.maxOutputTokens >= MIN_AGENT_MAX_OUTPUT_TOKENS &&
+            item.maxOutputTokens <= MAX_AGENT_MAX_OUTPUT_TOKENS &&
+            item.maxOutputTokens < this.profiles[kind].contextTokens
+          ) {
+            this.profiles[kind].maxOutputTokens = item.maxOutputTokens
+          }
           if (typeof item.encryptedApiKey === 'string' && item.encryptedApiKey.length > 0 && await this.cipher.isAvailable()) {
             try {
               const decrypted = await this.cipher.decrypt(item.encryptedApiKey)
@@ -814,6 +848,8 @@ export class AgentProviderConfigStore {
       provider: kind,
       baseUrl: this.profiles[kind].baseUrl,
       model: this.profiles[kind].model,
+      contextTokens: this.profiles[kind].contextTokens,
+      maxOutputTokens: this.profiles[kind].maxOutputTokens,
       hasApiKey: Boolean(key),
       maskedApiKey: maskKey(key),
       ready: this.profileReady(kind),
@@ -879,7 +915,18 @@ export class AgentProviderConfigStore {
     await this.ensureLoaded()
     const kind = input.provider
     this.activeProvider = kind
-    this.profiles[kind] = { baseUrl: input.baseUrl, model: input.model }
+    const prev = this.profiles[kind]
+    const nextContextTokens = input.contextTokens ?? prev.contextTokens
+    const nextMaxOutputTokens = Math.min(
+      input.maxOutputTokens ?? prev.maxOutputTokens,
+      Math.max(MIN_AGENT_MAX_OUTPUT_TOKENS, nextContextTokens - 1024),
+    )
+    this.profiles[kind] = {
+      baseUrl: input.baseUrl,
+      model: input.model,
+      contextTokens: nextContextTokens,
+      maxOutputTokens: nextMaxOutputTokens,
+    }
     if (input.clearApiKey) {
       this.memoryKeys.delete(kind)
       this.encryptedKeys.delete(kind)
@@ -915,8 +962,8 @@ export class AgentProviderConfigStore {
         model: profile.model,
         provider: kind === 'anthropic' ? 'anthropic' : 'openai',
         directMode: true,
-        contextLength: 65536,
-        maxOutputTokens: 4096,
+        contextLength: profile.contextTokens,
+        maxOutputTokens: profile.maxOutputTokens,
       },
     }
   }
@@ -1258,6 +1305,16 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           }
         }
         const message = `API error ${response.status}: ${text.slice(0, 1200)}`
+        if (isProviderContextOverflowError(response.status, text)) {
+          return {
+            ok: false,
+            chunk: {
+              type: 'error',
+              message,
+              error: { category: 'context_overflow', message, retryable: true },
+            },
+          }
+        }
         return {
           ok: false,
           chunk: {
@@ -1491,13 +1548,27 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       body.tools = tools
       body.tool_choice = 'auto'
     }
-    const bodyJson = JSON.stringify(body)
+    let bodyJson = JSON.stringify(body)
+    let retriedWithoutMaxTokens = false
     const finalizeCalls = (calls: readonly ToolCall[]) => this.finalizeToolCalls(calls, sanitizedMessages)
 
     let attempt = 0
     while (true) {
       const opened = await this.openSSEStream(url, headers, bodyJson, signal, attempt)
       if (!opened.ok) {
+        if (
+          !retriedWithoutMaxTokens &&
+          body.max_tokens !== undefined &&
+          opened.chunk.type === 'error' &&
+          opened.chunk.error?.category !== 'context_overflow' &&
+          /API error 400:/i.test(opened.chunk.message) &&
+          MAX_TOKENS_PARAM_ERROR_RE.test(opened.chunk.message)
+        ) {
+          retriedWithoutMaxTokens = true
+          delete body.max_tokens
+          bodyJson = JSON.stringify(body)
+          continue
+        }
         yield opened.chunk
         return
       }
@@ -1508,6 +1579,9 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       const decoder = new TextDecoder()
       let buffer = ''
       let emittedContentDelta = false
+      let emittedSubstantiveContent = false
+      let emittedToolCalls = false
+      let sawReasoningDelta = false
       let receivedTerminalSignal = false
       const pendingToolCalls = new Map<number, ToolCall>()
       const callIdToIndex = new Map<string, number>()
@@ -1521,8 +1595,19 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           if (data === '[DONE]') {
             receivedTerminalSignal = true
             if (pendingToolCalls.size > 0) {
+              if (hasIncompleteToolCallArgs(pendingToolCalls.values())) {
+                throw new Error('LLM stream closed unexpectedly with incomplete tool call arguments')
+              }
+              emittedToolCalls = true
               yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
               pendingToolCalls.clear()
+            }
+            if (!emittedSubstantiveContent && !emittedToolCalls) {
+              throw new Error(
+                sawReasoningDelta
+                  ? 'LLM returned an empty response after reasoning (no visible text or tool calls)'
+                  : 'LLM returned an empty response (no text or tool calls)',
+              )
             }
             yield { type: 'done' }
             return true
@@ -1536,13 +1621,23 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           if (parsed?.error) {
             receivedTerminalSignal = true
             const message = typeof parsed.error?.message === 'string' ? parsed.error.message : JSON.stringify(parsed.error)
-            yield { type: 'error', message, error: normalizeError(parsed.error) }
+            const errObj = CONTEXT_OVERFLOW_MSG_RE.test(message)
+              ? { category: 'context_overflow' as const, message, retryable: true }
+              : normalizeError(parsed.error)
+            yield { type: 'error', message, error: errObj }
             return true
           }
           const choice = parsed?.choices?.[0]
           const delta = choice?.delta ?? choice?.message
+          if (
+            (typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0) ||
+            (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0)
+          ) {
+            sawReasoningDelta = true
+          }
           if (typeof delta?.content === 'string' && delta.content.length > 0) {
             emittedContentDelta = true
+            if (delta.content.trim().length > 0) emittedSubstantiveContent = true
             yield { type: 'content_delta', delta: delta.content }
           }
           const rawToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : null
@@ -1593,8 +1688,22 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           if (typeof finishReason === 'string' && finishReason.length > 0) {
             receivedTerminalSignal = true
             if (pendingToolCalls.size > 0) {
+              if (finishReason === 'length' && hasIncompleteToolCallArgs(pendingToolCalls.values())) {
+                throw new Error('LLM tool call arguments truncated by max_tokens')
+              }
+              emittedToolCalls = true
               yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
               pendingToolCalls.clear()
+            }
+            if (!emittedSubstantiveContent && !emittedToolCalls) {
+              if (finishReason === 'length') {
+                throw new Error(
+                  sawReasoningDelta
+                    ? 'LLM response hit max_tokens during reasoning before producing visible output or tool calls'
+                    : 'LLM response hit max_tokens with empty output',
+                )
+              }
+              throw new Error(`LLM returned an empty response (finish_reason=${finishReason}, no text or tool calls)`)
             }
             yield { type: 'done', usage }
             return true
@@ -1710,6 +1819,9 @@ export class RimeOpticsLLMBackend implements LLMBackend {
       let buffer = ''
       let currentEvent = ''
       let emittedContentDelta = false
+      let emittedSubstantiveContent = false
+      let emittedToolCalls = false
+      let sawReasoningDelta = false
       let receivedTerminalSignal = false
       const pendingToolCalls = new Map<number, ToolCall>()
       const initialInputArgs = new Map<ToolCall, string>()
@@ -1738,7 +1850,9 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           const eventKind = currentEvent || parsed?.type
           if (eventKind === 'content_block_start') {
             const cb = parsed?.content_block
-            if (cb?.type === 'tool_use' && typeof cb.name === 'string' && cb.name.length > 0) {
+            if (cb?.type === 'thinking') {
+              sawReasoningDelta = true
+            } else if (cb?.type === 'tool_use' && typeof cb.name === 'string' && cb.name.length > 0) {
               const idx = typeof parsed.index === 'number' ? parsed.index : fallbackIndex++
               const entry: ToolCall = {
                 id: typeof cb.id === 'string' ? cb.id : '',
@@ -1752,8 +1866,11 @@ export class RimeOpticsLLMBackend implements LLMBackend {
             }
           } else if (eventKind === 'content_block_delta') {
             const delta = parsed?.delta
-            if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
+            if (delta?.type === 'thinking_delta') {
+              sawReasoningDelta = true
+            } else if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
               emittedContentDelta = true
+              if (delta.text.trim().length > 0) emittedSubstantiveContent = true
               yield { type: 'content_delta', delta: delta.text }
             } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
               const idx = typeof parsed.index === 'number' ? parsed.index : fallbackIndex - 1
@@ -1765,8 +1882,22 @@ export class RimeOpticsLLMBackend implements LLMBackend {
             if (stopReason === 'tool_use' || stopReason === 'end_turn' || stopReason === 'stop_sequence' || stopReason === 'max_tokens') {
               receivedTerminalSignal = true
               if (pendingToolCalls.size > 0) {
+                if (stopReason === 'max_tokens' && hasIncompleteToolCallArgs(pendingToolCalls.values(), initialInputArgs)) {
+                  throw new Error('LLM tool call arguments truncated by max_tokens')
+                }
+                emittedToolCalls = true
                 yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
                 pendingToolCalls.clear()
+              }
+              if (!emittedSubstantiveContent && !emittedToolCalls) {
+                if (stopReason === 'max_tokens') {
+                  throw new Error(
+                    sawReasoningDelta
+                      ? 'LLM response hit max_tokens during reasoning before producing visible output or tool calls'
+                      : 'LLM response hit max_tokens with empty output',
+                  )
+                }
+                throw new Error(`LLM returned an empty response (stop_reason=${stopReason}, no text or tool calls)`)
               }
               const u = parsed?.usage
               yield {
@@ -1784,15 +1915,29 @@ export class RimeOpticsLLMBackend implements LLMBackend {
           } else if (eventKind === 'message_stop') {
             receivedTerminalSignal = true
             if (pendingToolCalls.size > 0) {
+              if (hasIncompleteToolCallArgs(pendingToolCalls.values(), initialInputArgs)) {
+                throw new Error('LLM stream closed unexpectedly with incomplete tool call arguments')
+              }
+              emittedToolCalls = true
               yield { type: 'tool_calls_complete', toolCalls: finalizeCalls(Array.from(pendingToolCalls.values())) }
               pendingToolCalls.clear()
+            }
+            if (!emittedSubstantiveContent && !emittedToolCalls) {
+              throw new Error(
+                sawReasoningDelta
+                  ? 'LLM returned an empty response after reasoning (no visible text or tool calls)'
+                  : 'LLM returned an empty response (no text or tool calls)',
+              )
             }
             yield { type: 'done' }
             return true
           } else if (eventKind === 'error') {
             receivedTerminalSignal = true
             const message = typeof parsed?.error?.message === 'string' ? parsed?.error?.message : 'Anthropic API error'
-            yield { type: 'error', message, error: normalizeError(parsed?.error ?? message) }
+            const errObj = CONTEXT_OVERFLOW_MSG_RE.test(message)
+              ? { category: 'context_overflow' as const, message, retryable: true }
+              : normalizeError(parsed?.error ?? message)
+            yield { type: 'error', message, error: errObj }
             return true
           }
         }

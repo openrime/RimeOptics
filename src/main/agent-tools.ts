@@ -3,6 +3,8 @@ import { link, mkdir, mkdtemp, open, readFile, rm, unlink, writeFile } from 'nod
 import { basename, dirname, extname, join } from 'node:path'
 import {
   computeProposalDigest,
+  type AgentArtifactStore,
+  type AgentSessionStore,
   type ApprovalGate,
   type DurableAgentTool,
   type DurableToolExecution,
@@ -46,6 +48,9 @@ export interface OpticalToolHost {
   readonly tolerance?: ToleranceService
   readonly engineering?: EngineeringSuiteService
   readonly designTree?: DesignTreeService
+  readonly sessionStore?: AgentSessionStore
+  readonly artifactStore?: AgentArtifactStore
+  readonly sessionId?: string
   getBinding(): ExternalStateBinding | undefined
   getSignal?(): AbortSignal | undefined
   isAutoApproveEnabled?(): boolean
@@ -3313,10 +3318,151 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     },
   }
 
+  const readContextArtifactTool: DurableAgentTool = {
+    name: 'read_context_artifact',
+    description: 'Inspect or reload offloaded large tool-result artifacts and compacted earlier conversation history persisted by RimeAgent context management. Use mode="list" to list offloaded artifactIds and compaction summaries; pass artifactId (with optional jsonPath, offset, maxChars) to load an offloaded artifact; or use mode="compacted_history" (with optional offset, limit) to reload original compacted entries on demand.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['list', 'artifact', 'compacted_history'], description: 'Operation mode (defaults to "artifact" when artifactId is provided, else "list").' },
+        artifactId: { type: 'string', description: 'Exact artifactId from a truncated tool result (e.g. "context:...") or from mode="list".' },
+        jsonPath: { type: 'string', description: 'Optional dot-separated JSON path inside the artifact value (e.g. "data.elements" or "data.rays.0").' },
+        offset: { type: 'integer', description: 'Optional character offset (for artifact mode) or entry offset (for compacted_history mode).' },
+        maxChars: { type: 'integer', description: 'Optional maximum characters to return when reading an artifact (default 12000, max 32000).' },
+        limit: { type: 'integer', description: 'Optional maximum entries to return in compacted_history mode (default 12, max 40).' },
+      },
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'parallel' },
+    async execute(args) {
+      if (!host.sessionStore || !host.artifactStore || !host.sessionId) {
+        return failResult('Session context artifact store is unavailable.')
+      }
+      try {
+        const artifactId = typeof args.artifactId === 'string' && args.artifactId.trim() ? args.artifactId.trim() : ''
+        const mode = typeof args.mode === 'string' ? args.mode : (artifactId ? 'artifact' : 'list')
+
+        if (mode === 'artifact') {
+          if (!artifactId) return failResult('Provide artifactId to load an offloaded context artifact, or use mode="list".')
+          const art = await host.artifactStore.get(artifactId)
+          if (!art || art.sessionId !== host.sessionId) {
+            return failResult(`Context artifact '${artifactId}' was not found in the active session.`)
+          }
+          let target: unknown = art.value
+          if (typeof args.jsonPath === 'string' && args.jsonPath.trim()) {
+            const parts = args.jsonPath.trim().split('.').filter(Boolean)
+            for (const part of parts) {
+              if (Array.isArray(target) && /^\d+$/.test(part)) {
+                target = target[Number(part)]
+              } else if (target && typeof target === 'object' && Object.hasOwn(target, part)) {
+                target = (target as Record<string, unknown>)[part]
+              } else {
+                return failResult(`Path '${args.jsonPath}' was not found inside artifact '${artifactId}'.`)
+              }
+            }
+          }
+          const serialized = typeof target === 'string' ? target : JSON.stringify(target, null, 2)
+          const offset = typeof args.offset === 'number' && Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+          const maxChars = typeof args.maxChars === 'number' && Number.isSafeInteger(args.maxChars)
+            ? Math.max(500, Math.min(32_000, args.maxChars))
+            : 12_000
+          const slice = serialized.slice(offset, offset + maxChars)
+          const hasMore = offset + slice.length < serialized.length
+          return okResult(
+            `Loaded context artifact '${artifactId}' (${slice.length}/${serialized.length} chars, offset=${offset}${hasMore ? ', more available' : ''}).`,
+            {
+              artifactId,
+              totalChars: serialized.length,
+              offset,
+              returnedChars: slice.length,
+              hasMore,
+              nextOffset: hasMore ? offset + slice.length : null,
+              content: slice,
+            },
+          )
+        }
+
+        const snap = await host.sessionStore.load(host.sessionId)
+        const entries = snap?.entries ?? []
+        const compactions = entries.filter(e => e.kind === 'compaction')
+        const latestCompaction = compactions.at(-1)
+
+        if (mode === 'compacted_history') {
+          const compactedIds = new Set(latestCompaction && latestCompaction.kind === 'compaction' ? latestCompaction.compactedEntryIds : [])
+          const sourceEntries = entries.filter(
+            e =>
+              compactedIds.has(e.id) &&
+              (e.kind === 'user_message' || e.kind === 'assistant_message' || e.kind === 'tool_result'),
+          )
+          const offset = typeof args.offset === 'number' && Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+          const limit = typeof args.limit === 'number' && Number.isSafeInteger(args.limit)
+            ? Math.max(1, Math.min(40, args.limit))
+            : 12
+          const page = sourceEntries.slice(offset, offset + limit).map(e => {
+            if (e.kind === 'user_message') return { id: e.id, kind: e.kind, ts: e.ts, content: e.content.slice(0, 2000) }
+            if (e.kind === 'assistant_message') {
+              return {
+                id: e.id,
+                kind: e.kind,
+                ts: e.ts,
+                content: e.content.slice(0, 2000),
+                toolCalls: e.toolCalls?.map(tc => ({ id: tc.id, name: tc.function.name, arguments: tc.function.arguments.slice(0, 400) })),
+              }
+            }
+            if (e.kind === 'tool_result') {
+              return {
+                id: e.id,
+                kind: e.kind,
+                ts: e.ts,
+                toolCallId: e.toolCallId,
+                success: e.result.success,
+                message: e.result.message.slice(0, 1500),
+                ...(e.artifactId ? { artifactId: e.artifactId } : {}),
+              }
+            }
+            return { id: e.id, kind: e.kind, ts: e.ts }
+          })
+          return okResult(
+            `Loaded ${page.length} of ${sourceEntries.length} compacted history entries (offset=${offset}).`,
+            {
+              totalCompactedEntries: sourceEntries.length,
+              offset,
+              returned: page.length,
+              hasMore: offset + page.length < sourceEntries.length,
+              entries: page,
+            },
+          )
+        }
+
+        const artifacts = await host.artifactStore.list(host.sessionId)
+        let latestSummary: unknown = null
+        if (latestCompaction && latestCompaction.kind === 'compaction') {
+          try { latestSummary = JSON.parse(latestCompaction.summary) } catch { latestSummary = latestCompaction.summary }
+        }
+        return okResult(
+          `Found ${artifacts.length} offloaded artifact(s) and ${compactions.length} compaction record(s) in active session.`,
+          {
+            sessionId: host.sessionId,
+            compactionCount: compactions.length,
+            compactedEntryCount: latestCompaction && latestCompaction.kind === 'compaction' ? latestCompaction.compactedEntryIds.length : 0,
+            latestSummary,
+            artifacts: artifacts.map(a => ({
+              artifactId: a.artifactId,
+              contentType: a.contentType,
+              approxChars: JSON.stringify(a.value).length,
+            })),
+          },
+        )
+      } catch (e) {
+        return failResult(formatToolError(e, 'Failed to read session context artifact.'))
+      }
+    },
+  }
+
   return [
     inspectProjectTool,
     inspectModelTool,
     consultOpticalSkillTool,
+    readContextArtifactTool,
     inspectScientificInteropTool,
     prepareRuntimeTool,
     searchLensTool,
