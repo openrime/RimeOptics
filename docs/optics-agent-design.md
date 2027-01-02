@@ -97,7 +97,7 @@ tags: [rimeagent, os-optics-harness, os-optics-agent, connect, multi-agent, eval
 | 维度 | `os-optics-harness` + `os-optics-agent` 做法 | `RimeAgent` + `RimeOptics` 现有实现优势 | 架构结论 |
 | :--- | :--- | :--- | :--- |
 | **1. 运行时宿主形态与本地攻击面** | 依赖外部 `@deepseek-ai/dsh` Web/Host 进程 + 最多 4 个 `127.0.0.1:<port>` 本地 HTTP Viewer 子进程 + 双层 `credentialless` iframe 与 HMAC 握手 | `openrime/RimeAgent` 纯 TypeScript 内核直接运行在 Electron `main` 进程内，**零本地监听端口**；计算产物直驱原生 React 双主题交互式 SVG 与纯 TS `optical_scene.glb` 三维渲染器 | **保留 RimeOptics 内嵌架构**，绝不退回本地 Web 端口 + iframe 方案 |
-| **2. 工具执行契约 vs Shell 字符串刮取** | 智能体通过 `bash`/`pwsh` 调 CLI；宿主不得不写数千行正则（`shell-rules.ts`、`powershell-line.ts`、`verdict-exit.ts`）去猜模型跑了什么命令，且无法阻止脚本绕过规则或联网 | 提供 **24 个强类型 `DurableAgentTool`**（`run_simulation`、`analyze_simulation`、`edit_optical_model`、`manage_design_tree` 等），`shell: false` 参数数组调用，输入参数与退出码语义 100% 结构化可判定 | **保留强类型工具体系**；用强类型工具事件直接驱动团队观测器，比正则刮取 Shell 精确一个数量级 |
+| **2. 工具执行契约 vs Shell 字符串刮取** | 智能体通过 `bash`/`pwsh` 调 CLI；宿主不得不写数千行正则（`shell-rules.ts`、`powershell-line.ts`、`verdict-exit.ts`）去猜模型跑了什么命令，且无法阻止脚本绕过规则或联网 | 提供 **26 个强类型 `DurableAgentTool`**（`run_simulation`、`analyze_simulation`、`edit_optical_model`、`search_glass_catalog`、`export_design_deliverable`、`manage_design_tree` 等），`shell: false` 参数数组调用，输入参数与退出码语义 100% 结构化可判定 | **保留强类型工具体系**；用强类型工具事件直接驱动团队观测器，比正则刮取 Shell 精确一个数量级 |
 | **3. 状态链一致性与可逆编辑事务** | 直接覆写工作区磁盘上的 `project.json`，无字节级格式保留，无宿级正逆引擎双校验与 `Ctrl+Z` 撤销栈联动 | `HostSnapshot`（`<projectSha256>@<envId>`）乐观绑定 + `ExecutionReceipt` 连续 `before → after` 状态链 + 正逆双向 `os-optics project check` + `.backup-<uuid>` + `Ctrl+Z` 撤销栈 + 可切换可视化 Diff 审批卡 | **完整保留**，并扩展至多分支子智能体检出门禁 |
 | **4. 凭据加密与分片持久化** | API Key 明文存于 `$DSH_HOME/.credentials.yaml` 或 `.env` | Windows DPAPI 系统级异步 `safeStorage` 加密 + `.rimeoptics/agent/` `4 MiB` 自动分片持久化 + 序列化期实时 API Key 泄漏扫描拦截 | **完整保留** |
 | **5. Windows 企业代理与流式恢复韧性** | 依赖 Node `undici` 环境变量代理；断流后依靠通用重试 | `electron.net` 自动继承系统 PAC 代理 → TLS/断流无缝回退 Node OpenSSL `CONNECT` 代理隧道 + 已提交写事务状态链核验后的断流自动续接 + `read_context_artifact` 大产物按需分页回读 | **完整保留**，并融合 `ModelPatience` 与三步连接探针 |
@@ -133,10 +133,10 @@ flowchart TB
   subgraph HOST["RimeOptics Electron Main 光学智能体宿主层 (src/main/agent-*.ts)"]
     SVC["AgentService & ModePolicy\n(Autonomous 零提问门禁 / User-Directed 交互卡 / lensGuidance)"]
     PROBE["ConnectionProbe & LanProxyBypass\n(Route -> Models & Real Context -> Micro Tool Call -> 18 类双语诊断)"]
-    OBS["OpticalTeamObserver (强类型工具信号驱动)\n• routes / criteria / unmet / manufacturing 信号分类\n• 组织检查点 & 交付前新鲜度/评审覆盖核查"]
-    OUTCOME["OutcomeVerifier & Store\n(.rimeoptics/agent/projects/<hash>/outcomes/<runId>.json\n核验 project_hash == inputSha256、禁残留 assumed_*、独立记录 review)"]
+    OBS["OpticalTeamObserver (强类型工具信号驱动)\n• routes / criteria / unmet / manufacturing 信号分类\n• 组织检查点 & projectHash+mandateDigest 双基准评审覆盖核查"]
+    OUTCOME["OutcomeVerifier & Store\n(项目旁置 outcomes/ 或未建项内存 InMemoryOutcomeStore\n按状态分级核验、1:1 需求与机器证据绑定、禁残留 assumed_*、独立记录 review)"]
     SKILLS["LayeredSkillProvider & ConnectBridge\n(Official Kit Skills + User Skills + Project Skills 含 retired 反例)"]
-    TOOLS["26 个强类型 DurableAgentTool\n(既有 24 工具 + ask_design_question + finalize_design_outcome)"]
+    TOOLS["28 个强类型 DurableAgentTool\n(既有 26 工具 + ask_design_question + finalize_design_outcome)"]
   end
 
   subgraph CORE["openrime/RimeAgent 领域中立内核层 (0.9.x -> 0.10.0)"]
@@ -230,8 +230,8 @@ flowchart TB
 | **多路线与独立盲审编排** | 遇到复杂任务信号时可自动在 `.rimeoptics/design-tree/` 派生分支探索并在交付前触发双阶段独立评审 | 不自动派生后台团队，完全按用户指令步进或由用户手动点选“发起独立光学评审” |
 | **镜头库引导 `lensGuidance`** | 默认 `on`（优先检索 `os-optics-lens` 2,805 处方与 21 个 Kit 案例）；用户可切为 `off`（除显式指定外禁止查库，强制走一阶光焦度分配从零构建） | 同左，严格服从用户单次指令覆盖 |
 
-2. **`user` vs `assumed` 需求溯源与 `assumed_*` 临时目标隔离**：
-   - 升级 [src/shared/agent-context.ts](../src/shared/agent-context.ts) 与 `summarizeCompactedContext`：将约束拆分为不可篡改的 `userRequirements`（仅从用户消息与用户编辑的 `DesignBrief` 提取）和可修订的 `agentAssumptions`（智能体自行设定的默认视场权重、玻璃候选池、公差档位或扫描边界）。
+2. **宿主权威需求台账（`AuthoritativeRequirementLedger`）、`user` vs `assumed` 溯源与 `assumed_*` 临时目标隔离**：
+   - 升级 [src/shared/agent-context.ts](../src/shared/agent-context.ts)、`AgentService` 与 `summarizeCompactedContext`：由宿主统一维护不可被模型单方面删改的**权威用户需求集合 `userRequirements`**（从用户初始简报、运行中 `steer` / 后续消息的新增、替换或显式撤销指令，以及用户编辑的 `DesignBrief` 结构化字段确定性登记），为每条有效用户需求分配稳定 `requirementId`（如 `req-brief-efl`、`req-msg-2-mtf`）并计算单调版本 `mandateVersion` 与规范化摘要 `mandateDigest = SHA-256(canonicalJson(activeUserRequirements))`；智能体自行设定的默认视场权重、玻璃候选池、公差档位或扫描边界则单独记入可修订的 `agentAssumptions`，绝不混入 `userRequirements`。
    - 在 `apply_native_project_design` 与 `edit_optical_model` 工具说明及校验器中规定：智能体为驱动局部优化或参数扫描而临时添加的辅助引导目标，其 `target_id` 必须以 `assumed_` 开头；交付验证时，`finalize_design_outcome` 会自动检查活动工程——若仍残留 `assumed_*` 目标则拒绝标记为 `DELIVERED` 并提示先行清理重算，彻底杜绝智能体自设的中间垫脚石污染正式工程需求。
 
 ---
@@ -244,14 +244,15 @@ flowchart TB
    - `routes` 信号：`manage_design_tree` 创建第 2 个 `solution` 分支，或 `compare_library_lenses` 并排评估多条异构构型路线。
    - `criteria` 信号：调用 `run_kit_optimization` 或 `run_parameter_sweep`。
    - `unmet_after_optimisation` 信号：`run_kit_optimization` 返回 `NO_FEASIBLE` / 验证门未过，或优化采纳后 `run_simulation` 仍返回退出码 `1`（目标未满足）/ `2`（不确定）。
-   - `manufacturing` 信号：调用 `screen_dfx_manufacturability`、`run_sensitivity_analysis`、`run_tolerance_study` 或 `plan_optomechanical_assembly`。
+   - `manufacturing` 信号：调用 `screen_dfx_manufacturability`、`run_sensitivity_analysis`、`run_tolerance_study` 或 `export_design_deliverable`。
 2. **基于 `.rimeoptics/design-tree/` 沙箱的无冲突多路线并行探索**：
    - **关键安全设计**：当 `Lead` 在 `Autonomous` 模式下派生 `Branch Commander` 子智能体并行探索不同构型（例如“路线 A：全球面双胶合+弯月” vs “路线 B：单片模压非球面”）时，**所有 `Commander` 均严禁直接修改主界面活动 `ProjectStore`**！
    - 每个 `Commander` 绑定 `.rimeoptics/design-tree/<slug-hash>/` 下的独立 `solution` 分支沙箱目录（拥有各自隔离的候选 `project.json` 与任务评估子目录），可并发执行构型编译、有界 `optimize`、追迹与 DFX/公差快筛，并将验证通过的节点 `commit` 入设计树；最后由唯一持有活动工作台写权限的 `Lead` 对比各分支节点指标，调用 `checkout_design_tree_node` 经原子事务（带 `Ctrl+Z` 撤销栈）将最优方案检出同步至中央工作台。
 3. **双阶段反锚定独立盲审（`Optical Reviewer` & `Mission Reviewer`）**：
    - 当会话触发过实质设计信号并准备收尾交付时，宿主启动两个 `contextMode: 'fresh'` 的只读 `Staff Reviewer` 子智能体（仅挂载只读探查与分析工具，无任何编辑/检出工具，也看不到 `Lead` 的对话推理过程与 `agentAssumptions`）：
-     - **Stage 1（`initial` 无锚定初判）**：宿主直接从当前 `ProjectStore` 权威字节与最新匹配 `inputSha256` 的任务产物目录提取中立数据包（逐字原始用户需求 `userRequirements` + 当前工程客观结构摘要 + 最新实测物理读数 `targets / MTF / RMS / DFX / Tolerance`），令评审智能体独立出具初判（`accept | reject | indeterminate` + 物理缺陷清单），由宿主计算 SHA-256 封存初判记录。
+     - **Stage 1（`initial` 无锚定初判）**：宿主在启动评审瞬间同时冻结**复合评审基准 `basis: { projectHash, mandateDigest, mandateVersion, branch?, nodeId? }`**，直接从当前 `ProjectStore` 权威字节与最新匹配 `inputSha256 === projectHash` 的任务产物目录提取中立数据包（对应 `mandateDigest` 的逐字权威用户需求 `userRequirements` + 当前工程客观结构摘要 + 最新实测物理读数 `targets / MTF / RMS / DFX / Tolerance`），令评审智能体独立出具初判（`accept | reject | indeterminate` + 物理缺陷清单），由宿主计算 SHA-256 封存初判记录。
      - **Stage 2（`disclosure` 历史披露复核）**：初判封存后，向评审智能体披露 `Lead` 记录的 `agentAssumptions`、设计树其他放弃分支的对比数据与取舍理由，确认是否存在“错把可放宽的内部假设当成物理不可行”或“遗漏了某项用户原始指标”的问题，输出最终评审结论。
+     - **工程哈希与需求版本双基准失效控制**：一旦后续发生工程字节变更（`currentSha256 !== basis.projectHash`）**或**仅发生不改变工程字节的权威需求变更（`currentMandateDigest !== basis.mandateDigest`，例如用户通过 `steer`、后续消息或修改 `DesignBrief` 新增玻璃禁用要求、替换约束或收紧 MTF 门槛），宿主立即重算覆盖度并将旧评审降级为失效，在收尾前触发补审通知或如实标注未评审的新增需求范围。
 
 ---
 
@@ -261,12 +262,17 @@ flowchart TB
 
 1. **新增免写工程文件的终态存证工具 `finalize_design_outcome`**：
    - 模型在完成设计闭环或判定不可行/受阻后调用该工具，提交 `{ status: 'DELIVERED' | 'INFEASIBLE' | 'BLOCKED', summary, requirements, assumptions, recommendedRelaxations?, blocker? }`。
-   - **主进程确定性一致性校验（Fail-Closed）**：
-     - 校验当前活动项目字节 `currentSha256` 与最新 `run_simulation` 任务 `inputSha256` 严格一致（即 `CURRENT`，若改完参数未重跑仿真直接拒绝并要求先运行 `run_simulation`！）；
-     - 若 `status === 'DELIVERED'`：强制核验工程中所有原生声明 `targets` 在该次最新运行中均评估为 `MET` 或 `NOT_APPLICABLE`、提交的每项用户需求均无 `UNMET`/`INDETERMINATE`，且活动工程 `targets` 中**不存在任何 `assumed_*` 临时寻优目标**；任一条件不满足立即拒绝伪造 `DELIVERED`！
-     - 若 `status === 'INFEASIBLE'`：强制核验至少存在一项经实测运行支撑的 `UNMET` 或 `INDETERMINATE` 需求、写明物理冲突原因，并至少给出一条可量化的约束放宽建议（`recommendedRelaxations`）。
-     - 若 `status === 'BLOCKED'`：强制写明缺失的引擎/目录前置能力（例如机械目录 `NOT_OFFERED` 或第三方商业软件专有格式限制）。
-   - **自动注入独立 `review` 审计块并落盘**：主进程自动根据当前会话的 `OpticalTeamObserver` 记录填充 `review` 字段（`REVIEWED | PARTIAL | UNREVIEWED | NOT_REQUIRED | WAIVED`，精确比对评审基准 `basis.project_hash` 与当前 `currentSha256`，若评审后又改过处方则自动降级为 `PARTIAL/UNREVIEWED` 并列出 `unreviewed_scope`），持久化至 `<projectDir>/.rimeoptics/agent/projects/<slug-hash>/outcomes/<runId>.outcome.json`。
+   - **主进程按终态分级与完备需求绑定的确定性校验（Fail-Closed）**：
+     - **按 `status` 分级核验项目与运行前置条件**（绝不在区分 `status` 前无条件要求活动项目或 `run_simulation`）：
+       - **`status === 'DELIVERED'`**：
+         1. **工程与运行新鲜度硬门禁**：必须存在已加载的活动项目及最新已完成 `run_simulation`（退出码不为 `3` 预算截断不完整），且活动项目字节 `currentSha256` 与该次运行 `inputSha256` 严格一致（`CURRENT`；若改完参数未重跑仿真则直接拒绝并要求先运行 `run_simulation`）；同时活动工程原生 `targets` 中**不得残留任何 `assumed_*` 临时寻优目标**，且全部原生 `targets` 在该次运行中均评估为 `MET` 或 `NOT_APPLICABLE`。
+         2. **宿主权威 `userRequirements` 1:1 完备覆盖门禁**：提交的 `requirements` 清单必须按稳定 `requirementId` 与宿主 `AuthoritativeRequirementLedger` 当前全部有效用户需求**精确双射对齐**——存在任何**遗漏需求、重复 `requirementId` 或未知伪造 ID** 一律拒绝（防止模型通过删减未达标如 MTF 等需求绕过校验骗取 `DELIVERED`）。
+         3. **机器可核验计算证据硬绑定**：每项申请判定为 `MET` 的需求必须关联 `inputSha256 === currentSha256` 的真实机器证据 `evidenceRef`（原生 `target` 由主进程直接核对最新 `run_simulation` 权威结果；指定频率 MTF、畸变、DFX 心厚/边厚/禁用玻璃或公差良率等扩展指标由主进程直接读取对应 `analysisId`/`taskId` 落盘 JSON 核验阈值）；**凡无确定性机器验证器覆盖的定性/外部要求，主进程强制保留为 `INDETERMINATE` 而不采信模型自报的 `MET`**，且只要存在任何 `UNMET` 或未经用户显式豁免的 `INDETERMINATE` 需求，一律拒绝 `DELIVERED`。
+       - **`status === 'INFEASIBLE'`**：强制核验提交的 `requirements` 完整覆盖宿主有效 `userRequirements` 且至少存在一项 `UNMET` 或 `INDETERMINATE` 需求、写明物理冲突根源并给出至少一条可量化约束放宽建议（`recommendedRelaxations`）；凡引用仿真/优化/公差实测数据作为不可行证据时，对应候选或活动项目必须具备哈希一致的已保存运行/任务记录（建项前即由精确一阶光学/衍射极限不等式证伪的场景，须保存定量输入参数与理论极限计算证据）。
+       - **`status === 'BLOCKED'`**：**允许活动项目与 `run_simulation` 均不存在**（覆盖私有 `.runtime` 初始化失败、所需引擎或机械件目录处于 `NOT_OFFERED`、要求第三方商业软件专有格式或在创建工程前即受阻等场景）；强制要求非空 `blocker` 明确指明缺失能力或环境错误码，并完整归档截至受阻时已执行的诊断回执与可用中间证据（若已打开项目或已有历史运行则按实际快照如实记录，不强制要求 `CURRENT` 仿真）。
+   - **双基准评审新鲜度注入与已建项/未建项双路径存证**：
+     - 主进程自动根据 `OpticalTeamObserver` 记录注入正交的 `review` 块（`REVIEWED | PARTIAL | UNREVIEWED | NOT_REQUIRED | WAIVED`），**同时校验 `basis.projectHash === currentSha256` 与 `basis.mandateDigest === currentMandateDigest`**：无论是评审后修改了工程处方，还是在不改动工程字节的情况下通过 `steer` / 新消息 / 编辑 `DesignBrief` 新增、替换或撤销了用户需求，旧评审均自动失效降级为 `PARTIAL` 或 `UNREVIEWED`，并在 `unreviewed_scope` 中明确列出 `project_changed_since_review` 或 `mandate_changed_since_review`。
+     - **存证位置**：已打开项目（`scopeMode === 'project'`）时持久化至 `<projectDir>/.rimeoptics/agent/projects/<slug-hash>/outcomes/<runId>.outcome.json`；尚未创建或打开项目（`scopeMode === 'workbench'`，如建项前即 `BLOCKED`）时，与 `InMemorySessionStore` 对齐写入内存级 `InMemoryOutcomeStore`（供当次会话即时渲染 `<OutcomeSummaryCard />` 并支持一键导出审计报告，不向磁盘写孤立目录；若后续同一会话成功建项落盘，则随工作台会话迁移事务一并无损迁入新项目的 `.rimeoptics/agent/projects/<slug-hash>/outcomes/`）。
 2. **交付前收尾检查与右侧面板 `<OutcomeSummaryCard />`**：
    - 若智能体在本轮执行过项目修改或优化工具、准备结束轮次但未调用 `finalize_design_outcome`，`AgentService`（复用现有 `endedWithoutFinalSummary` 续接钩子位）自动注入一次轻量收尾提醒，引导其完成实测核验与结构化交付。
    - `AgentDockPanel` 将已核验的 `outcome` 渲染为醒目的结构化交付验收卡片：顶部展示物理状态徽章（`已验证交付 DELIVERED` / `物理约束冲突 INFEASIBLE` / `能力受阻 BLOCKED`）与独立的评审覆盖徽章（`独立双盲评审通过` / `未经独立评审`），中部展示逐项指标实测值 vs 目标阈值对照表及明确标注 `assumed` 的工程假设列表，支持一键导出审计 JSON/Markdown 报告。
@@ -318,17 +324,18 @@ flowchart TB
 ### Phase A2（P1 · 双设计模式、需求溯源防漂移与结构化 `Outcome` 交付卡）
 
 - **代码范围**：
-  - `RimeOptics`：`shared/agent.ts` & `agent-context.ts`（`designMode: 'autonomous' | 'user-directed'`、`lensGuidance: 'on' | 'off'`、`userRequirements` vs `agentAssumptions` 分层）、`main/agent-tools.ts`（新增 `ask_design_question` 与 `finalize_design_outcome` 工具；`Autonomous` 模式下硬拦截 `ask_design_question` 返回 `USER_INPUT_UNAVAILABLE`；强制拦截残留 `assumed_*` 目标或快照 `STALE` 的伪 `DELIVERED`）、`renderer/agent-dock.tsx`（顶部设计模式切换器、交互提问卡、`<OutcomeSummaryCard />` 结构化交付验收卡片）。
+  - `RimeOptics`：`shared/agent.ts` & `agent-context.ts`（`designMode: 'autonomous' | 'user-directed'`、`lensGuidance: 'on' | 'off'`、带稳定 `requirementId` 与 `mandateDigest` 的宿主 `AuthoritativeRequirementLedger` 及 `userRequirements` vs `agentAssumptions` 分层）、`main/agent-store.ts`（项目旁置 `outcomes/` 存储与未建项内存 `InMemoryOutcomeStore` 迁移）、`main/agent-tools.ts`（新增 `ask_design_question` 与 `finalize_design_outcome` 工具；`Autonomous` 模式下硬拦截 `ask_design_question` 返回 `USER_INPUT_UNAVAILABLE`；按 `DELIVERED / INFEASIBLE / BLOCKED` 分级校验项目/运行前置条件、强制 1:1 覆盖全部 `userRequirements` 并绑定机器计算证据、将无机器验证器覆盖项保留为 `INDETERMINATE`、拦截残留 `assumed_*` 目标或快照 `STALE` 的伪 `DELIVERED`）、`renderer/agent-dock.tsx`（顶部设计模式切换器、交互提问卡、`<OutcomeSummaryCard />` 结构化交付验收卡片）。
 - **验收门禁**：
-  - `Autonomous` 模式下端到端运行可行需求、衍射极限不可行需求与能力受阻需求，均零人工点击直达经主进程哈希核验的 `DELIVERED / INFEASIBLE / BLOCKED` 卡片；篡改工程参数未重跑仿真或残留 `assumed_*` 目标时，`finalize_design_outcome(DELIVERED)` 100% 拒绝并引导自纠。
+  - `Autonomous` 模式下端到端运行可行需求、衍射极限不可行需求与能力受阻需求，均零人工点击直达经主进程核验的 `DELIVERED / INFEASIBLE / BLOCKED` 卡片；
+  - **负向与边界门禁测试**：(1) 无活动项目且私有运行时准备失败（或建项前触发缺失能力）时调用 `finalize_design_outcome(BLOCKED)` 仍能成功存入 `InMemoryOutcomeStore` 并生成 `BLOCKED` 卡片；(2) 用户要求多项指标（如焦距 + 指定频率 MTF），模型删除/遗漏其中一项用户需求或缺少匹配 `currentSha256` 的机器分析证据而自填 `MET` 提交 `DELIVERED` 时，必须 100% 被主进程拒绝；(3) 篡改工程参数未重跑仿真或残留 `assumed_*` 目标时，`finalize_design_outcome(DELIVERED)` 100% 拒绝并引导自纠。
 
 ### Phase A3（P2 · 隔离分支多智能体协同、双阶段盲审、三级技能库与 `/connect/` 外部助手桥接）
 
 - **代码范围**：
   - `openrime/RimeAgent`：`SubagentCoordinator`（`fresh` / `fork` 派生、角色级工具硬白名单、`CallGate` 并发限制、`abortTree` 自底向上急停与迟到唤醒门禁）。
-  - `RimeOptics`：`main/agent-team-observer.ts`（基于强类型工具信号的单次组织检查点、`.rimeoptics/design-tree/` 分支沙箱 `Commander` 隔离探索、双阶段初判封存盲审 `Staff Reviewer` 与评审覆盖新鲜度追踪）、`main/agent-skills.ts`（三级 `SKILL.md` 加载与带反例 `retired` 归档）、环境/互操作面板「连接外部 AI 助手」一键提示词与受确认目录技能安装器。
+  - `RimeOptics`：`main/agent-team-observer.ts`（基于强类型工具信号的单次组织检查点、`.rimeoptics/design-tree/` 分支沙箱 `Commander` 隔离探索、绑定 `basis: { projectHash, mandateDigest }` 的双阶段初判封存盲审 `Staff Reviewer` 与处方/需求双维度评审覆盖新鲜度追踪）、`main/agent-skills.ts`（三级 `SKILL.md` 加载与带反例 `retired` 归档）、环境/互操作面板「连接外部 AI 助手」一键提示词与受确认目录技能安装器。
 - **验收门禁**：
-  - 验证 `Staff Reviewer` 在 Stage 1 物理上无法读取 `agentAssumptions` 与团队历史、初判哈希封存后才进入 Stage 2，且后续任何改变 `project_hash` 的编辑自动使旧评审在 `outcome.review` 中降级为 `PARTIAL/UNREVIEWED`；
+  - 验证 `Staff Reviewer` 在 Stage 1 物理上无法读取 `agentAssumptions` 与团队历史、初判哈希封存后才进入 Stage 2；且后续无论是修改处方改变 `projectHash`，**还是仅通过 `steer` / 新消息 / 编辑 `DesignBrief` 修改需求改变 `mandateDigest` 而不改动工程字节**，均自动使旧评审在 `outcome.review` 中失效降级为 `PARTIAL/UNREVIEWED` 并触发覆盖变更提醒；
   - 验证多分支 `Commander` 并发运行时活动 `ProjectStore` 零抖动、点击“停止当前会话全部工作”在 5s 内自底向上干净终止全部子智能体与子进程且无迟到唤醒；
   - 验证「连接外部 AI 助手」生成的命令与导出技能可在本地 `.runtime` 下一次性通过 `doctor` / `skills list` / `lens info` 三步自检并包含完整 SLM/DMD vs `os-optics-lc` 路由红线。
 
