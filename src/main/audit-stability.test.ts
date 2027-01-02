@@ -30,17 +30,25 @@ import {
   extractQualifiedTrainFaces,
   normalizeAgentAnalysisRequest,
   normalizeAgentModelEdit,
+  normalizeKitEditOps,
   resolveStopSurfaceId,
 } from './agent-tools'
 import { DesignTreeService } from './design-tree'
-import { resolveUniqueSkillPageAlias, suggestSkillPages } from './engineering-suite'
+import { EngineeringSuiteService, resolveUniqueSkillPageAlias, suggestSkillPages } from './engineering-suite'
+import { Interop } from './interop'
 import { validateAnalysis } from './science'
 import { planModelEdit } from './model-editor'
 import { Engine, activeProcessCount, execute, terminateActiveProcesses, type ProcessControlOps } from './engine'
 import { OperationHistory } from './operation-history'
+import { Optimization } from './optimization'
 import { ProjectStore } from './project-store'
 import { createQuitCoordinator } from './quit-coordinator'
 import { Workspace } from './workspace'
+import {
+  compileCustomOptimizeSpec,
+  discoverProjectTunableParameters,
+  validateCustomOptimizeConfig,
+} from '../shared/engineering-ledger'
 import { DEFAULT_DESIGN_BRIEF, buildAgentPromptBrief, type AgentWorkbenchContext } from '../shared/agent-context'
 import { AgentDockPanel } from '../renderer/agent-dock'
 import { I18nProvider } from '../renderer/i18n'
@@ -3469,5 +3477,327 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
     expect(seed.carriedSummary).toBeTruthy()
     expect(seed.carriedSummary).toContain('EFL=50mm')
     svc.dispose()
+  })
+
+  it('validates and compiles multi-variable & imaging multi-objective CustomOptimizeConfig (including target-free paraxial/solids/mtf & aspheres)', () => {
+    const sampleDoc = {
+      schema: 'opensci.project',
+      schema_version: '2.0',
+      components: [
+        { instance_id: 'L1', optical_model_id: 'M1', nominal_pose: { position_mm: [0, 0, 10], quaternion_wxyz: [1, 0, 0, 0] } },
+      ],
+      optical_models: [
+        {
+          model_id: 'M1',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', vertex_z_mm: 0, radius_mm: 50, clear_radius_mm: 10, aspheric_coefficients: [0] },
+              { surface_id: 'S2', vertex_z_mm: 5, radius_mm: -50, clear_radius_mm: 10 },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+      ],
+      observations: [{ observation_id: 'IMG', pose: { position_mm: [0, 0, 60], quaternion_wxyz: [1, 0, 0, 0] } }],
+      targets: [],
+    }
+    const disc = discoverProjectTunableParameters(sampleDoc)
+    expect(disc.hasTargets).toBe(false)
+    expect(disc.lensComponents).toEqual(['L1'])
+    expect(disc.candidates.length).toBeGreaterThanOrEqual(2)
+
+    const validCfg = validateCustomOptimizeConfig({
+      method: 'slsqp',
+      maxEvaluations: 45,
+      rayLoss: 'report',
+      variables: [
+        { ...disc.candidates[0]!, enabled: true },
+        {
+          name: 'A4_L1_S1',
+          label: 'L1 S1 A4',
+          unit: '1',
+          kind: 'surface_asphere',
+          enabled: true,
+          min: -1e-4,
+          max: 1e-4,
+          nominal: 0,
+          scale: 1e-5,
+          modelId: 'M1',
+          surfaceIndex: 0,
+          asphereIndex: 0,
+        },
+      ],
+      objectives: [
+        {
+          name: 'efl_goal',
+          source: { paraxial: { components: ['L1'], wavelength_nm: 587.56, quantity: 'efl_mm' } },
+          goal: 50,
+          scale: 2,
+          weight: 1,
+        },
+      ],
+      constraints: [
+        {
+          name: 'min_thick',
+          source: { solids: { quantity: 'min_thickness_mm', component: 'L1' } },
+          minimum: 1.5,
+          scale: 0.5,
+        },
+        {
+          name: 'mtf_floor',
+          source: { mtf: { observation: 'IMG', frequency_cyc_per_mm: 30, direction: 'tangential' } },
+          minimum: 0.35,
+          scale: 0.1,
+        },
+      ],
+    })
+    const compiled = compileCustomOptimizeSpec(validCfg, sampleDoc, 'input.json') as any
+    expect(compiled.schema).toBe('os-optics-kit.optimize-spec')
+    expect(compiled.ray_loss).toBe('report')
+    expect(compiled.imaging).toEqual({ launch_grid: 24, include_psf_map: false })
+    expect(compiled.variables[1].ops[0].path).toBe('/surfaces/0/aspheric_coefficients/0')
+    expect(compiled.objectives[0].source.paraxial.quantity).toBe('efl_mm')
+    expect(compiled.constraints).toHaveLength(2)
+
+    // MTF in objectives MUST be refused cleanly
+    expect(() =>
+      validateCustomOptimizeConfig({
+        method: 'slsqp',
+        maxEvaluations: 20,
+        variables: [{ ...disc.candidates[0]!, enabled: true }],
+        objectives: [
+          {
+            name: 'bad_mtf_obj',
+            source: { mtf: { observation: 'IMG', frequency_cyc_per_mm: 30 } },
+            goal: 0.5,
+            scale: 0.1,
+          },
+        ],
+      }),
+    ).toThrow(/constraints only/i)
+
+    // trf with non-sum_squares MUST be refused
+    expect(() =>
+      validateCustomOptimizeConfig({
+        method: 'trf',
+        aggregation: 'max_abs',
+        maxEvaluations: 20,
+        variables: [{ ...disc.candidates[0]!, enabled: true }],
+        objectives: [
+          {
+            name: 'efl_goal',
+            source: { paraxial: { components: ['L1'], wavelength_nm: 587.56, quantity: 'efl_mm' } },
+            goal: 50,
+            scale: 2,
+          },
+        ],
+      }),
+    ).toThrow(/sum_squares/i)
+  })
+
+  it('end-to-end real .runtime: search_glass_catalog, target-free paraxial/solids run_kit_optimization + adoption, and export_design_deliverable', async () => {
+    const devRuntime = [
+      resolve(process.cwd(), '.runtime'),
+      resolve(process.cwd(), '..', '..', '.runtime'),
+    ].find(candidate => existsSync(join(candidate, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')))
+    if (!devRuntime) return
+
+    const dir = await makeTempDir()
+    const engine = new Engine(process.execPath, '.', true, process.cwd(), devRuntime)
+    const store = new ProjectStore()
+    const workspace = new Workspace(store, engine)
+    const interop = new Interop(engine)
+    const engineering = new EngineeringSuiteService(workspace)
+    const optimization = new Optimization(workspace)
+    const operations = new OperationHistory(store, engine)
+
+    const tools = createOpticalTools({
+      workspace,
+      operations,
+      interop,
+      optimization,
+      engineering,
+      getBinding: () => store.loaded && store.path ? { scopeId: store.path, version: 'v1' } : undefined,
+      isAutoApproveEnabled: () => true,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    })
+    const tool = (name: string) => tools.find(t => t.name === name)!
+
+    // 1. search_glass_catalog: finds N-BK7 with real nd/vd & verbatim modelMaterial
+    const glassRes = await tool('search_glass_catalog').execute({
+      query: 'N-BK7',
+      manufacturer: 'SCHOTT',
+      ndMin: 1.51,
+      ndMax: 1.525,
+      vdMin: 60,
+      vdMax: 68,
+      atNm: 587.5618,
+      thicknessMm: 10,
+      includeModelMaterial: true,
+      limit: 3,
+    })
+    expect(glassRes.result.success).toBe(true)
+    const gData = glassRes.result.data as any
+    expect(gData.totalMatched).toBeGreaterThanOrEqual(1)
+    const nbk7 = gData.materials.find((m: any) => m.materialId === 'N-BK7')
+    expect(nbk7).toBeTruthy()
+    expect(nbk7.nd).toBeGreaterThan(1.515)
+    expect(nbk7.nd).toBeLessThan(1.519)
+    expect(nbk7.vd).toBeGreaterThan(63)
+    expect(nbk7.vd).toBeLessThan(65.5)
+    expect(nbk7.atWavelength?.n).toBeGreaterThan(1.51)
+    expect(nbk7.modelMaterial?.material_id).toBe('N-BK7')
+    expect(nbk7.modelMaterial?.dispersion?.kind).toBe('SELLMEIER')
+
+    // Load the real target-free imaging lens fixture (resources/examples/sensor-imaging.json)
+    const projPath = join(dir, 'sensor-imaging-e2e.json')
+    const baseFixtureText = await readFile(join(process.cwd(), 'resources/examples/sensor-imaging.json'), 'utf8')
+    await writeFile(projPath, baseFixtureText, 'utf8')
+    await store.load(projPath)
+
+    // 2. run_kit_optimization(list_variables) + multi-variable target-free paraxial EFL + solids min_thickness optimization + adoption
+    const listRes = await tool('run_kit_optimization').execute({ action: 'list_variables' })
+    expect(listRes.result.success).toBe(true)
+    const listed = listRes.result.data as any
+    expect(listed.hasTargets).toBe(false)
+    expect(listed.lensComponents).toContain('DOUBLET')
+    const radiusVars = listed.candidates.filter((c: any) => c.kind === 'surface_radius')
+    expect(radiusVars.length).toBeGreaterThanOrEqual(2)
+    const v0 = radiusVars[0]
+    const v1 = radiusVars[1]
+    const beforeDoc = JSON.parse(store.snapshot().text)
+    const origR0 = Number(
+      beforeDoc.optical_models.find((m: any) => m.model_id === v0.modelId).model.surfaces[v0.surfaceIndex].radius_mm,
+    )
+
+    const optRes = await tool('run_kit_optimization').execute({
+      action: 'run_generic',
+      method: 'slsqp',
+      maxEvaluations: 35,
+      variables: [
+        { name: v0.name, min: v0.min, max: v0.max, scale: v0.scale },
+        { name: v1.name, min: v1.min, max: v1.max, scale: v1.scale },
+      ],
+      objectives: [
+        {
+          name: 'target_efl',
+          source: { paraxial: { components: ['DOUBLET'], wavelength_nm: 587.56, quantity: 'efl_mm' } },
+          goal: 38,
+          scale: 1,
+        },
+      ],
+      constraints: [
+        {
+          name: 'edge_thick_ok',
+          source: { solids: { quantity: 'min_thickness_mm', component: 'DOUBLET' } },
+          minimum: 0.5,
+          scale: 0.5,
+        },
+      ],
+    })
+    expect(optRes.result.success).toBe(true)
+    const optData = optRes.result.data as any
+    expect(optData.verified).toBe(true)
+    expect(optData.candidateAvailable).toBe(true)
+    expect(typeof optData.taskId).toBe('string')
+
+    // Adopt the verified candidate (exercises REPRODUCED + dense + best.candidate replay equivalence + project check)
+    const adoptRes = await tool('adopt_optimization_candidate').execute({ taskId: optData.taskId })
+    expect(adoptRes.result.success).toBe(true)
+    const updatedDoc = JSON.parse(store.snapshot().text)
+    const newR0 = Number(
+      updatedDoc.optical_models.find((m: any) => m.model_id === v0.modelId).model.surfaces[v0.surfaceIndex].radius_mm,
+    )
+    expect(Number.isFinite(newR0)).toBe(true)
+    expect(Math.abs(newR0 - origR0)).toBeGreaterThan(1e-4)
+
+    // 3. export_design_deliverable: safe bundle export inside .rimeoptics/deliverables/ with full audit & layout SVG
+    const expRes = await tool('export_design_deliverable').execute({
+      format: 'bundle',
+      name: 'imaging-opt',
+      includeLayoutSvg: true,
+    })
+    expect(expRes.result.success).toBe(true)
+    const expData = expRes.result.data as any
+    expect(String(expData.deliverableDir)).toMatch(/^\.rimeoptics\/deliverables\/imaging-opt-/)
+    expect(expData.files.some((f: string) => f.endsWith('/DELIVERABLE_MANIFEST.json'))).toBe(true)
+    expect(expData.files.some((f: string) => f.endsWith('/layout.svg'))).toBe(true)
+    expect(expData.files.some((f: string) => f.includes('/zmx/loss-log.json'))).toBe(true)
+    expect(expData.files.some((f: string) => f.includes('/manufacturing/loss-log.json'))).toBe(true)
+    const manifestOnDisk = JSON.parse(await readFile(join(dir, expData.deliverableDir, 'DELIVERABLE_MANIFEST.json'), 'utf8'))
+    expect(manifestOnDisk.schema).toBe('rimeoptics.deliverable-manifest')
+    expect(manifestOnDisk.sections.zmx.lossStatus).toBeTruthy()
+    expect(manifestOnDisk.sections.manufacturing.lossStatus).toBeTruthy()
+  }, 90_000)
+
+  it('coerces decimal strings in kitEdits, explains missing system_aperture fields, and reports failing segment + keys/bounds in read_context_artifact', async () => {
+    // 1. normalizeKitEditOps coerces finite decimal strings to JSON numbers without mangling non-numeric values
+    const ops = normalizeKitEditOps([
+      { kind: 'set_optical_model_value', model_id: 'M1', path: '/surfaces/0/radius_mm', value: '3.1222' },
+      { op: 'set_optical_model_value', model_id: 'M1', path: '/surfaces/0/radius_mm', value: '-1.5e-4' },
+      { op: 'set_optical_model_value', model_id: 'M1', path: '/surfaces/0/medium', value: 'N-BK7' },
+      { op: 'transform', selector: { ids: ['L1'] }, translation_mm: ['0', '0', '1.25'], rotation: { axis: ['0', '1', '0'], angle_deg: '2.5' } },
+    ]) as any[]
+    expect(ops[0]).toEqual({ op: 'set_optical_model_value', model_id: 'M1', path: '/surfaces/0/radius_mm', value: 3.1222 })
+    expect(ops[1].value).toBe(-0.00015)
+    expect(ops[2].value).toBe('N-BK7')
+    expect(ops[3].translation_mm).toEqual([0, 0, 1.25])
+    expect(ops[3].rotation).toEqual({ axis: [0, 1, 0], angle_deg: 2.5 })
+
+    // 2. planModelEdit(kind="aperture") discloses whether system_aperture is absent or which fields exist
+    const noApDoc = JSON.stringify({ schema: 'opensci.project', project_schema_version: '2.0', components: [], optical_models: [], observations: [] })
+    expect(() => planModelEdit(noApDoc, { kind: 'aperture', field: 'value', value: '10' })).toThrow(/no system_aperture declaration/i)
+
+    const partialApDoc = JSON.stringify({
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      system_aperture: { kind: 'ENTRANCE_PUPIL_DIAMETER', value: '10' },
+      components: [],
+      optical_models: [],
+      observations: [],
+    })
+    expect(() => planModelEdit(partialApDoc, { kind: 'aperture', field: 'entrance_pupil_z_mm', value: '5' })).toThrow(/editable declared fields: value/i)
+
+    // 3. read_context_artifact parses JSON-string artifacts, supports bracket notation, and gives actionable path diagnostics
+    const { InMemoryArtifactStore, InMemorySessionStore } = await import('rimeagent')
+    const sessionStore = new InMemorySessionStore()
+    const artifactStore = new InMemoryArtifactStore()
+    await artifactStore.put({
+      artifactId: 'art-json-str',
+      sessionId: 'sess-1',
+      contentType: 'application/json',
+      value: JSON.stringify({ data: { fields: [{ field_id: 'f0', rms_um: 1.2 }, { field_id: 'f1', rms_um: 2.4 }] } }),
+    })
+    const tools = createOpticalTools({
+      workspace: { store: { loaded: false } } as any,
+      operations: {} as any,
+      interop: {} as any,
+      optimization: {} as any,
+      sessionStore,
+      artifactStore,
+      sessionId: 'sess-1',
+      getBinding: () => undefined,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    })
+    const readArt = tools.find(t => t.name === 'read_context_artifact')!
+
+    const okBracket = await readArt.execute({ artifactId: 'art-json-str', jsonPath: 'data.fields[1].rms_um' })
+    expect(okBracket.result.success).toBe(true)
+    expect((okBracket.result.data as any).content).toBe('2.4')
+
+    const oobErr = await readArt.execute({ artifactId: 'art-json-str', jsonPath: 'data.fields.4.chief_ray' })
+    expect(oobErr.result.success).toBe(false)
+    expect(oobErr.result.message).toContain("failed at 'data.fields.4'")
+    expect(oobErr.result.message).toContain('length 2 (valid indices: 0..1)')
+
+    const badKeyErr = await readArt.execute({ artifactId: 'art-json-str', jsonPath: 'data.fields.0.chief_ray' })
+    expect(badKeyErr.result.success).toBe(false)
+    expect(badKeyErr.result.message).toContain("key 'chief_ray' not found")
+    expect(badKeyErr.result.message).toContain('Available keys at \'data.fields.0\': field_id, rms_um')
   })
 })

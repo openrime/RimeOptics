@@ -110,6 +110,7 @@ export type SweepParamKind =
   | 'surface_radius'
   | 'surface_vertex_z'
   | 'surface_conic'
+  | 'surface_asphere'
   | 'component_axial'
   | 'component_decenter_x'
   | 'component_decenter_y'
@@ -191,6 +192,7 @@ export interface GenericOptimizeVariableSpec {
   scale: number
   modelId?: string
   surfaceIndex?: number
+  asphereIndex?: number
   instanceId?: string
 }
 
@@ -201,6 +203,88 @@ export interface GenericOptimizeConfig {
   objectiveGoal: number
   objectiveScale: number
   variables: GenericOptimizeVariableSpec[]
+}
+
+export type OptimizeParaxialQuantity =
+  | 'efl_mm'
+  | 'bfl_mm'
+  | 'ffd_mm'
+  | 'front_principal_plane_mm'
+  | 'rear_principal_plane_mm'
+
+export type OptimizeSolidsQuantity =
+  | 'min_thickness_mm'
+  | 'edge_thickness_mm'
+  | 'centre_thickness_mm'
+  | 'clear_aperture_min_thickness_mm'
+
+export type OptimizeObjectiveSource =
+  | { target: string }
+  | {
+      paraxial: {
+        components: string[]
+        wavelength_nm: number
+        quantity: OptimizeParaxialQuantity
+        axis?: 'X' | 'Y'
+        source_id?: string
+      }
+    }
+  | {
+      solids: {
+        quantity: OptimizeSolidsQuantity
+        component?: string
+        member?: string
+      }
+    }
+
+export type OptimizeConstraintSource =
+  | OptimizeObjectiveSource
+  | { rays: { target: string } }
+  | {
+      mtf: {
+        observation: string
+        frequency_cyc_per_mm: number
+        direction?: 'tangential' | 'sagittal'
+        source_id?: string
+        wavelength_nm?: number
+        quantity_id?: string
+      }
+    }
+
+export interface CustomOptimizeObjectiveSpec {
+  name: string
+  source: OptimizeObjectiveSource
+  goal: number
+  scale: number
+  weight?: number
+}
+
+export interface CustomOptimizeConstraintSpec {
+  name: string
+  source: OptimizeConstraintSource
+  minimum?: number
+  maximum?: number
+  scale: number
+}
+
+export interface CustomOptimizeImagingRequest {
+  launch_grid?: number
+  include_psf_map?: boolean
+  fields?: string[]
+  wavelengths_nm?: number[]
+}
+
+export interface CustomOptimizeConfig {
+  method: 'trf' | 'slsqp'
+  maxEvaluations: number
+  aggregation?: 'sum_squares' | 'sum_abs' | 'max_abs'
+  rayLoss?: 'infeasible' | 'report'
+  configuration?: string
+  imaging?: CustomOptimizeImagingRequest
+  variables: GenericOptimizeVariableSpec[]
+  objectives: CustomOptimizeObjectiveSpec[]
+  constraints?: CustomOptimizeConstraintSpec[]
+  includeDeclaredTargetConstraints?: boolean
 }
 
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
@@ -725,6 +809,7 @@ export function discoverProjectTunableParameters(docOrText: unknown): {
   hasTargets: boolean
   targets: { targetId: string; minimum: number | null; maximum: number | null; unit: string }[]
   observations: string[]
+  lensComponents: string[]
   referenceWavelengthNm: number
   candidates: GenericOptimizeVariableSpec[]
 } {
@@ -759,9 +844,13 @@ export function discoverProjectTunableParameters(docOrText: unknown): {
   }
 
   const seenModels = new Set<string>()
+  const lensComponents: string[] = []
   for (const comp of doc?.components ?? []) {
     if (!comp || typeof comp.instance_id !== 'string' || comp.optical_role === 'source') continue
     const cid = comp.instance_id
+    if (typeof comp.optical_model_id === 'string' && modelMap.has(comp.optical_model_id)) {
+      lensComponents.push(cid)
+    }
 
     if (typeof comp.optical_model_id === 'string' && modelMap.has(comp.optical_model_id)) {
       const top = modelMap.get(comp.optical_model_id)!
@@ -851,6 +940,7 @@ export function discoverProjectTunableParameters(docOrText: unknown): {
     hasTargets: targets.length > 0,
     targets,
     observations,
+    lensComponents,
     referenceWavelengthNm: refWl,
     candidates,
   }
@@ -941,6 +1031,7 @@ const SWEEP_KINDS: readonly SweepParamKind[] = [
   'surface_radius',
   'surface_vertex_z',
   'surface_conic',
+  'surface_asphere',
   'component_axial',
   'component_decenter_x',
   'component_decenter_y',
@@ -948,14 +1039,34 @@ const SWEEP_KINDS: readonly SweepParamKind[] = [
   'component_tilt_y',
 ]
 
+const PARAXIAL_QUANTITIES: readonly OptimizeParaxialQuantity[] = [
+  'efl_mm',
+  'bfl_mm',
+  'ffd_mm',
+  'front_principal_plane_mm',
+  'rear_principal_plane_mm',
+]
+
+const SOLIDS_QUANTITIES: readonly OptimizeSolidsQuantity[] = [
+  'min_thickness_mm',
+  'edge_thickness_mm',
+  'centre_thickness_mm',
+  'clear_aperture_min_thickness_mm',
+]
+
 function validateLocatorByKind(p: Record<string, unknown>, labelForErr: string): void {
   const kind = p.kind as SweepParamKind
-  if (kind === 'surface_radius' || kind === 'surface_vertex_z' || kind === 'surface_conic') {
+  if (kind === 'surface_radius' || kind === 'surface_vertex_z' || kind === 'surface_conic' || kind === 'surface_asphere') {
     if (typeof p.modelId !== 'string' || !p.modelId.trim() || p.modelId.length > 128 || /[\x00-\x1f/\\]/.test(p.modelId)) {
       throw new Error(`Surface parameter '${labelForErr}' requires a valid modelId.`)
     }
     if (typeof p.surfaceIndex !== 'number' || !Number.isInteger(p.surfaceIndex) || p.surfaceIndex < 0 || p.surfaceIndex > 200) {
       throw new Error(`Surface parameter '${labelForErr}' requires a valid surfaceIndex.`)
+    }
+    if (kind === 'surface_asphere') {
+      if (typeof p.asphereIndex !== 'number' || !Number.isInteger(p.asphereIndex) || p.asphereIndex < 0 || p.asphereIndex > 9) {
+        throw new Error(`Asphere parameter '${labelForErr}' requires an integer asphereIndex in 0..9.`)
+      }
     }
   } else {
     if (typeof p.instanceId !== 'string' || !p.instanceId.trim() || p.instanceId.length > 128 || /[\x00-\x1f/\\]/.test(p.instanceId)) {
@@ -968,6 +1079,7 @@ export function compileParameterOps(p: {
   kind: SweepParamKind
   modelId?: string
   surfaceIndex?: number
+  asphereIndex?: number
   instanceId?: string
 }): Record<string, unknown>[] {
   if (p.kind === 'surface_radius') {
@@ -978,6 +1090,9 @@ export function compileParameterOps(p: {
   }
   if (p.kind === 'surface_conic') {
     return [{ op: 'set_optical_model_value', model_id: p.modelId!, path: `/surfaces/${p.surfaceIndex!}/conic`, value: '$value' }]
+  }
+  if (p.kind === 'surface_asphere') {
+    return [{ op: 'set_optical_model_value', model_id: p.modelId!, path: `/surfaces/${p.surfaceIndex!}/aspheric_coefficients/${p.asphereIndex!}`, value: '$value' }]
   }
   const cid = p.instanceId!
   if (p.kind === 'component_axial') {
@@ -1070,7 +1185,7 @@ export function validateGenericOptimizeConfig(v: unknown): GenericOptimizeConfig
   if (!Array.isArray(v.variables) || v.variables.length < 1 || v.variables.length > 48) {
     throw new Error('variables must contain 1..48 items.')
   }
-  const varKeys = new Set(['name', 'label', 'unit', 'kind', 'enabled', 'min', 'max', 'nominal', 'scale', 'modelId', 'surfaceIndex', 'instanceId'])
+  const varKeys = new Set(['name', 'label', 'unit', 'kind', 'enabled', 'min', 'max', 'nominal', 'scale', 'modelId', 'surfaceIndex', 'asphereIndex', 'instanceId'])
   const names = new Set<string>()
   for (const item of v.variables) {
     if (!isPlain(item) || Object.keys(item).some(k => !varKeys.has(k))) throw new Error('Invalid optimization variable entry.')
@@ -1100,6 +1215,410 @@ export function validateGenericOptimizeConfig(v: unknown): GenericOptimizeConfig
     throw new Error('Enable between 1 and 16 optimization variables.')
   }
   return v as unknown as GenericOptimizeConfig
+}
+
+function validateSafeStringId(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > 128 || /[\x00-\x1f]/.test(value)) {
+    throw new Error(`Invalid ${label}.`)
+  }
+  return value.trim()
+}
+
+function validateOptimizeSource(source: unknown, allowConstraintOnly: boolean, label: string): OptimizeConstraintSource {
+  if (!isPlain(source)) throw new Error(`${label} source must be an object.`)
+  const keys = Object.keys(source)
+  if (keys.length !== 1) throw new Error(`${label} source must specify exactly one key (target, paraxial, solids${allowConstraintOnly ? ', rays, or mtf' : ''}).`)
+  const key = keys[0]!
+
+  if (key === 'target') {
+    return { target: validateSafeStringId(source.target, `${label}.source.target`) }
+  }
+  if (key === 'paraxial') {
+    const p = source.paraxial
+    if (!isPlain(p)) throw new Error(`${label}.source.paraxial must be an object.`)
+    const allowed = new Set(['components', 'wavelength_nm', 'quantity', 'axis', 'source_id'])
+    if (Object.keys(p).some(k => !allowed.has(k))) throw new Error(`Unknown key in ${label}.source.paraxial.`)
+    if (!Array.isArray(p.components) || p.components.length < 1 || p.components.length > 32) {
+      throw new Error(`${label}.source.paraxial.components must be a non-empty list of component instance_ids.`)
+    }
+    const components = p.components.map((c: unknown) => validateSafeStringId(c, `${label}.source.paraxial.components[]`))
+    if (typeof p.wavelength_nm !== 'number' || !Number.isFinite(p.wavelength_nm) || p.wavelength_nm < 100 || p.wavelength_nm > 25000) {
+      throw new Error(`${label}.source.paraxial.wavelength_nm must be a finite wavelength in 100..25000 nm.`)
+    }
+    if (typeof p.quantity !== 'string' || !(PARAXIAL_QUANTITIES as readonly string[]).includes(p.quantity)) {
+      throw new Error(`${label}.source.paraxial.quantity must be one of: ${PARAXIAL_QUANTITIES.join(', ')}.`)
+    }
+    if (p.axis !== undefined && p.axis !== 'X' && p.axis !== 'Y') {
+      throw new Error(`${label}.source.paraxial.axis must be "X" or "Y".`)
+    }
+    const source_id = p.source_id !== undefined ? validateSafeStringId(p.source_id, `${label}.source.paraxial.source_id`) : undefined
+    return {
+      paraxial: {
+        components,
+        wavelength_nm: p.wavelength_nm,
+        quantity: p.quantity as OptimizeParaxialQuantity,
+        ...(p.axis ? { axis: p.axis } : {}),
+        ...(source_id ? { source_id } : {}),
+      },
+    }
+  }
+  if (key === 'solids') {
+    const s = source.solids
+    if (!isPlain(s)) throw new Error(`${label}.source.solids must be an object.`)
+    const allowed = new Set(['quantity', 'component', 'member'])
+    if (Object.keys(s).some(k => !allowed.has(k))) throw new Error(`Unknown key in ${label}.source.solids.`)
+    if (typeof s.quantity !== 'string' || !(SOLIDS_QUANTITIES as readonly string[]).includes(s.quantity)) {
+      throw new Error(`${label}.source.solids.quantity must be one of: ${SOLIDS_QUANTITIES.join(', ')}.`)
+    }
+    const component = s.component !== undefined ? validateSafeStringId(s.component, `${label}.source.solids.component`) : undefined
+    const member = s.member !== undefined ? validateSafeStringId(s.member, `${label}.source.solids.member`) : undefined
+    return {
+      solids: {
+        quantity: s.quantity as OptimizeSolidsQuantity,
+        ...(component ? { component } : {}),
+        ...(member ? { member } : {}),
+      },
+    }
+  }
+  if (key === 'rays') {
+    if (!allowConstraintOnly) throw new Error(`${label}: "rays" source is allowed in constraints only.`)
+    const r = source.rays
+    if (!isPlain(r) || Object.keys(r).some(k => k !== 'target')) throw new Error(`${label}.source.rays requires {"target": "<target_id>"}.`)
+    return { rays: { target: validateSafeStringId(r.target, `${label}.source.rays.target`) } }
+  }
+  if (key === 'mtf') {
+    if (!allowConstraintOnly) {
+      throw new Error(`${label}: "mtf" is supported in constraints only (upstream os-optics-kit refuses mtf as an objective; set an MTF floor constraint such as minimum=0.4 instead).`)
+    }
+    const m = source.mtf
+    if (!isPlain(m)) throw new Error(`${label}.source.mtf must be an object.`)
+    const allowed = new Set(['observation', 'frequency_cyc_per_mm', 'direction', 'source_id', 'wavelength_nm', 'quantity_id'])
+    if (Object.keys(m).some(k => !allowed.has(k))) throw new Error(`Unknown key in ${label}.source.mtf.`)
+    const observation = validateSafeStringId(m.observation, `${label}.source.mtf.observation`)
+    if (typeof m.frequency_cyc_per_mm !== 'number' || !Number.isFinite(m.frequency_cyc_per_mm) || m.frequency_cyc_per_mm <= 0 || m.frequency_cyc_per_mm > 2000) {
+      throw new Error(`${label}.source.mtf.frequency_cyc_per_mm must be positive finite (<= 2000).`)
+    }
+    if (m.direction !== undefined && m.direction !== 'tangential' && m.direction !== 'sagittal') {
+      throw new Error(`${label}.source.mtf.direction must be "tangential" or "sagittal".`)
+    }
+    const source_id = m.source_id !== undefined ? validateSafeStringId(m.source_id, `${label}.source.mtf.source_id`) : undefined
+    const quantity_id = m.quantity_id !== undefined ? validateSafeStringId(m.quantity_id, `${label}.source.mtf.quantity_id`) : undefined
+    if (m.wavelength_nm !== undefined && (typeof m.wavelength_nm !== 'number' || !Number.isFinite(m.wavelength_nm) || m.wavelength_nm < 100 || m.wavelength_nm > 25000)) {
+      throw new Error(`${label}.source.mtf.wavelength_nm must be a finite wavelength in 100..25000 nm.`)
+    }
+    return {
+      mtf: {
+        observation,
+        frequency_cyc_per_mm: m.frequency_cyc_per_mm,
+        ...(m.direction ? { direction: m.direction } : {}),
+        ...(source_id ? { source_id } : {}),
+        ...(typeof m.wavelength_nm === 'number' ? { wavelength_nm: m.wavelength_nm } : {}),
+        ...(quantity_id ? { quantity_id } : {}),
+      },
+    }
+  }
+  throw new Error(`Unsupported optimization source kind '${key}' in ${label}.`)
+}
+
+export function validateCustomOptimizeConfig(v: unknown): CustomOptimizeConfig {
+  if (!isPlain(v)) throw new Error('Invalid custom optimization configuration.')
+  const allowedTop = new Set([
+    'method',
+    'maxEvaluations',
+    'aggregation',
+    'rayLoss',
+    'configuration',
+    'imaging',
+    'variables',
+    'objectives',
+    'constraints',
+    'includeDeclaredTargetConstraints',
+  ])
+  if (Object.keys(v).some(k => !allowedTop.has(k))) throw new Error('Unknown custom optimization key.')
+  if (v.method !== 'trf' && v.method !== 'slsqp') throw new Error('Optimization method must be trf or slsqp.')
+  if (typeof v.maxEvaluations !== 'number' || !Number.isInteger(v.maxEvaluations) || v.maxEvaluations < 2 || v.maxEvaluations > 300) {
+    throw new Error('maxEvaluations must be an integer 2..300.')
+  }
+  const aggregation = v.aggregation ?? 'sum_squares'
+  if (aggregation !== 'sum_squares' && aggregation !== 'sum_abs' && aggregation !== 'max_abs') {
+    throw new Error('aggregation must be sum_squares, sum_abs, or max_abs.')
+  }
+  if (v.method === 'trf' && aggregation !== 'sum_squares') {
+    throw new Error('trf solver requires aggregation="sum_squares" (use method="slsqp" for sum_abs or max_abs).')
+  }
+  const rayLoss = v.rayLoss ?? 'infeasible'
+  if (rayLoss !== 'infeasible' && rayLoss !== 'report') {
+    throw new Error('rayLoss must be "infeasible" or "report".')
+  }
+  const configuration = v.configuration !== undefined ? validateSafeStringId(v.configuration, 'configuration') : undefined
+
+  let imaging: CustomOptimizeImagingRequest | undefined
+  if (v.imaging !== undefined) {
+    if (!isPlain(v.imaging)) throw new Error('imaging must be an object.')
+    const allowedImg = new Set(['launch_grid', 'include_psf_map', 'fields', 'wavelengths_nm'])
+    if (Object.keys(v.imaging).some(k => !allowedImg.has(k))) throw new Error('Unknown key in imaging.')
+    const img: CustomOptimizeImagingRequest = {}
+    if (v.imaging.launch_grid !== undefined) {
+      if (typeof v.imaging.launch_grid !== 'number' || !Number.isInteger(v.imaging.launch_grid) || v.imaging.launch_grid < 8 || v.imaging.launch_grid > 128) {
+        throw new Error('imaging.launch_grid must be an integer 8..128.')
+      }
+      img.launch_grid = v.imaging.launch_grid
+    }
+    if (v.imaging.include_psf_map !== undefined) {
+      if (typeof v.imaging.include_psf_map !== 'boolean') throw new Error('imaging.include_psf_map must be boolean.')
+      img.include_psf_map = v.imaging.include_psf_map
+    }
+    if (v.imaging.fields !== undefined) {
+      if (!Array.isArray(v.imaging.fields) || v.imaging.fields.length < 1 || v.imaging.fields.length > 16) {
+        throw new Error('imaging.fields must be 1..16 source/field IDs.')
+      }
+      img.fields = v.imaging.fields.map((f: unknown) => validateSafeStringId(f, 'imaging.fields[]'))
+    }
+    if (v.imaging.wavelengths_nm !== undefined) {
+      if (!Array.isArray(v.imaging.wavelengths_nm) || v.imaging.wavelengths_nm.length < 1 || v.imaging.wavelengths_nm.length > 12) {
+        throw new Error('imaging.wavelengths_nm must contain 1..12 finite wavelengths.')
+      }
+      for (const w of v.imaging.wavelengths_nm) {
+        if (typeof w !== 'number' || !Number.isFinite(w) || w < 100 || w > 25000) {
+          throw new Error('imaging.wavelengths_nm entries must be finite in 100..25000 nm.')
+        }
+      }
+      img.wavelengths_nm = v.imaging.wavelengths_nm as number[]
+    }
+    imaging = img
+  }
+
+  if (!Array.isArray(v.variables) || v.variables.length < 1 || v.variables.length > 48) {
+    throw new Error('variables must contain 1..48 items.')
+  }
+  const varKeys = new Set(['name', 'label', 'unit', 'kind', 'enabled', 'min', 'max', 'nominal', 'scale', 'modelId', 'surfaceIndex', 'asphereIndex', 'instanceId'])
+  const varNames = new Set<string>()
+  for (const item of v.variables) {
+    if (!isPlain(item) || Object.keys(item).some(k => !varKeys.has(k))) throw new Error('Invalid optimization variable entry.')
+    if (typeof item.name !== 'string' || !SAFE_ID_RE.test(item.name)) throw new Error(`Invalid variable identifier: ${String(item.name)}`)
+    if (varNames.has(item.name)) throw new Error(`Duplicate variable identifier: ${item.name}`)
+    varNames.add(item.name)
+    if (typeof item.label !== 'string' || !item.label.trim() || item.label.length > 160 || /[\x00-\x1f]/.test(item.label)) throw new Error('Invalid variable label.')
+    if (typeof item.unit !== 'string' || !item.unit.trim() || item.unit.length > 24 || /[\x00-\x1f]/.test(item.unit)) throw new Error('Invalid variable unit.')
+    if (!SWEEP_KINDS.includes(item.kind as SweepParamKind)) throw new Error('Invalid variable kind.')
+    if (typeof item.enabled !== 'boolean') throw new Error('Invalid variable enabled flag.')
+    if (typeof item.min !== 'number' || !Number.isFinite(item.min) || typeof item.max !== 'number' || !Number.isFinite(item.max) || item.min >= item.max) {
+      throw new Error(`Variable '${item.name}' requires min < max.`)
+    }
+    if (typeof item.nominal !== 'number' || !Number.isFinite(item.nominal) || item.nominal < item.min - 1e-9 || item.nominal > item.max + 1e-9) {
+      throw new Error(`Variable '${item.name}' nominal value must lie within [min, max].`)
+    }
+    if (item.kind === 'surface_radius' && item.min * item.max <= 0) {
+      throw new Error(`Surface radius variable '${item.name}' bounds cannot cross R = 0 mm.`)
+    }
+    if (typeof item.scale !== 'number' || !Number.isFinite(item.scale) || item.scale <= 0) {
+      throw new Error(`Variable '${item.name}' requires positive scale.`)
+    }
+    validateLocatorByKind(item, item.name)
+  }
+  const activeVars = v.variables.filter((x: any) => x.enabled === true)
+  if (activeVars.length < 1 || activeVars.length > 16) {
+    throw new Error('Enable between 1 and 16 optimization variables.')
+  }
+
+  if (!Array.isArray(v.objectives) || v.objectives.length < 1 || v.objectives.length > 12) {
+    throw new Error('objectives must contain 1..12 entries.')
+  }
+  const termNames = new Set<string>()
+  const objectives: CustomOptimizeObjectiveSpec[] = []
+  for (let i = 0; i < v.objectives.length; i++) {
+    const raw = v.objectives[i]
+    if (!isPlain(raw)) throw new Error(`Objective #${i + 1} must be an object.`)
+    const allowedObj = new Set(['name', 'source', 'goal', 'scale', 'weight'])
+    if (Object.keys(raw).some(k => !allowedObj.has(k))) throw new Error(`Unknown key in objective #${i + 1}.`)
+    const name = typeof raw.name === 'string' && SAFE_ID_RE.test(raw.name) ? raw.name : ''
+    if (!name) throw new Error(`Objective #${i + 1} requires a safe identifier name.`)
+    if (termNames.has(name)) throw new Error(`Duplicate objective/constraint name '${name}'.`)
+    termNames.add(name)
+    const source = validateOptimizeSource(raw.source, false, `objective '${name}'`) as OptimizeObjectiveSource
+    if (typeof raw.goal !== 'number' || !Number.isFinite(raw.goal)) throw new Error(`Objective '${name}' goal must be finite.`)
+    if (typeof raw.scale !== 'number' || !Number.isFinite(raw.scale) || raw.scale <= 0) throw new Error(`Objective '${name}' scale must be positive finite.`)
+    if (raw.weight !== undefined && (typeof raw.weight !== 'number' || !Number.isFinite(raw.weight) || raw.weight < 0)) {
+      throw new Error(`Objective '${name}' weight must be finite and >= 0.`)
+    }
+    objectives.push({
+      name,
+      source,
+      goal: raw.goal,
+      scale: raw.scale,
+      ...(typeof raw.weight === 'number' ? { weight: raw.weight } : {}),
+    })
+  }
+
+  const constraints: CustomOptimizeConstraintSpec[] = []
+  if (v.constraints !== undefined) {
+    if (!Array.isArray(v.constraints) || v.constraints.length > 24) {
+      throw new Error('constraints must contain 0..24 entries.')
+    }
+    for (let i = 0; i < v.constraints.length; i++) {
+      const raw = v.constraints[i]
+      if (!isPlain(raw)) throw new Error(`Constraint #${i + 1} must be an object.`)
+      const allowedCon = new Set(['name', 'source', 'minimum', 'maximum', 'scale'])
+      if (Object.keys(raw).some(k => !allowedCon.has(k))) throw new Error(`Unknown key in constraint #${i + 1}.`)
+      const name = typeof raw.name === 'string' && SAFE_ID_RE.test(raw.name) ? raw.name : ''
+      if (!name) throw new Error(`Constraint #${i + 1} requires a safe identifier name.`)
+      if (termNames.has(name)) throw new Error(`Duplicate objective/constraint name '${name}'.`)
+      termNames.add(name)
+      const source = validateOptimizeSource(raw.source, true, `constraint '${name}'`)
+      const hasMin = raw.minimum !== undefined
+      const hasMax = raw.maximum !== undefined
+      if (!hasMin && !hasMax) throw new Error(`Constraint '${name}' requires minimum and/or maximum.`)
+      if (hasMin && (typeof raw.minimum !== 'number' || !Number.isFinite(raw.minimum))) throw new Error(`Constraint '${name}' minimum must be finite.`)
+      if (hasMax && (typeof raw.maximum !== 'number' || !Number.isFinite(raw.maximum))) throw new Error(`Constraint '${name}' maximum must be finite.`)
+      if (hasMin && hasMax && (raw.minimum as number) > (raw.maximum as number)) throw new Error(`Constraint '${name}' requires minimum <= maximum.`)
+      if (typeof raw.scale !== 'number' || !Number.isFinite(raw.scale) || raw.scale <= 0) throw new Error(`Constraint '${name}' scale must be positive finite.`)
+      constraints.push({
+        name,
+        source,
+        ...(hasMin ? { minimum: raw.minimum as number } : {}),
+        ...(hasMax ? { maximum: raw.maximum as number } : {}),
+        scale: raw.scale,
+      })
+    }
+  }
+
+  return {
+    method: v.method,
+    maxEvaluations: v.maxEvaluations,
+    aggregation,
+    rayLoss,
+    ...(configuration ? { configuration } : {}),
+    ...(imaging ? { imaging } : {}),
+    variables: v.variables as unknown as GenericOptimizeVariableSpec[],
+    objectives,
+    ...(constraints.length > 0 ? { constraints } : {}),
+    ...(typeof v.includeDeclaredTargetConstraints === 'boolean'
+      ? { includeDeclaredTargetConstraints: v.includeDeclaredTargetConstraints }
+      : {}),
+  }
+}
+
+export function compileCustomOptimizeSpec(
+  config: CustomOptimizeConfig,
+  doc: any,
+  projectPath = 'input.json',
+): Record<string, unknown> {
+  const active = config.variables.filter(v => v.enabled)
+  const declaredTargetIds = new Set<string>(
+    (Array.isArray(doc?.targets) ? doc.targets : [])
+      .map((t: any) => (typeof t?.target_id === 'string' ? t.target_id : ''))
+      .filter(Boolean),
+  )
+
+  const usedTargets = new Set<string>()
+  const verifyTargetRef = (src: OptimizeConstraintSource) => {
+    if ('target' in src) {
+      if (!declaredTargetIds.has(src.target)) {
+        throw new Error(`Project does not declare target '${src.target}'.`)
+      }
+      usedTargets.add(src.target)
+    } else if ('rays' in src) {
+      if (!declaredTargetIds.has(src.rays.target)) {
+        throw new Error(`Project does not declare target '${src.rays.target}' for rays constraint.`)
+      }
+      usedTargets.add(src.rays.target)
+    }
+  }
+  for (const o of config.objectives) verifyTargetRef(o.source)
+  for (const c of config.constraints ?? []) verifyTargetRef(c.source)
+
+  const usedNames = new Set<string>([
+    ...config.objectives.map(o => o.name),
+    ...(config.constraints ?? []).map(c => c.name),
+  ])
+  const uniqueTermName = (base: string) => {
+    const clean = sanitizeId(base)
+    let cand = clean
+    let k = 2
+    while (usedNames.has(cand)) {
+      const suffix = `_${k++}`
+      cand = `${clean.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`
+    }
+    usedNames.add(cand)
+    return cand
+  }
+
+  const compiledConstraints: Record<string, unknown>[] = (config.constraints ?? []).map(c => ({
+    name: c.name,
+    source: c.source,
+    ...(c.minimum !== undefined ? { minimum: c.minimum } : {}),
+    ...(c.maximum !== undefined ? { maximum: c.maximum } : {}),
+    scale: c.scale,
+  }))
+
+  const shouldIncludeDeclared = config.includeDeclaredTargetConstraints ?? config.objectives.some(o => 'target' in o.source)
+  if (shouldIncludeDeclared && Array.isArray(doc?.targets)) {
+    for (const t of doc.targets) {
+      const tid = typeof t?.target_id === 'string' ? t.target_id : ''
+      if (!tid || usedTargets.has(tid)) continue
+      const min = typeof t.minimum === 'number' && Number.isFinite(t.minimum) ? t.minimum : undefined
+      const max = typeof t.maximum === 'number' && Number.isFinite(t.maximum) ? t.maximum : undefined
+      if (min === undefined && max === undefined) continue
+      const sc = Math.max(1e-5, Math.abs((max ?? min ?? 0.1) || 0.1) * 0.25)
+      compiledConstraints.push({
+        name: uniqueTermName(`c_${tid}`),
+        source: { target: tid },
+        ...(min !== undefined ? { minimum: min } : {}),
+        ...(max !== undefined ? { maximum: max } : {}),
+        scale: sc,
+      })
+    }
+  }
+
+  const configs: any[] = Array.isArray(doc?.configurations) ? doc.configurations : []
+  const resolvedConfig = config.configuration
+    ?? (configs.length > 0 && typeof configs[0]?.configuration_id === 'string' ? configs[0].configuration_id : undefined)
+
+  const usesMtf = compiledConstraints.some(c => isPlain(c.source) && 'mtf' in c.source)
+  const imaging = config.imaging ?? (usesMtf ? { launch_grid: 24, include_psf_map: false } : undefined)
+
+  return {
+    schema: 'os-optics-kit.optimize-spec',
+    schema_version: 1,
+    project: projectPath,
+    ...(resolvedConfig ? { configuration: resolvedConfig } : {}),
+    ...(config.aggregation && config.aggregation !== 'sum_squares' ? { aggregation: config.aggregation } : {}),
+    ...(config.rayLoss && config.rayLoss !== 'infeasible' ? { ray_loss: config.rayLoss } : {}),
+    ...(imaging ? { imaging } : {}),
+    variables: active.map(v => ({
+      name: v.name,
+      ...(v.unit && v.unit !== '1' ? { unit: v.unit } : {}),
+      bounds: [v.min, v.max],
+      ...(v.kind.startsWith('component_') ? { nominal: 0 } : {}),
+      scale: v.scale,
+      ops: compileParameterOps(v),
+    })),
+    objectives: config.objectives.map(o => ({
+      name: o.name,
+      source: o.source,
+      goal: o.goal,
+      scale: o.scale,
+      ...(o.weight !== undefined ? { weight: o.weight } : {}),
+    })),
+    ...(compiledConstraints.length > 0 ? { constraints: compiledConstraints } : {}),
+    solver: {
+      method: config.method,
+      max_evaluations: config.maxEvaluations,
+    },
+    verify: {
+      ops: [
+        {
+          op: 'set_compute_budget',
+          compute_budget: {
+            max_paths: 4096,
+            max_trace_steps: 16384,
+            max_interactions_per_path: 128,
+            max_interference_pairs: 4096,
+          },
+        },
+      ],
+    },
+  }
 }
 
 export function compileKitSweepSpec(config: SweepSpecConfig): Record<string, unknown> {
