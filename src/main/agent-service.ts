@@ -876,6 +876,8 @@ export class AgentService {
               hints.push('Call run_simulation first on the currently open project in this session and pass its returned taskId to analyze_simulation.')
             } else if (/Select a monitor/i.test(f.errorMessage)) {
               hints.push('Pass a valid observationId in monitor (from inspect_project observations[].observationId), and for wavefront/rays pass a valid path ID from describe/simulationResult.')
+            } else if (/STOP_UNKNOWN|STOP_REQUIRED/i.test(f.errorMessage)) {
+              hints.push('For sensor-imaging / chromatic-aberration: omit `stop` whenever the project already declares a single APERTURE_STOP (Engine auto-detects it). If specifying `stop`, use one exact qualified train face ID from inspect_project (`apertureStopFaceIds` / `trainFaceIds`) or the error list—COMPOUND assemblies use `<instanceId>/<memberId>-<surfaceId>` (e.g. `LENS/STOP-stop`, `LENS/L1-S1`), while standalone components use `<instanceId>/<surfaceId>`.')
             } else if (/Invalid model intent fields|Unsupported surface field|Select an existing material and gap/i.test(f.errorMessage)) {
               hints.push('edit_optical_model requires exact ModelEdit keys inside "edit" with decimal string values: surface={kind,instanceId,modelId,surfaceId,field:"radius_mm"|"vertex_z_mm"|"clear_radius_mm"|"conic",value,scope}, asphere={kind,instanceId,modelId,surfaceId,coefficients,scope:"all"}, medium={kind,instanceId,modelId,gap:<0-based int>,materialId,scope}, componentPose={kind,instanceId,field,value}, source={kind,instanceId,field,value}, observation={kind,observationId,field,value}, aperture={kind,field,value}, catalog={kind,instanceId}. Note: edit_optical_model(kind="medium") only selects "AIR" or an already-declared material_id in model_materials; to introduce new catalog glasses (e.g. N-BK7, N-SF11) or replace placeholder glasses across lenses, use apply_native_project_design (projectJson / zmxPrescription / kitEdits).')
             } else if (/resource identities changed/i.test(f.errorMessage)) {
@@ -967,27 +969,10 @@ export class AgentService {
     let resumableRunId: string | null = null
     let staleBindingConflict = false
 
-    const computeStaleBindingForRun = async (runId: string): Promise<boolean> => {
-      const checkpoints = await stores.sessionStore.listCheckpoints(sessionId)
-      const latestRunCp = checkpoints.findLast(cp => cp.runId === runId)
-      if (!latestRunCp) return false
-      let expected = latestRunCp.externalStateBinding
-      const cpSeq = latestRunCp.seq ?? 0
-      const runRecords = await stores.ledger.query(runId).catch(() => [])
-      for (const rec of runRecords) {
-        if (rec.seq <= cpSeq || rec.event.kind !== 'tool_exec') continue
-        const change = rec.event.receipt?.stateChange
-        if (change && sameExternalBinding(expected, change.before)) {
-          expected = change.after
-        }
-      }
-      return !sameExternalBinding(expected, currentBinding)
-    }
-
     if (this.activeRun && this.activeRun.sessionId === sessionId) {
       state = 'running'
     } else if (headRunId && !isTerminal) {
-      staleBindingConflict = await computeStaleBindingForRun(headRunId)
+      staleBindingConflict = await this.computeStaleBindingForRun(stores, sessionId, headRunId, currentBinding)
 
       const lastAwaiting = headEntries.findLast(e => e.kind === 'run_awaiting_approval' && e.runId === headRunId)
       if (lastAwaiting && lastAwaiting.kind === 'run_awaiting_approval') {
@@ -1033,7 +1018,7 @@ export class AgentService {
       if (headRunId) {
         const failedEntry = headEntries.findLast(e => e.kind === 'run_failed' && e.runId === headRunId)
         if (failedEntry && failedEntry.kind === 'run_failed' && isRetryableTransportError(failedEntry.error)) {
-          staleBindingConflict = await computeStaleBindingForRun(headRunId)
+          staleBindingConflict = await this.computeStaleBindingForRun(stores, sessionId, headRunId, currentBinding)
           if (!staleBindingConflict) resumableRunId = headRunId
         }
       }
@@ -1104,13 +1089,41 @@ export class AgentService {
     })
   }
 
+  private async computeStaleBindingForRun(
+    stores: ManagedAgentWorkspaceStores,
+    sessionId: string,
+    runId: string | null,
+    fallbackBinding?: ExternalStateBinding,
+  ): Promise<boolean> {
+    const currentBinding = this.currentBindingSync(stores)
+    if (!runId) {
+      return !sameExternalBinding(fallbackBinding, currentBinding)
+    }
+    const checkpoints = await stores.sessionStore.listCheckpoints(sessionId)
+    const latestRunCp = checkpoints.findLast(cp => cp.runId === runId)
+    if (!latestRunCp) {
+      return !sameExternalBinding(fallbackBinding, currentBinding)
+    }
+    let expected = latestRunCp.externalStateBinding
+    const cpSeq = latestRunCp.seq ?? 0
+    const runRecords = await stores.ledger.query(runId).catch(() => [])
+    for (const rec of runRecords) {
+      if (rec.seq <= cpSeq || rec.event.kind !== 'tool_exec') continue
+      const change = rec.event.receipt?.stateChange
+      if (change && sameExternalBinding(expected, change.before)) {
+        expected = change.after
+      }
+    }
+    return !sameExternalBinding(expected, currentBinding)
+  }
+
   private async consumeStreamAttempt(
     stores: ManagedAgentWorkspaceStores,
     sessionId: string,
     runtime: AgentRuntime,
     generator: AsyncGenerator<AgentRuntimeEvent>,
     controller: AbortController,
-  ): Promise<{ failedError: unknown | null; aborted: boolean }> {
+  ): Promise<{ runId: string | null; failedError: unknown | null; aborted: boolean }> {
     const active = { sessionId, runId: null as string | null, runtime, controller }
     this.activeRun = active
     const callNames = new Map<string, string>()
@@ -1164,8 +1177,7 @@ export class AgentService {
       if (this.activeRun === active) this.activeRun = null
     }
 
-    await this.migrateFinishedWorkbenchSessionIfLoaded(stores, sessionId).catch(() => {})
-    return { failedError, aborted: controller.signal.aborted }
+    return { runId: active.runId, failedError, aborted: controller.signal.aborted }
   }
 
   private async consumeStreamWithRecovery(
@@ -1191,15 +1203,22 @@ export class AgentService {
         currentGenerator,
         currentController,
       )
-      const bindingAfter = this.currentBindingSync(currentStores)
 
       if (
         outcome.failedError !== null &&
         !outcome.aborted &&
         recovery < this.maxMidStreamRecoveries &&
-        sameExternalBinding(bindingBefore, bindingAfter) &&
         isRetryableTransportError(outcome.failedError)
       ) {
+        const staleBinding = await this.computeStaleBindingForRun(
+          currentStores,
+          currentSessionId,
+          outcome.runId,
+          bindingBefore,
+        )
+        if (staleBinding) {
+          break
+        }
         const errText = extractAgentErrorMessage(outcome.failedError, 'Connection closed')
         const waitMs = Math.min(8_000, this.midStreamRecoveryDelayMs * 2 ** recovery)
         this.options.emitProgress(
@@ -1231,6 +1250,7 @@ export class AgentService {
       break
     }
 
+    await this.migrateFinishedWorkbenchSessionIfLoaded(currentStores, currentSessionId).catch(() => {})
     const finalView = await this.getState()
     this.options.emitPacket({ kind: 'state', view: finalView })
     return finalView

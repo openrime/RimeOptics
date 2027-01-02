@@ -177,6 +177,8 @@ function normalizeHeadersRecord(raw: HeadersInit | undefined): Record<string, st
   return out
 }
 
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+
 function incomingMessageToResponse(
   res: http.IncomingMessage,
   req: http.ClientRequest,
@@ -197,6 +199,12 @@ function incomingMessageToResponse(
     if (cleaned) return
     cleaned = true
     onCleanup?.()
+  }
+  if (NULL_BODY_STATUSES.has(status)) {
+    res.resume()
+    res.destroy()
+    runCleanup()
+    return new Response(null, { status, statusText: res.statusMessage ?? '', headers })
   }
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -457,7 +465,14 @@ export async function nodeOpenSSLFetch(
         signal?.removeEventListener('abort', onAbort)
         cleanupTunnel()
       }
-      resolve(incomingMessageToResponse(res, req, finish))
+      try {
+        resolve(incomingMessageToResponse(res, req, finish))
+      } catch (err) {
+        res.destroy()
+        req.destroy()
+        finish()
+        reject(err)
+      }
     })
     req.once('error', err => {
       signal?.removeEventListener('abort', onAbort)
