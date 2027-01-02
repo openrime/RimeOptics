@@ -3,7 +3,13 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_DESIGN_BRIEF, buildAgentPromptBrief, type AgentWorkbenchContext } from '../shared/agent-context'
 import type { AgentSessionView } from '../shared/agent'
-import { AgentDockPanel, applyAgentStreamPacket, createInitialAgentLiveDockState, parseTokenCountInput } from './agent-dock'
+import {
+  AgentDockPanel,
+  applyAgentStreamPacket,
+  createInitialAgentLiveDockState,
+  createRafTextDeltaBatcher,
+  parseTokenCountInput,
+} from './agent-dock'
 import { I18nProvider } from './i18n'
 
 describe('AgentDockPanel bilingual rendering', () => {
@@ -217,5 +223,49 @@ describe('AgentDockPanel bilingual rendering', () => {
     expect(parseTokenCountInput('')).toBeNull()
     expect(Number.isNaN(parseTokenCountInput('abc')!)).toBe(true)
     expect(Number.isNaN(parseTokenCountInput('-100')!)).toBe(true)
+  })
+
+  it('batches high-frequency text_delta packets per animation frame and flushes in strict order before structural packets', () => {
+    const delivered: import('../shared/agent').AgentStreamPacket[] = []
+    let scheduledCb: (() => void) | null = null
+    let cancelledHandles: number[] = []
+    let nextHandle = 1
+
+    const batcher = createRafTextDeltaBatcher(packet => delivered.push(packet), {
+      schedule: cb => {
+        scheduledCb = cb
+        return nextHandle++
+      },
+      cancel: h => {
+        cancelledHandles.push(h)
+        scheduledCb = null
+      },
+    })
+
+    // 1. 100 consecutive text_delta packets coalesce into a single rAF delivery
+    for (let i = 0; i < 100; i++) {
+      batcher.push({ kind: 'text_delta', sessionId: 's1', runId: 'r1', delta: `w${i} ` })
+    }
+    expect(delivered).toHaveLength(0)
+    expect(scheduledCb).not.toBeNull()
+    scheduledCb!()
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toMatchObject({ kind: 'text_delta', sessionId: 's1', runId: 'r1' })
+    expect((delivered[0] as any).delta).toContain('w0 ')
+    expect((delivered[0] as any).delta).toContain('w99 ')
+
+    // 2. Structural packet (tool_calls) immediately flushes pending text_delta BEFORE itself
+    batcher.push({ kind: 'text_delta', sessionId: 's1', runId: 'r1', delta: 'before ' })
+    batcher.push({ kind: 'text_delta', sessionId: 's1', runId: 'r1', delta: 'tool' })
+    batcher.push({ kind: 'tool_calls', sessionId: 's1', runId: 'r1', calls: [{ id: 'c1', name: 'inspect_project', arguments: '{}' }] })
+    expect(delivered).toHaveLength(3)
+    expect(delivered[1]).toEqual({ kind: 'text_delta', sessionId: 's1', runId: 'r1', delta: 'before tool' })
+    expect(delivered[2]?.kind).toBe('tool_calls')
+    expect(cancelledHandles.length).toBeGreaterThanOrEqual(1)
+
+    // 3. dispose() cancels pending frame without delivering stale text
+    batcher.push({ kind: 'text_delta', sessionId: 's1', runId: 'r1', delta: 'dropped' })
+    batcher.dispose()
+    expect(delivered).toHaveLength(3)
   })
 })

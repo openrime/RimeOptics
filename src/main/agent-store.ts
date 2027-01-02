@@ -277,9 +277,24 @@ function deriveSessionTitle(entries: readonly AgentSessionEntry[], fallback: str
   return fallback
 }
 
+const DEFAULT_RUN_STATE_FLUSH_DELAY_MS = 1500
+
+interface CachedSessionState {
+  entries: AgentSessionEntry[]
+  serializedEntries: string[]
+  entryIds: Set<string>
+  checkpoints: AgentCheckpoint[]
+  checkpointMap: Map<string, AgentCheckpoint>
+  maxCheckpointEntrySeq: number
+  exists: boolean
+  dirtyEntries: boolean
+  flushTimer: ReturnType<typeof setTimeout> | null
+}
+
 class FileAgentSessionStore implements AgentSessionStore {
   private tail = Promise.resolve()
-  private readonly cache = new Map<string, { serializedEntries: string[]; checkpoints: AgentCheckpoint[]; exists: boolean }>()
+  private readonly cache = new Map<string, CachedSessionState>()
+  private readonly runStateFlushDelayMs: number
 
   constructor(
     private readonly projectDir: string,
@@ -287,12 +302,77 @@ class FileAgentSessionStore implements AgentSessionStore {
     private readonly onIndexUpdate: (sessionId: string, entries: readonly AgentSessionEntry[]) => Promise<void>,
     private readonly forbiddenSecret?: () => string | undefined,
     private readonly maxShardBytes?: number,
-  ) {}
+    runStateFlushDelayMs = DEFAULT_RUN_STATE_FLUSH_DELAY_MS,
+  ) {
+    this.runStateFlushDelayMs = Math.max(0, runStateFlushDelayMs)
+  }
 
   private serialize<T>(work: () => Promise<T>): Promise<T> {
     const next = this.tail.then(work)
     this.tail = next.then(() => undefined, () => undefined)
     return next
+  }
+
+  private assertNoForbiddenSecret(serialized: string): void {
+    const secret = this.forbiddenSecret?.()
+    if (secret && secret.length >= 8 && serialized.includes(secret)) {
+      throw new Error('Refused to persist content containing an active API credential.')
+    }
+  }
+
+  private clearFlushTimer(state: CachedSessionState): void {
+    if (state.flushTimer !== null) {
+      clearTimeout(state.flushTimer)
+      state.flushTimer = null
+    }
+  }
+
+  private evictSession(sessionId: string): void {
+    const existing = this.cache.get(sessionId)
+    if (existing) this.clearFlushTimer(existing)
+    this.cache.delete(sessionId)
+  }
+
+  private scheduleDeferredFlush(sessionId: string, state: CachedSessionState): void {
+    if (state.flushTimer !== null) return
+    const timer = setTimeout(() => {
+      state.flushTimer = null
+      void this.serialize(async () => {
+        const current = this.cache.get(sessionId)
+        if (!current || !current.dirtyEntries) return
+        await this.flushEntriesLocked(sessionId, current, false)
+      }).catch(() => {
+        // Deferred flush failure evicts cache inside flushEntriesLocked; next durable boundary retries/surfaces it.
+      })
+    }, this.runStateFlushDelayMs)
+    timer.unref?.()
+    state.flushTimer = timer
+  }
+
+  private async flushEntriesLocked(
+    sessionId: string,
+    state: CachedSessionState,
+    updateIndex: boolean,
+  ): Promise<void> {
+    this.clearFlushTimer(state)
+    try {
+      const dir = await this.sessionDir(sessionId, true)
+      await writeSegmentedJsonArray(
+        this.projectDir,
+        dir,
+        'entries',
+        state.serializedEntries,
+        this.forbiddenSecret,
+        this.maxShardBytes,
+      )
+      state.dirtyEntries = false
+      if (updateIndex) {
+        await this.onIndexUpdate(sessionId, state.entries)
+      }
+    } catch (err) {
+      this.evictSession(sessionId)
+      throw err
+    }
   }
 
   private async sessionDir(sessionId: string, create = false): Promise<string> {
@@ -309,28 +389,28 @@ class FileAgentSessionStore implements AgentSessionStore {
     return target
   }
 
-  private async readVerifiedState(sessionId: string): Promise<{
-    verifier: InMemorySessionStore
-    serializedEntries: string[]
-    entries: AgentSessionEntry[]
-    checkpoints: AgentCheckpoint[]
-    exists: boolean
-  }> {
-    let rawEntries: string[] | null
-    let rawCheckpoints: AgentCheckpoint[] | null
+  private async readVerifiedState(sessionId: string): Promise<CachedSessionState> {
     const cached = this.cache.get(sessionId)
-    if (cached) {
-      rawEntries = cached.exists ? cached.serializedEntries : null
-      rawCheckpoints = cached.exists ? cached.checkpoints : null
-    } else {
-      const dir = await this.sessionDir(sessionId, false)
-      rawEntries = await readSegmentedJsonArray<string>(this.projectDir, dir, 'entries')
-      rawCheckpoints = await readSegmentedJsonArray<AgentCheckpoint>(this.projectDir, dir, 'checkpoints')
-    }
+    if (cached) return cached
+
+    const dir = await this.sessionDir(sessionId, false)
+    const rawEntries = await readSegmentedJsonArray<string>(this.projectDir, dir, 'entries')
+    const rawCheckpoints = await readSegmentedJsonArray<AgentCheckpoint>(this.projectDir, dir, 'checkpoints')
     const verifier = new InMemorySessionStore()
     if (rawEntries === null && rawCheckpoints === null) {
-      this.cache.set(sessionId, { serializedEntries: [], checkpoints: [], exists: false })
-      return { verifier, serializedEntries: [], entries: [], checkpoints: [], exists: false }
+      const empty: CachedSessionState = {
+        entries: [],
+        serializedEntries: [],
+        entryIds: new Set(),
+        checkpoints: [],
+        checkpointMap: new Map(),
+        maxCheckpointEntrySeq: 0,
+        exists: false,
+        dirtyEntries: false,
+        flushTimer: null,
+      }
+      this.cache.set(sessionId, empty)
+      return empty
     }
     if (rawEntries !== null && !Array.isArray(rawEntries)) throw new Error('Corrupt persisted session entries.')
     if (rawCheckpoints !== null && !Array.isArray(rawCheckpoints)) throw new Error('Corrupt persisted session checkpoints.')
@@ -351,14 +431,25 @@ class FileAgentSessionStore implements AgentSessionStore {
     const finalEntries = verified?.entries ?? parsedEntries
     const finalSerialized = finalEntries.map(item => serializeAgentSessionEntry(item))
     const finalCheckpoints = verifiedCheckpoints.length ? verifiedCheckpoints : checkpoints
-    this.cache.set(sessionId, { serializedEntries: finalSerialized, checkpoints: finalCheckpoints, exists: true })
-    return {
-      verifier,
-      serializedEntries: finalSerialized,
-      entries: finalEntries,
-      checkpoints: finalCheckpoints,
-      exists: true,
+    const checkpointMap = new Map<string, AgentCheckpoint>()
+    let maxCheckpointEntrySeq = 0
+    for (const cp of finalCheckpoints) {
+      checkpointMap.set(cp.checkpointId, cp)
+      if (cp.entrySeq > maxCheckpointEntrySeq) maxCheckpointEntrySeq = cp.entrySeq
     }
+    const state: CachedSessionState = {
+      entries: finalEntries,
+      serializedEntries: finalSerialized,
+      entryIds: new Set(finalEntries.map(e => e.id)),
+      checkpoints: finalCheckpoints,
+      checkpointMap,
+      maxCheckpointEntrySeq,
+      exists: true,
+      dirtyEntries: false,
+      flushTimer: null,
+    }
+    this.cache.set(sessionId, state)
+    return state
   }
 
   load(sessionId: string): Promise<AgentSessionSnapshot | null> {
@@ -366,7 +457,7 @@ class FileAgentSessionStore implements AgentSessionStore {
       assertSafeId(sessionId, 'session id')
       const state = await this.readVerifiedState(sessionId)
       if (!state.exists) return null
-      return state.verifier.load(sessionId)
+      return { sessionId, entries: structuredClone(state.entries) }
     })
   }
 
@@ -374,21 +465,45 @@ class FileAgentSessionStore implements AgentSessionStore {
     return this.serialize(async () => {
       assertSafeId(sessionId, 'session id')
       const state = await this.readVerifiedState(sessionId)
-      await state.verifier.append(sessionId, entry)
-      const snapshot = await state.verifier.load(sessionId)
-      const entries = snapshot?.entries ?? []
-      const nextSerialized = entries.map(item => serializeAgentSessionEntry(item))
-      const dir = await this.sessionDir(sessionId, true)
-      await writeSegmentedJsonArray(
-        this.projectDir,
-        dir,
-        'entries',
-        nextSerialized,
-        this.forbiddenSecret,
-        this.maxShardBytes,
-      )
-      await this.onIndexUpdate(sessionId, entries)
-      this.cache.set(sessionId, { serializedEntries: nextSerialized, checkpoints: state.checkpoints, exists: true })
+      // Validate and isolate via rimeagent's authoritative entry serializer/parser in O(1).
+      const serialized = serializeAgentSessionEntry(entry)
+      const isolated = parseAgentSessionEntry(serialized)
+      this.assertNoForbiddenSecret(serialized)
+      if (state.entryIds.has(isolated.id)) {
+        throw new Error('Duplicate session entry id')
+      }
+
+      const lastIdx = state.entries.length - 1
+      const lastEntry = lastIdx >= 0 ? state.entries[lastIdx] : undefined
+      const canCoalesceTrailingRunState =
+        isolated.kind === 'run_state' &&
+        lastEntry?.kind === 'run_state' &&
+        lastIdx >= state.maxCheckpointEntrySeq &&
+        lastEntry.runId === isolated.runId &&
+        lastEntry.iteration === isolated.iteration &&
+        lastEntry.phase === isolated.phase &&
+        lastEntry.activeRoleId === isolated.activeRoleId &&
+        lastEntry.checkpointId === isolated.checkpointId &&
+        isolated.seq > lastEntry.seq
+
+      if (canCoalesceTrailingRunState) {
+        // Coalesce high-frequency streaming cursor updates in-place (O(1), zero blocking fsync per token).
+        // Previous checkpoints remain strictly below lastIdx, and recovery only consumes the latest run_state & max seq.
+        state.entries[lastIdx] = isolated
+        state.serializedEntries[lastIdx] = serialized
+        state.entryIds.add(isolated.id)
+        state.exists = true
+        state.dirtyEntries = true
+        this.scheduleDeferredFlush(sessionId, state)
+        return
+      }
+
+      state.entries.push(isolated)
+      state.serializedEntries.push(serialized)
+      state.entryIds.add(isolated.id)
+      state.exists = true
+      state.dirtyEntries = true
+      await this.flushEntriesLocked(sessionId, state, isolated.kind !== 'run_state')
     })
   }
 
@@ -398,18 +513,51 @@ class FileAgentSessionStore implements AgentSessionStore {
       assertSafeId(checkpoint.sessionId, 'session id')
       assertSafeId(checkpoint.checkpointId, 'checkpoint id')
       const state = await this.readVerifiedState(checkpoint.sessionId)
-      await state.verifier.saveCheckpoint(checkpoint)
-      const checkpoints = await state.verifier.listCheckpoints(checkpoint.sessionId)
-      const dir = await this.sessionDir(checkpoint.sessionId, true)
-      if (!state.exists) {
-        await writeSegmentedJsonArray(this.projectDir, dir, 'entries', [], this.forbiddenSecret, this.maxShardBytes)
-      }
-      await writeSegmentedJsonArray(this.projectDir, dir, 'checkpoints', checkpoints, this.forbiddenSecret, this.maxShardBytes)
-      this.cache.set(checkpoint.sessionId, {
-        serializedEntries: state.serializedEntries,
-        checkpoints,
-        exists: true,
+
+      // Validate checkpoint schema via rimeagent's authoritative InMemorySessionStore without O(N) replay.
+      const schemaProbe = new InMemorySessionStore()
+      await schemaProbe.saveCheckpoint({
+        ...checkpoint,
+        entrySeq: 0,
+        ...(checkpoint.parentId !== undefined ? { parentId: undefined } : {}),
       })
+      const isolated = structuredClone(checkpoint)
+      if (!Number.isSafeInteger(isolated.entrySeq) || isolated.entrySeq < 0) {
+        throw new TypeError('Invalid agent checkpoint')
+      }
+      if (state.checkpointMap.has(isolated.checkpointId)) {
+        throw new Error('Duplicate checkpoint id')
+      }
+      if (!state.exists && (isolated.entrySeq !== 0 || isolated.parentId !== undefined)) {
+        throw new Error('Checkpoint requires an existing session')
+      }
+      if (isolated.entrySeq > state.entries.length) {
+        throw new Error('Checkpoint exceeds session boundary')
+      }
+      if (isolated.parentId !== undefined) {
+        const parent = state.checkpointMap.get(isolated.parentId)
+        if (!parent) throw new Error('Checkpoint parent does not exist')
+        if (parent.sessionId !== isolated.sessionId) throw new Error('Checkpoint parent belongs to another session')
+        if (parent.entrySeq > isolated.entrySeq) throw new Error('Checkpoint precedes its parent boundary')
+      }
+
+      const nextCheckpoints = [...state.checkpoints, isolated]
+      try {
+        const dir = await this.sessionDir(checkpoint.sessionId, true)
+        if (!state.exists || state.dirtyEntries) {
+          await this.flushEntriesLocked(checkpoint.sessionId, state, false)
+        }
+        await writeSegmentedJsonArray(this.projectDir, dir, 'checkpoints', nextCheckpoints, this.forbiddenSecret, this.maxShardBytes)
+      } catch (err) {
+        this.evictSession(checkpoint.sessionId)
+        throw err
+      }
+      state.checkpoints = nextCheckpoints
+      state.checkpointMap.set(isolated.checkpointId, isolated)
+      if (isolated.entrySeq > state.maxCheckpointEntrySeq) {
+        state.maxCheckpointEntrySeq = isolated.entrySeq
+      }
+      state.exists = true
     })
   }
 
@@ -417,7 +565,27 @@ class FileAgentSessionStore implements AgentSessionStore {
     return this.serialize(async () => {
       assertSafeId(sessionId, 'session id')
       const state = await this.readVerifiedState(sessionId)
-      return state.checkpoints
+      return structuredClone(state.checkpoints)
+    })
+  }
+
+  flush(sessionId?: string): Promise<void> {
+    return this.serialize(async () => {
+      if (sessionId !== undefined) {
+        assertSafeId(sessionId, 'session id')
+        const state = this.cache.get(sessionId)
+        if (state && state.dirtyEntries) {
+          await this.flushEntriesLocked(sessionId, state, false)
+        }
+        return
+      }
+      for (const [sid, state] of [...this.cache.entries()]) {
+        if (state.dirtyEntries) {
+          await this.flushEntriesLocked(sid, state, false)
+        } else {
+          this.clearFlushTimer(state)
+        }
+      }
     })
   }
 
@@ -429,37 +597,68 @@ class FileAgentSessionStore implements AgentSessionStore {
     return this.serialize(async () => {
       assertSafeId(sessionId, 'session id')
       const state = await this.readVerifiedState(sessionId)
+      const verifier = new InMemorySessionStore()
+      for (const existing of state.entries) {
+        await verifier.append(sessionId, existing)
+      }
+      for (const existingCp of state.checkpoints) {
+        await verifier.saveCheckpoint(existingCp)
+      }
       for (const entry of incomingEntries) {
-        await state.verifier.append(sessionId, entry)
+        const serialized = serializeAgentSessionEntry(entry)
+        this.assertNoForbiddenSecret(serialized)
+        await verifier.append(sessionId, entry)
       }
       for (const cp of incomingCheckpoints) {
         if (!cp || typeof cp !== 'object') throw new TypeError('Invalid agent checkpoint')
         assertSafeId(cp.checkpointId, 'checkpoint id')
-        await state.verifier.saveCheckpoint({ ...cp, sessionId })
+        await verifier.saveCheckpoint({ ...cp, sessionId })
       }
-      const snapshot = await state.verifier.load(sessionId)
+      const snapshot = await verifier.load(sessionId)
       const entries = snapshot?.entries ?? []
-      const checkpoints = await state.verifier.listCheckpoints(sessionId)
+      const checkpoints = await verifier.listCheckpoints(sessionId)
       const nextSerialized = entries.map(item => serializeAgentSessionEntry(item))
-      const dir = await this.sessionDir(sessionId, true)
-      await writeSegmentedJsonArray(
-        this.projectDir,
-        dir,
-        'entries',
-        nextSerialized,
-        this.forbiddenSecret,
-        this.maxShardBytes,
-      )
-      await writeSegmentedJsonArray(
-        this.projectDir,
-        dir,
-        'checkpoints',
+      try {
+        const dir = await this.sessionDir(sessionId, true)
+        await writeSegmentedJsonArray(
+          this.projectDir,
+          dir,
+          'entries',
+          nextSerialized,
+          this.forbiddenSecret,
+          this.maxShardBytes,
+        )
+        await writeSegmentedJsonArray(
+          this.projectDir,
+          dir,
+          'checkpoints',
+          checkpoints,
+          this.forbiddenSecret,
+          this.maxShardBytes,
+        )
+        await this.onIndexUpdate(sessionId, entries)
+      } catch (err) {
+        this.evictSession(sessionId)
+        throw err
+      }
+      this.clearFlushTimer(state)
+      const checkpointMap = new Map<string, AgentCheckpoint>()
+      let maxCheckpointEntrySeq = 0
+      for (const cp of checkpoints) {
+        checkpointMap.set(cp.checkpointId, cp)
+        if (cp.entrySeq > maxCheckpointEntrySeq) maxCheckpointEntrySeq = cp.entrySeq
+      }
+      this.cache.set(sessionId, {
+        entries,
+        serializedEntries: nextSerialized,
+        entryIds: new Set(entries.map(e => e.id)),
         checkpoints,
-        this.forbiddenSecret,
-        this.maxShardBytes,
-      )
-      await this.onIndexUpdate(sessionId, entries)
-      this.cache.set(sessionId, { serializedEntries: nextSerialized, checkpoints, exists: true })
+        checkpointMap,
+        maxCheckpointEntrySeq,
+        exists: true,
+        dirtyEntries: false,
+        flushTimer: null,
+      })
     })
   }
 }
@@ -545,7 +744,7 @@ class FileAgentArtifactStore implements AgentArtifactStore {
 
 class FileAgentLedger implements RuntimeLedger {
   private tail = Promise.resolve()
-  private cachedRecords: LedgerRecord[] | null = null
+  private cachedState: { ledger: InMemoryLedger; records: LedgerRecord[] } | null = null
 
   constructor(
     private readonly projectDir: string,
@@ -564,10 +763,13 @@ class FileAgentLedger implements RuntimeLedger {
     const dir = createDir
       ? await ensureSafeAgentDirectory(this.projectDir, this.projectSubdir)
       : join(resolve(this.projectDir), '.rimeoptics', 'agent', ...this.projectSubdir)
-    const raw = this.cachedRecords ?? await readSegmentedJsonArray<LedgerRecord>(this.projectDir, dir, 'ledger')
+    if (this.cachedState) {
+      return { ledger: this.cachedState.ledger, records: this.cachedState.records, dir }
+    }
+    const raw = await readSegmentedJsonArray<LedgerRecord>(this.projectDir, dir, 'ledger')
     const ledger = new InMemoryLedger()
     if (raw === null) {
-      this.cachedRecords = []
+      this.cachedState = { ledger, records: [] }
       return { ledger, records: [], dir }
     }
     if (!Array.isArray(raw)) throw new Error('Corrupt persisted agent ledger.')
@@ -577,7 +779,7 @@ class FileAgentLedger implements RuntimeLedger {
       await ledger.append(item)
       verified.push(item)
     }
-    this.cachedRecords = verified
+    this.cachedState = { ledger, records: verified }
     return { ledger, records: verified, dir }
   }
 
@@ -586,8 +788,13 @@ class FileAgentLedger implements RuntimeLedger {
       const state = await this.loadVerifiedLedger(true)
       await state.ledger.append(record)
       const nextRecords = [...state.records, record]
-      await writeSegmentedJsonArray(this.projectDir, state.dir, 'ledger', nextRecords, this.forbiddenSecret, this.maxShardBytes)
-      this.cachedRecords = nextRecords
+      try {
+        await writeSegmentedJsonArray(this.projectDir, state.dir, 'ledger', nextRecords, this.forbiddenSecret, this.maxShardBytes)
+      } catch (err) {
+        this.cachedState = null
+        throw err
+      }
+      this.cachedState = { ledger: state.ledger, records: nextRecords }
     })
   }
 
@@ -599,8 +806,13 @@ class FileAgentLedger implements RuntimeLedger {
         await state.ledger.append(rec)
       }
       const nextRecords = [...state.records, ...records]
-      await writeSegmentedJsonArray(this.projectDir, state.dir, 'ledger', nextRecords, this.forbiddenSecret, this.maxShardBytes)
-      this.cachedRecords = nextRecords
+      try {
+        await writeSegmentedJsonArray(this.projectDir, state.dir, 'ledger', nextRecords, this.forbiddenSecret, this.maxShardBytes)
+      } catch (err) {
+        this.cachedState = null
+        throw err
+      }
+      this.cachedState = { ledger: state.ledger, records: nextRecords }
     })
   }
 
@@ -656,6 +868,7 @@ export interface ManagedAgentWorkspaceStores {
   createNewSession(title?: string): Promise<string>
   selectSession(sessionId: string): Promise<string>
   knownToolCallIds(): Promise<string[]>
+  flush?(sessionId?: string): Promise<void>
   importSessionBatch?(
     targetSessionId: string,
     payload: {
@@ -670,7 +883,7 @@ export interface ManagedAgentWorkspaceStores {
 export async function openProjectAgentStores(
   projectPath: string,
   forbiddenSecret?: () => string | undefined,
-  options?: { maxShardBytes?: number },
+  options?: { maxShardBytes?: number; runStateFlushDelayMs?: number },
 ): Promise<ManagedAgentWorkspaceStores> {
   const projectDir = dirname(resolve(projectPath))
   const projectName = basename(projectPath)
@@ -699,9 +912,17 @@ export async function openProjectAgentStores(
   }
 
   const onIndexUpdate = async (sessionId: string, entries: readonly AgentSessionEntry[]) => {
-    const now = Date.now()
     const found = index.sessions.find(s => s.sessionId === sessionId)
     const title = deriveSessionTitle(entries, found?.title ?? projectName)
+    if (
+      found &&
+      found.title === title &&
+      found.entryCount === entries.length &&
+      index.sessions[0]?.sessionId === sessionId
+    ) {
+      return
+    }
+    const now = Date.now()
     if (found) {
       found.title = title
       found.updatedAt = now
@@ -713,7 +934,14 @@ export async function openProjectAgentStores(
     await persistIndex()
   }
 
-  const sessionStore = new FileAgentSessionStore(projectDir, projectSubdir, onIndexUpdate, forbiddenSecret, options?.maxShardBytes)
+  const sessionStore = new FileAgentSessionStore(
+    projectDir,
+    projectSubdir,
+    onIndexUpdate,
+    forbiddenSecret,
+    options?.maxShardBytes,
+    options?.runStateFlushDelayMs,
+  )
   const artifactStore = new FileAgentArtifactStore(projectDir, projectSubdir, forbiddenSecret)
   const ledger = new FileAgentLedger(projectDir, projectSubdir, forbiddenSecret, options?.maxShardBytes)
 
@@ -728,6 +956,7 @@ export async function openProjectAgentStores(
     getActiveSessionId: () => index.activeSessionId,
     listSessions: () => index.sessions.map(s => ({ ...s })),
     async createNewSession(title?: string) {
+      await sessionStore.flush()
       const sessionId = `sess_${randomUUID().replace(/-/g, '').slice(0, 16)}`
       const now = Date.now()
       index.activeSessionId = sessionId
@@ -740,10 +969,12 @@ export async function openProjectAgentStores(
       if (!index.sessions.some(s => s.sessionId === sessionId)) {
         throw new Error('Unknown project Agent session.')
       }
+      await sessionStore.flush()
       index.activeSessionId = sessionId
       await persistIndex()
       return sessionId
     },
+    flush: sessionId => sessionStore.flush(sessionId),
     async knownToolCallIds() {
       const ids = new Set<string>(await ledger.knownToolCallIds())
       const activeSnap = await sessionStore.load(index.activeSessionId).catch(() => null)
