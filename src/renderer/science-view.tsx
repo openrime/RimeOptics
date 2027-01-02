@@ -675,7 +675,22 @@ export function OpticalLayout({
   const elementShapes = hasValidScene ? elements.map(e => ({ e, parts: elementOutlines(e, scenePlane, orbit, activeEnvelope, labels) })) : []
   const elementWorldPoints = elementShapes.flatMap(({ e, parts }) => parts.length ? parts.flatMap(part => part.points) : (vector(e?.pose?.position_mm, 3) ? [e.pose.position_mm] : []))
   const pivotCandidates = hasValidScene ? elementPivotPoints(elementShapes) : []
-  const worldPoints = nativeLines.flatMap(l => l.points).concat(elementWorldPoints)
+  const rawRayPoints = nativeLines.flatMap(l => l.points)
+  let framingRayPoints = rawRayPoints
+  if (elementWorldPoints.length > 0 && rawRayPoints.length > 0) {
+    let eMinX = Infinity, eMaxX = -Infinity, eMinY = Infinity, eMaxY = -Infinity, eMinZ = Infinity, eMaxZ = -Infinity
+    for (const p of elementWorldPoints) {
+      if (p[0] < eMinX) eMinX = p[0]; if (p[0] > eMaxX) eMaxX = p[0]
+      if (p[1] < eMinY) eMinY = p[1]; if (p[1] > eMaxY) eMaxY = p[1]
+      if (p[2] < eMinZ) eMinZ = p[2]; if (p[2] > eMaxZ) eMaxZ = p[2]
+    }
+    const eSpan = Math.max(10, eMaxX - eMinX, eMaxY - eMinY, eMaxZ - eMinZ)
+    const pad = eSpan * 2.0
+    framingRayPoints = rawRayPoints.filter(
+      p => p[0] >= eMinX - pad && p[0] <= eMaxX + pad && p[1] >= eMinY - pad && p[1] <= eMaxY + pad && p[2] >= eMinZ - pad && p[2] <= eMaxZ + pad,
+    )
+  }
+  const worldPoints = framingRayPoints.concat(elementWorldPoints)
   const hasSvg = hasValidScene && worldPoints.length > 0
 
   const { defaultTarget, baseScale } = hasSvg ? defaultSceneFraming(worldPoints, scenePlane) : { defaultTarget: [0, 0, 0] as [number, number, number], baseScale: 1 }
@@ -783,6 +798,22 @@ export function OpticalLayout({
   }
 
   if (effectivePlane === 'prototype' && prototypeModel) {
+    const protoSpanZ = Math.max(1e-3, prototypeModel.bounds.zMax - prototypeModel.bounds.zMin)
+    const protoSpanT = Math.max(1e-3, prototypeModel.bounds.tMax - prototypeModel.bounds.tMin)
+    const protoBaseScale = Math.min(764 / protoSpanZ, 220 / protoSpanT)
+    const protoMaxZoom = Math.max(128, Math.min(100_000, Math.ceil(4000 / Math.max(1e-6, protoBaseScale))))
+    const handleProtoWheelZoom = (factor: number, anchor: [number, number], size: [number, number]) => {
+      const nextZoom = Math.max(0.1, Math.min(protoMaxZoom, protoZoom * factor))
+      const ratio = nextZoom / Math.max(1e-9, protoZoom)
+      if (Math.abs(ratio - 1) <= 1e-6) return
+      const [ax, ay] = anchor
+      const [w, h] = size
+      setProtoZoom(nextZoom)
+      setProtoPan(prev => [
+        ax - w / 2 - (ax - w / 2 - prev[0]) * ratio,
+        ay - h / 2 - (ay - h / 2 - prev[1]) * ratio,
+      ])
+    }
     return (
       <>
         <div className="plot-controls">
@@ -802,8 +833,8 @@ export function OpticalLayout({
             <option value="3D">3D</option>
             {report?.taskId && <option value="glb">{t('p3.modeGlb')}</option>}
           </select>
-          <button type="button" onClick={() => setProtoZoom(Math.min(32, protoZoom * 1.5))}>{t('layout.zoomIn')} </button>
-          <button type="button" onClick={() => setProtoZoom(Math.max(0.2, protoZoom / 1.5))}>{t('layout.zoomOut')} </button>
+          <button type="button" onClick={() => setProtoZoom(z => Math.min(protoMaxZoom, z * 1.5))}>{t('layout.zoomIn')} </button>
+          <button type="button" onClick={() => setProtoZoom(z => Math.max(0.1, z / 1.5))}>{t('layout.zoomOut')} </button>
           <button type="button" onClick={() => { setProtoZoom(1); setProtoPan([0, 0]) }}>{t('layout.fit')} </button>
           <label className="plot-toggle">
             <input type="checkbox" checked={showDimensions} onChange={e => setShowDimensions(e.target.checked)} />
@@ -828,6 +859,7 @@ export function OpticalLayout({
           zoom={protoZoom}
           pan={protoPan}
           onPanChange={setProtoPan}
+          onWheelZoom={handleProtoWheelZoom}
           showDimensions={showDimensions}
           showCallouts={showCallouts}
           showRays={showRays}
