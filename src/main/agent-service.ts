@@ -704,6 +704,7 @@ export class AgentService {
   dispose(): void {
     this.abort()
     this.unregisterBackend()
+    void this.projectStoresCache?.stores.flush?.().catch(() => {})
   }
 
   recordLatestRun(report: any): void {
@@ -1671,6 +1672,7 @@ export class AgentService {
       break
     }
 
+    await currentStores.flush?.(currentSessionId).catch(() => {})
     await this.migrateFinishedWorkbenchSessionIfLoaded(currentStores, currentSessionId).catch(() => {})
     const finalView = await this.getState()
     this.options.emitPacket({ kind: 'state', view: finalView })
@@ -1684,6 +1686,7 @@ export class AgentService {
     signal?: AbortSignal,
   ): Promise<{ targetStores: ManagedAgentWorkspaceStores; nextSessionId: string; priorEntries: AgentSessionEntry[] } | null> {
     if (signal?.aborted) return null
+    await stores.flush?.(sessionId).catch(() => {})
     const snap = await stores.sessionStore.load(sessionId)
     if (signal?.aborted) return null
     const priorEntries = [...(snap?.entries ?? [])]

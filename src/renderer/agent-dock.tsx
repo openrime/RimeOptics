@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   DEFAULT_AGENT_PROVIDERS,
   type AgentProviderKind,
@@ -24,6 +24,86 @@ export function createInitialAgentLiveDockState(): AgentLiveDockState {
     streamingText: '',
     streamingCalls: [],
     agentError: null,
+  }
+}
+
+export interface TextDeltaBatcher {
+  push(packet: AgentStreamPacket): void
+  flush(): void
+  dispose(): void
+}
+
+/**
+ * Coalesces consecutive `text_delta` packets within the same animation frame (~16ms)
+ * while flushing immediately before any structural event (`tool_calls`, `tool_result`,
+ * `state`, `run_started`) so React renders at most once per frame with exact ordering.
+ */
+export function createRafTextDeltaBatcher(
+  deliver: (packet: AgentStreamPacket) => void,
+  options?: {
+    schedule?: (cb: () => void) => number
+    cancel?: (handle: number) => void
+  },
+): TextDeltaBatcher {
+  const schedule =
+    options?.schedule ??
+    (typeof requestAnimationFrame === 'function'
+      ? (cb: () => void) => requestAnimationFrame(cb)
+      : (cb: () => void) => setTimeout(cb, 16) as unknown as number)
+  const cancel =
+    options?.cancel ??
+    (typeof cancelAnimationFrame === 'function'
+      ? (h: number) => cancelAnimationFrame(h)
+      : (h: number) => clearTimeout(h as unknown as ReturnType<typeof setTimeout>))
+
+  let pending: Extract<AgentStreamPacket, { kind: 'text_delta' }> | null = null
+  let frameHandle: number | null = null
+  let disposed = false
+
+  const flush = () => {
+    if (frameHandle !== null) {
+      cancel(frameHandle)
+      frameHandle = null
+    }
+    if (!pending) return
+    const toSend = pending
+    pending = null
+    if (!disposed) deliver(toSend)
+  }
+
+  return {
+    push(packet: AgentStreamPacket) {
+      if (disposed) return
+      if (packet.kind === 'text_delta') {
+        if (pending && pending.sessionId === packet.sessionId && pending.runId === packet.runId) {
+          pending = { ...pending, delta: pending.delta + packet.delta }
+        } else {
+          flush()
+          pending = { ...packet }
+        }
+        if (frameHandle === null) {
+          frameHandle = schedule(() => {
+            frameHandle = null
+            if (!pending || disposed) return
+            const toSend = pending
+            pending = null
+            deliver(toSend)
+          })
+        }
+        return
+      }
+      flush()
+      deliver(packet)
+    },
+    flush,
+    dispose() {
+      disposed = true
+      pending = null
+      if (frameHandle !== null) {
+        cancel(frameHandle)
+        frameHandle = null
+      }
+    },
   }
 }
 
@@ -228,15 +308,28 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
 
   useEffect(() => {
     if (!bridge?.onAgentEvent || streamManagedByHost) return
-    return bridge.onAgentEvent((packet: AgentStreamPacket) => {
+    const batcher = createRafTextDeltaBatcher((packet: AgentStreamPacket) => {
+      updateLiveState(prev => applyAgentStreamPacket(prev, packet))
+    })
+    const unsubscribe = bridge.onAgentEvent((packet: AgentStreamPacket) => {
       if (packet.kind === 'calculation_completed') {
         onCalculationReport?.(packet.report)
       } else if (packet.kind === 'analysis_completed') {
         onAnalysisReport?.(packet.analysis)
+      } else if (
+        packet.kind === 'tolerance_completed' ||
+        packet.kind === 'dfx_completed' ||
+        packet.kind === 'sweep_completed'
+      ) {
+        // Handled by host workbench listener; ignore inside chat dock.
       } else {
-        updateLiveState(prev => applyAgentStreamPacket(prev, packet))
+        batcher.push(packet)
       }
     })
+    return () => {
+      batcher.dispose()
+      unsubscribe?.()
+    }
   }, [bridge, streamManagedByHost, onCalculationReport, onAnalysisReport])
 
   useEffect(() => {
@@ -474,6 +567,58 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
 
   const pinnedResource = agentContext.pinnedResource
 
+  const renderedHistoryItems = useMemo(
+    () =>
+      view?.items.map(item => {
+        if (item.kind === 'user') {
+          return (
+            <article key={item.id} className="agent-msg agent-msg-user">
+              <header>{t('agent.roleUser')}</header>
+              <div className="agent-msg-body"><RichTextWithJsonFold text={item.content} /></div>
+            </article>
+          )
+        }
+        if (item.kind === 'assistant') {
+          return (
+            <article key={item.id} className="agent-msg agent-msg-assistant">
+              <header>{t('agent.roleAssistant')}</header>
+              {item.content && <div className="agent-msg-body"><RichTextWithJsonFold text={item.content} /></div>}
+              {item.toolCalls && item.toolCalls.length > 0 && (
+                <div className="agent-tool-chips">
+                  {item.toolCalls.map(tc => (
+                    <JsonFold
+                      key={tc.id}
+                      compact
+                      className="agent-tool-chip"
+                      label={`⚙ ${tc.name}`}
+                      rawText={tc.arguments}
+                      prettifyRaw
+                    />
+                  ))}
+                </div>
+              )}
+            </article>
+          )
+        }
+        if (item.kind === 'tool_result') {
+          return (
+            <details key={item.id} className={`agent-tool-result ${item.success ? 'ok' : 'err'}`}>
+              <summary>
+                <span>{item.success ? '✓' : '✕'} {item.toolName}</span>
+              </summary>
+              <div className="agent-tool-result-body"><RichTextWithJsonFold text={item.message} /></div>
+            </details>
+          )
+        }
+        return (
+          <div key={item.id} className={`agent-note agent-note-${item.tone}`}>
+            <RichTextWithJsonFold text={item.text} />
+          </div>
+        )
+      }) ?? null,
+    [view?.items, t],
+  )
+
   return (
     <div className="inspector-content agent-dock" data-agent-dock="ready">
       <div className="agent-topbar">
@@ -676,53 +821,7 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
             </div>
           </div>
         ) : (
-          view?.items.map(item => {
-            if (item.kind === 'user') {
-              return (
-                <article key={item.id} className="agent-msg agent-msg-user">
-                  <header>{t('agent.roleUser')}</header>
-                  <div className="agent-msg-body"><RichTextWithJsonFold text={item.content} /></div>
-                </article>
-              )
-            }
-            if (item.kind === 'assistant') {
-              return (
-                <article key={item.id} className="agent-msg agent-msg-assistant">
-                  <header>{t('agent.roleAssistant')}</header>
-                  {item.content && <div className="agent-msg-body"><RichTextWithJsonFold text={item.content} /></div>}
-                  {item.toolCalls && item.toolCalls.length > 0 && (
-                    <div className="agent-tool-chips">
-                      {item.toolCalls.map(tc => (
-                        <JsonFold
-                          key={tc.id}
-                          compact
-                          className="agent-tool-chip"
-                          label={`⚙ ${tc.name}`}
-                          rawText={tc.arguments}
-                          prettifyRaw
-                        />
-                      ))}
-                    </div>
-                  )}
-                </article>
-              )
-            }
-            if (item.kind === 'tool_result') {
-              return (
-                <details key={item.id} className={`agent-tool-result ${item.success ? 'ok' : 'err'}`}>
-                  <summary>
-                    <span>{item.success ? '✓' : '✕'} {item.toolName}</span>
-                  </summary>
-                  <div className="agent-tool-result-body"><RichTextWithJsonFold text={item.message} /></div>
-                </details>
-              )
-            }
-            return (
-              <div key={item.id} className={`agent-note agent-note-${item.tone}`}>
-                <RichTextWithJsonFold text={item.text} />
-              </div>
-            )
-          })
+          renderedHistoryItems
         )}
 
         {isRunning && (

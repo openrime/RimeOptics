@@ -4348,4 +4348,144 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
     expect(diagManifest.failedSections.manufacturing).toContain('Upstream refused manufacturing')
     expect(diagManifest.failedSections.zmx).toContain('Upstream refused zmx')
   })
+
+  it('coalesces high-frequency streaming run_state cursors in FileAgentSessionStore without blocking fsync per token while preserving durability, secret checks, and duplicate-id rejection', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'streaming-perf.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    const tokenCount = 250
+    const receivedDeltas: string[] = []
+    const svc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-perf' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        const encoder = new TextEncoder()
+        let idx = 0
+        return new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (idx < tokenCount) {
+                const chunk = `data: {"choices":[{"delta":{"content":"t${idx} "}}]}\n\n`
+                idx++
+                controller.enqueue(encoder.encode(chunk))
+              } else {
+                controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'))
+                controller.close()
+              }
+            },
+          }),
+          { status: 200 },
+        )
+      },
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: p => {
+        if (p.kind === 'text_delta') receivedDeltas.push(p.delta)
+      },
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    await svc.setProvider({
+      provider: 'openai_compatible',
+      baseUrl: 'https://api.example.com/v1',
+      model: 'fast-model',
+      apiKey: 'sk-super-secret-token-value',
+    })
+
+    const t0 = Date.now()
+    const view = (await svc.handle({ kind: 'send', message: '请快速流式输出 250 个词元。' })) as any
+    const elapsedMs = Date.now() - t0
+    expect(view.state).toBe('settled')
+    expect(receivedDeltas).toHaveLength(tokenCount)
+    // Before coalescing & O(1) cache, 250 tokens * 2 fsyncs took >30s on Windows; now well under 5s even on slow CI runners!
+    expect(elapsedMs).toBeLessThan(5_000)
+
+    // Cold reload from disk via a brand-new openProjectAgentStores instance:
+    const { openProjectAgentStores } = await import('./agent-store')
+    const reopened = await openProjectAgentStores(projPath, () => 'sk-super-secret-token-value', { runStateFlushDelayMs: 50 })
+    const snap = await reopened.sessionStore.load(view.sessionId)
+    expect(snap).not.toBeNull()
+    const assistantEntry = snap!.entries.find(e => e.kind === 'assistant_message')
+    expect(assistantEntry?.kind === 'assistant_message' && assistantEntry.content).toContain('t0 ')
+    expect(assistantEntry?.kind === 'assistant_message' && assistantEntry.content).toContain(`t${tokenCount - 1} `)
+    // Coalescing prevents 250+ bloated run_state entries on disk!
+    const runStateEntries = snap!.entries.filter(e => e.kind === 'run_state')
+    expect(runStateEntries.length).toBeGreaterThanOrEqual(1)
+    expect(runStateEntries.length).toBeLessThanOrEqual(8)
+
+    // Direct store contract checks: duplicate entry IDs & secret leaks are STILL strictly rejected!
+    const sid = reopened.getActiveSessionId()
+    await reopened.sessionStore.append(sid, {
+      id: 'rs_dup_1',
+      ts: Date.now(),
+      kind: 'run_state',
+      runId: 'run-contract',
+      seq: 1,
+      iteration: 0,
+      phase: 'model',
+      activeRoleId: 'optics-engineer',
+    })
+    await reopened.sessionStore.append(sid, {
+      id: 'rs_dup_2',
+      ts: Date.now(),
+      kind: 'run_state',
+      runId: 'run-contract',
+      seq: 2,
+      iteration: 0,
+      phase: 'model',
+      activeRoleId: 'optics-engineer',
+    })
+    // Reusing the coalesced ID rs_dup_1 MUST still throw duplicate error
+    await expect(
+      reopened.sessionStore.append(sid, {
+        id: 'rs_dup_1',
+        ts: Date.now(),
+        kind: 'run_state',
+        runId: 'run-contract',
+        seq: 3,
+        iteration: 0,
+        phase: 'model',
+        activeRoleId: 'optics-engineer',
+      }),
+    ).rejects.toThrow(/Duplicate session entry id/i)
+    // Secret leak in an entry MUST still be refused without polluting in-memory cache
+    await expect(
+      reopened.sessionStore.append(sid, {
+        id: 'msg_secret_leak',
+        ts: Date.now(),
+        kind: 'user_message',
+        content: 'leaked key sk-super-secret-token-value',
+      }),
+    ).rejects.toThrow(/Refused to persist content containing an active API credential/i)
+    await reopened.flush?.()
+    svc.dispose()
+  })
 })
