@@ -244,7 +244,7 @@ export function ScientificInteropAndAssemblyWorkbench({
 
       {tab === 'interop' && (
         <div>
-          <div className="actions" style={{ justifyContent: 'flex-start', marginBottom: 8 }}>
+          <div className="actions">
             <button type="button" className="primary" disabled={busy} onClick={() => void loadInteropList()}>
               {t('p3.loadInteropBtn')}
             </button>
@@ -295,7 +295,7 @@ export function ScientificInteropAndAssemblyWorkbench({
       {tab === 'modulator' && (
         <div>
           <p className="source-note">{t('p3.modulatorLcNote')}</p>
-          <div className="actions" style={{ justifyContent: 'flex-start', marginBottom: 8 }}>
+          <div className="actions">
             <button type="button" className="primary" disabled={busy} onClick={() => void loadModulators()}>
               {t('p3.loadModulatorsBtn')}
             </button>
@@ -341,9 +341,11 @@ export function ScientificInteropAndAssemblyWorkbench({
       {tab === 'network' && (
         <div>
           <p className="source-note">{t('p3.networkHelp')}</p>
-          <button type="button" className="primary" disabled={busy || !hasProject} onClick={() => void runLinearNetwork()}>
-            {t('p3.exportNetworkBtn')}
-          </button>
+          <div className="actions">
+            <button type="button" className="primary" disabled={busy || !hasProject} onClick={() => void runLinearNetwork()}>
+              {t('p3.exportNetworkBtn')}
+            </button>
+          </div>
           {networkReport?.error && <p className="warning">{networkReport.error}</p>}
           {networkReport?.network && (
             <JsonFold label="opensci-linear-optical-network/v1" value={networkReport.network} resetKey={networkReport.taskId} />

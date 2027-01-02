@@ -102,7 +102,9 @@ export function OptimizationPanel({
       <h1>{t('optimization.title')} </h1>
       <p>{t('optimization.currentProject', { name: projectName ?? t('common.none') })}{t('optimization.flow')} </p>
       <p>{t('optimization.specHelp')} </p>
-      <button disabled={busy || !projectName} onClick={() => void request({ kind: 'load' })}>{t('optimization.load')} </button>
+      <div className="actions">
+        <button type="button" disabled={busy || !projectName} onClick={() => void request({ kind: 'load' })}>{t('optimization.load')}</button>
+      </div>
       <details
         className="json-fold json-editor-fold"
         open={specOpen}
@@ -130,20 +132,24 @@ export function OptimizationPanel({
           />
         </div>
       </details>
-      <button
-        disabled={busy || !spec}
-        onClick={() => {
-          try {
-            void request({ kind: 'run', spec: JSON.parse(spec) })
-          } catch {
-            setMessage(t('optimization.invalidJson'))
-          }
-        }}
-      >
-        {t('optimization.run')}
-      </button>
-      <label>{t('optimization.taskId')} <input value={taskId} onChange={e => setTaskId(e.target.value)} /></label>
-      <button disabled={busy || !taskId} onClick={() => void request({ kind: 'read', taskId })}>{t('optimization.read')} </button>
+      <div className="query-form">
+        <button
+          type="button"
+          className="primary"
+          disabled={busy || !spec}
+          onClick={() => {
+            try {
+              void request({ kind: 'run', spec: JSON.parse(spec) })
+            } catch {
+              setMessage(t('optimization.invalidJson'))
+            }
+          }}
+        >
+          {t('optimization.run')}
+        </button>
+        <label>{t('optimization.taskId')} <input value={taskId} onChange={e => setTaskId(e.target.value)} /></label>
+        <button type="button" disabled={busy || !taskId} onClick={() => void request({ kind: 'read', taskId })}>{t('optimization.read')}</button>
+      </div>
       <p role="status">{message}</p>
       {report && (
         <>
@@ -157,9 +163,11 @@ export function OptimizationPanel({
               feasible: String(report.result?.verification?.dense?.feasible_after ?? t('common.missing')),
             })}
           </p>
-          <button disabled={busy || !report.verified} onClick={() => void request({ kind: 'adopt', taskId: report.taskId })}>
-            {t('optimization.adopt')}
-          </button>
+          <div className="actions">
+            <button type="button" className="primary" disabled={busy || !report.verified} onClick={() => void request({ kind: 'adopt', taskId: report.taskId })}>
+              {t('optimization.adopt')}
+            </button>
+          </div>
           <JsonFold
             label={t('optimization.result')}
             value={report}
@@ -172,15 +180,19 @@ export function OptimizationPanel({
       <hr />
       <h2>{t('study.title')} </h2>
       <p>{t('study.help')} </p>
-      <button disabled={busy || !projectName} onClick={() => void request({ kind: 'studyCandidates', candidates: [{ kind: 'current' }] })}>
-        {t('study.plan')}
-      </button>
-      <label>{t('study.id')} <input value={studyId} onChange={e => setStudyId(e.target.value)} /></label>
-      <label>{t('study.workers')} <input type="number" min={1} max={4} value={workers} onChange={e => setWorkers(Number(e.target.value))} /></label>
-      <button disabled={busy || !studyId} onClick={() => void request({ kind: 'studyRun', studyId, workers, resume: false })}>{t('study.run')} </button>
-      <button disabled={busy || !studyId} onClick={() => void request({ kind: 'studyRun', studyId, workers, resume: true })}>{t('study.resume')} </button>
-      <button disabled={busy || !studyId} onClick={() => void request({ kind: 'studyStatus', studyId })}>{t('study.status')} </button>
-      <button disabled={busy || !studyId} onClick={() => void request({ kind: 'studyAggregate', studyId })}>{t('study.aggregate')} </button>
+      <div className="query-form">
+        <button type="button" disabled={busy || !projectName} onClick={() => void request({ kind: 'studyCandidates', candidates: [{ kind: 'current' }] })}>
+          {t('study.plan')}
+        </button>
+        <label>{t('study.id')} <input value={studyId} onChange={e => setStudyId(e.target.value)} /></label>
+        <label>{t('study.workers')} <input type="number" min={1} max={4} value={workers} onChange={e => setWorkers(Number(e.target.value))} /></label>
+        <div className="query-form-actions">
+          <button type="button" className="primary" disabled={busy || !studyId} onClick={() => void request({ kind: 'studyRun', studyId, workers, resume: false })}>{t('study.run')}</button>
+          <button type="button" disabled={busy || !studyId} onClick={() => void request({ kind: 'studyRun', studyId, workers, resume: true })}>{t('study.resume')}</button>
+          <button type="button" disabled={busy || !studyId} onClick={() => void request({ kind: 'studyStatus', studyId })}>{t('study.status')}</button>
+          <button type="button" disabled={busy || !studyId} onClick={() => void request({ kind: 'studyAggregate', studyId })}>{t('study.aggregate')}</button>
+        </div>
+      </div>
       {study && (
         <JsonFold
           label={t('study.result')}

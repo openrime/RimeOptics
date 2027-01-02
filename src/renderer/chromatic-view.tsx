@@ -38,28 +38,30 @@ export function ChromaticEditor({ value, onChange }: { value: ChromaticRequest; 
         <button type="button" className="chip" onClick={() => set({ wavelengths_nm: [450, 486.13, 532, 587.56, 656.27], reference_wavelength_nm: 587.56 })}>{t('ca.presetVis5')}</button>
         <button type="button" className="chip" onClick={() => set({ wavelengths_nm: [780, 850, 940, 1064], reference_wavelength_nm: 850 })}>{t('ca.presetNir')}</button>
       </div>
-      <label>
-        {t('ca.wavelengths')}
-        <input
-          aria-label={t('ca.wavelengths')}
-          key={JSON.stringify(value.wavelengths_nm) + 'ca-wl'}
-          defaultValue={value.wavelengths_nm.join(', ')}
-          onBlur={e => {
-            const parsed = e.target.value.split(',').map(x => Number(x.trim())).filter(Number.isFinite)
-            if (parsed.length >= 2) set({ wavelengths_nm: parsed })
-          }}
-        />
-      </label>
-      <label>
-        {t('ca.reference')}
-        <input
-          aria-label={t('ca.reference')}
-          type="number"
-          step="any"
-          value={value.reference_wavelength_nm}
-          onChange={e => set({ reference_wavelength_nm: Number(e.target.value) })}
-        />
-      </label>
+      <div className="fieldset-grid">
+        <label>
+          {t('ca.wavelengths')}
+          <input
+            aria-label={t('ca.wavelengths')}
+            key={JSON.stringify(value.wavelengths_nm) + 'ca-wl'}
+            defaultValue={value.wavelengths_nm.join(', ')}
+            onBlur={e => {
+              const parsed = e.target.value.split(',').map(x => Number(x.trim())).filter(Number.isFinite)
+              if (parsed.length >= 2) set({ wavelengths_nm: parsed })
+            }}
+          />
+        </label>
+        <label>
+          {t('ca.reference')}
+          <input
+            aria-label={t('ca.reference')}
+            type="number"
+            step="any"
+            value={value.reference_wavelength_nm}
+            onChange={e => set({ reference_wavelength_nm: Number(e.target.value) })}
+          />
+        </label>
+      </div>
       <table>
         <caption>{t('sensor.fields')}</caption>
         <thead>
@@ -91,7 +93,7 @@ export function ChromaticEditor({ value, onChange }: { value: ChromaticRequest; 
         </tbody>
       </table>
       <button type="button" disabled={value.fields.length >= 16} onClick={() => set({ fields: [...value.fields, { field_id: `field-${value.fields.length + 1}`, angle_deg: 5, azimuth_deg: 0 }] })}>{t('sensor.addField')}</button>
-      <label>
+      <label className="checkbox-inline">
         <input
           type="checkbox"
           checked={value.coaxial_tolerance !== undefined}
@@ -104,10 +106,10 @@ export function ChromaticEditor({ value, onChange }: { value: ChromaticRequest; 
             }
           }}
         />
-        {' '}{t('ca.relaxCoaxial')}
+        <span>{t('ca.relaxCoaxial')}</span>
       </label>
       {value.coaxial_tolerance !== undefined && (
-        <div className="preset-bar">
+        <div className="fieldset-grid">
           <label>
             {t('ca.coaxialLateralMm')}
             <input

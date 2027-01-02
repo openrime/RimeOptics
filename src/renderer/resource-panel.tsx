@@ -849,9 +849,9 @@ export function ResourcePanel({
           </select>
         </label>
         {configurationState && <p role="status">{t(configurationState)}</p>}
-        <div className="actions" style={{ justifyContent: 'flex-start' }}>
+        <div className="actions">
           {(['zmx', 'manufacturing', 'tolerance-report'] as const).map(format => (
-            <button key={format} disabled={panelBusy || !text} onClick={() => void call({ kind: 'export', format, configuration: configuration || null })}>
+            <button key={format} type="button" disabled={panelBusy || !text} onClick={() => void call({ kind: 'export', format, configuration: configuration || null })}>
               {t(format === 'zmx' ? 'resources.exportZmx' : format === 'manufacturing' ? 'resources.exportManufacturing' : 'resources.exportToleranceReport')}
             </button>
           ))}

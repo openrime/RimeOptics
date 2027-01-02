@@ -1652,23 +1652,25 @@ export function ScienceAnalysis({
               </label>
             </>
           )}
-          <button className="primary" disabled={busy || !report || !selectionValid} onClick={() => void executeQuery()}>{t('science.run')} </button>
-          <button disabled={!current || busy} onClick={() => void pin()}>{t('science.pin')} </button>
-          {!report && hasProject && onEnsureReport && (
-            <button type="button" className="primary" disabled={busy} onClick={() => void executeQuery(kind, undefined, true)}>{t('science.autoRunCta')}</button>
-          )}
+          <div className="query-form-actions">
+            <button type="button" className="primary" disabled={busy || !report || !selectionValid} onClick={() => void executeQuery()}>{t('science.run')}</button>
+            <button type="button" disabled={!current || busy} onClick={() => void pin()}>{t('science.pin')}</button>
+            {!report && hasProject && onEnsureReport && (
+              <button type="button" className="primary" disabled={busy} onClick={() => void executeQuery(kind, undefined, true)}>{t('science.autoRunCta')}</button>
+            )}
+          </div>
           {kind === 'sensor-imaging' && (
             <details className="analysis-params-drawer" open={paramsOpen} onToggle={e => setParamsOpen((e.currentTarget as HTMLDetailsElement).open)}>
               <summary>{t('science.paramsSummarySensor', { colours: sensor.spectrum.length, fields: sensor.fields.length, freqs: sensor.frequencies_cyc_per_mm.length })}</summary>
               <SensorEditor value={sensor} onChange={setSensor} />
-              <label>{t('science.stop')} <input value={stop} onChange={e => setStop(e.target.value)} /></label>
+              <label className="params-drawer-stop">{t('science.stop')} <input value={stop} onChange={e => setStop(e.target.value)} /></label>
             </details>
           )}
           {kind === 'chromatic-aberration' && (
             <details className="analysis-params-drawer" open={paramsOpen} onToggle={e => setParamsOpen((e.currentTarget as HTMLDetailsElement).open)}>
               <summary>{t('science.paramsSummaryCa', { colours: chromatic.wavelengths_nm.length, ref: chromatic.reference_wavelength_nm, fields: chromatic.fields.length })}</summary>
               <ChromaticEditor value={chromatic} onChange={setChromatic} />
-              <label>{t('science.stop')} <input value={stop} onChange={e => setStop(e.target.value)} /></label>
+              <label className="params-drawer-stop">{t('science.stop')} <input value={stop} onChange={e => setStop(e.target.value)} /></label>
             </details>
           )}
         </div>

@@ -94,8 +94,10 @@ export function ResourcePreview({
           value={preview.notices}
         />
       )}
-      <button disabled={busy} onClick={() => onAction('saveNative')}>{t('resources.saveNative')}</button>{' '}
-      <button className="primary" disabled={busy} onClick={() => onAction('copy')}>{t('resources.copyOpen')}</button>
+      <div className="actions resource-preview-actions">
+        <button type="button" disabled={busy} onClick={() => onAction('saveNative')}>{t('resources.saveNative')}</button>
+        <button type="button" className="primary" disabled={busy} onClick={() => onAction('copy')}>{t('resources.copyOpen')}</button>
+      </div>
     </section>
   )
 }
