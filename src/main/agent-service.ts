@@ -967,6 +967,8 @@ export class AgentService {
               hints.push('Call run_simulation first on the currently open project in this session and pass its returned taskId to analyze_simulation.')
             } else if (/Select a monitor/i.test(f.errorMessage)) {
               hints.push('Pass a valid observationId in monitor (from inspect_project observations[].observationId), and for wavefront/rays pass a valid path ID from describe/simulationResult.')
+            } else if (/Invalid field|half-field angle < 90/i.test(f.errorMessage)) {
+              hints.push('Upstream os-optics sensor-imaging and chromatic-aberration strictly require half-field angle_deg in [0, 90) deg (cannot trace >= 90 deg). Evaluate wide-angle/fisheye fields up to 89.5 deg, or use imaging/ray-fans with tilted source beams for >90 deg half-field angles. Also pass sensor.bulk_loss=false when evaluating placeholder/MODEL_* glasses without measured bulk-loss tables.')
             } else if (/STOP_UNKNOWN|STOP_REQUIRED/i.test(f.errorMessage)) {
               hints.push('For sensor-imaging / chromatic-aberration: omit `stop` whenever the project already declares a single APERTURE_STOP (Engine auto-detects it). If specifying `stop`, use one exact qualified train face ID from inspect_project (`apertureStopFaceIds` / `trainFaceIds`) or the error list—COMPOUND assemblies use `<instanceId>/<memberId>-<surfaceId>` (e.g. `LENS/STOP-stop`, `LENS/L1-S1`), while standalone components use `<instanceId>/<surfaceId>`.')
             } else if (/Only existing system aperture scalar fields are editable/i.test(f.errorMessage)) {

@@ -336,6 +336,82 @@ export function normalizeAgentAnalysisRequest(
   mapKeyAlias(out, 'taskId', ['task_id'])
   mapKeyAlias(out, 'monitor', ['observation_id', 'observationId'])
   mapKeyAlias(out, 'stop', ['stop_surface_id', 'stopSurfaceId'])
+  mapKeyAlias(out, 'eflMm', ['efl_mm', 'efl', 'focal_length_mm'])
+  mapKeyAlias(out, 'throughFocus', ['through_focus'])
+  mapKeyAlias(out, 'focalField', ['focal_field'])
+  mapKeyAlias(out, 'imageSim', ['image_sim'])
+  mapKeyAlias(out, 'wavelength', ['wavelength_nm'])
+  mapKeyAlias(out, 'angle', ['angle_deg', 'field_angle_deg'])
+  mapKeyAlias(out, 'frequency', ['frequency_cyc_per_mm'])
+
+  // If the LLM passes sensor/chromatic options at top level instead of nested under sensor/chromatic, lift them cleanly.
+  if (out.kind === 'sensor-imaging') {
+    const topSensorKeys = [
+      'spectrum',
+      'wavelengths_nm',
+      'wavelengthsNm',
+      'reference_wavelength_nm',
+      'referenceWavelengthNm',
+      'fields',
+      'frequencies_cyc_per_mm',
+      'frequenciesCycPerMm',
+      'pupil_samples',
+      'pupilSamples',
+      'convergence',
+      'bulk_loss',
+      'bulkLoss',
+      'interface_loss',
+      'interfaceLoss',
+      'mtf',
+      'relative_illumination',
+      'relativeIllumination',
+      'sensor_shifts_mm',
+      'sensorShiftsMm',
+      'prescribed_focal_length_mm',
+      'prescribedFocalLengthMm',
+    ]
+    const present = topSensorKeys.filter(k => out[k] !== undefined)
+    if (present.length > 0) {
+      const targetSensor: Record<string, unknown> =
+        out.sensor && typeof out.sensor === 'object' && !Array.isArray(out.sensor)
+          ? { ...(out.sensor as Record<string, unknown>) }
+          : {}
+      for (const k of present) {
+        if (targetSensor[k] === undefined) targetSensor[k] = out[k]
+        delete out[k]
+      }
+      if (targetSensor.spectrum === undefined && typeof out.wavelength === 'number') {
+        targetSensor.spectrum = [{ wavelength_nm: out.wavelength, weight: 1 }]
+        if (targetSensor.reference_wavelength_nm === undefined) targetSensor.reference_wavelength_nm = out.wavelength
+      }
+      if (targetSensor.fields === undefined && typeof out.angle === 'number') {
+        targetSensor.fields = [{ field_id: out.angle === 0 ? 'on_axis' : 'selected', angle_deg: out.angle, azimuth_deg: 0 }]
+      }
+      out.sensor = targetSensor
+    }
+  } else if (out.kind === 'chromatic-aberration') {
+    const topChromaticKeys = [
+      'wavelengths_nm',
+      'wavelengthsNm',
+      'reference_wavelength_nm',
+      'referenceWavelengthNm',
+      'fields',
+      'coaxial_tolerance',
+      'coaxialTolerance',
+    ]
+    const present = topChromaticKeys.filter(k => out[k] !== undefined)
+    if (present.length > 0) {
+      const targetChromatic: Record<string, unknown> =
+        out.chromatic && typeof out.chromatic === 'object' && !Array.isArray(out.chromatic)
+          ? { ...(out.chromatic as Record<string, unknown>) }
+          : {}
+      for (const k of present) {
+        if (targetChromatic[k] === undefined) targetChromatic[k] = out[k]
+        delete out[k]
+      }
+      out.chromatic = targetChromatic
+    }
+  }
 
   for (const nestedKey of ['sensor', 'chromatic'] as const) {
     const nested = out[nestedKey]
@@ -420,6 +496,10 @@ export function normalizeAgentAnalysisRequest(
     mapKeyAlias(s, 'frequencies_cyc_per_mm', ['frequenciesCycPerMm', 'spatial_frequencies_cyc_per_mm', 'spatial_frequencies', 'frequencies'])
     mapKeyAlias(s, 'pupil_samples', ['pupilSamples', 'pupil_grid', 'pupilGrid', 'samples'])
     mapKeyAlias(s, 'bulk_loss', ['bulkLoss'])
+    mapKeyAlias(s, 'interface_loss', ['interfaceLoss'])
+    mapKeyAlias(s, 'relative_illumination', ['relativeIllumination'])
+    mapKeyAlias(s, 'sensor_shifts_mm', ['sensorShiftsMm'])
+    mapKeyAlias(s, 'prescribed_focal_length_mm', ['prescribedFocalLengthMm'])
 
     if (Array.isArray(s.spectrum)) {
       s.spectrum = s.spectrum.map(item => {
@@ -462,7 +542,7 @@ export function normalizeAgentAnalysisRequest(
     if (typeof s.frequencies_cyc_per_mm === 'number' && Number.isFinite(s.frequencies_cyc_per_mm)) {
       s.frequencies_cyc_per_mm = [s.frequencies_cyc_per_mm]
     } else if (s.frequencies_cyc_per_mm === undefined) {
-      s.frequencies_cyc_per_mm = [10, 20, 40, 60]
+      s.frequencies_cyc_per_mm = s.mtf === false ? [] : [10, 20, 40, 60]
     }
 
     if (typeof s.pupil_samples === 'number' && Number.isFinite(s.pupil_samples)) {
@@ -2220,13 +2300,14 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         path: { type: 'string', description: 'Optical path ID from optical_scene (required for wavefront; optional for rays and ray-fans).' },
         crossing: { type: 'integer', description: 'Optional crossing index 0..100 for rays/wavefront.' },
         wavelength: { type: 'number', description: 'Reference wavelength in nm for quick sensor-imaging or chromatic-aberration (100..20000).' },
-        angle: { type: 'number', description: 'Field angle in deg for quick sensor-imaging (0..30).' },
+        angle: { type: 'number', description: 'Half-field angle in deg for quick sensor-imaging (0..89.9; upstream sensor-imaging requires half-field angle < 90 deg).' },
         frequency: { type: 'number', description: 'Spatial frequency in cyc/mm for quick sensor-imaging (0.01..1000).' },
         samples: { type: 'integer', description: 'Pupil sample count 16..65 for quick sensor-imaging.' },
+        eflMm: { type: 'number', description: 'Optional nominal effective focal length in mm for kind="field-aberrations" (0.01..1e6).' },
         stop: { type: 'string', description: 'Optional qualified aperture stop face ID for sensor-imaging or chromatic-aberration. Omit when the project already declares a single APERTURE_STOP (Engine auto-detects it). Format: "<instanceId>/<surfaceId>" for standalone components (e.g. "L1/S1", "STOP/stop") or "<instanceId>/<memberId>-<surfaceId>" for COMPOUND assemblies (e.g. "LENS/STOP-stop", "LENS/L1-S1").' },
         sensor: {
           type: 'object',
-          description: 'Full multi-field/multi-wavelength sensor-imaging request. Exact shape: { spectrum: [{ wavelength_nm, weight }], reference_wavelength_nm, fields: [{ field_id, angle_deg, azimuth_deg }], frequencies_cyc_per_mm: number[], pupil_samples: number[], convergence?: { mtf_absolute, relative_illumination_absolute }, bulk_loss?: boolean }.',
+          description: 'Full multi-field/multi-wavelength sensor-imaging request. Half-field angle_deg MUST be in [0, 90) deg (upstream limit < 90 deg; for >90 deg fisheye angles use imaging/ray-fans or evaluate up to 89.5 deg). Set bulk_loss=false when materials lack measured bulk-loss tables (such as MODEL_* placeholder glasses). Exact shape: { spectrum: [{ wavelength_nm, weight }], reference_wavelength_nm, fields: [{ field_id, angle_deg, azimuth_deg }], frequencies_cyc_per_mm?: number[], pupil_samples: number[], convergence?: { mtf_absolute, relative_illumination_absolute }, bulk_loss?: boolean, interface_loss?: boolean, mtf?: boolean, relative_illumination?: boolean, sensor_shifts_mm?: number[], prescribed_focal_length_mm?: number }.',
           properties: {
             spectrum: {
               type: 'array',
@@ -2246,7 +2327,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
                 type: 'object',
                 properties: {
                   field_id: { type: 'string' },
-                  angle_deg: { type: 'number' },
+                  angle_deg: { type: 'number', description: 'Half-field angle in [0, 90) deg.' },
                   azimuth_deg: { type: 'number' },
                 },
                 required: ['field_id', 'angle_deg', 'azimuth_deg'],
@@ -2261,12 +2342,17 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
                 relative_illumination_absolute: { type: 'number' },
               },
             },
-            bulk_loss: { type: 'boolean' },
+            bulk_loss: { type: 'boolean', description: 'Set false for MODEL_* or placeholder glasses without measured bulk-loss curves.' },
+            interface_loss: { type: 'boolean' },
+            mtf: { type: 'boolean' },
+            relative_illumination: { type: 'boolean' },
+            sensor_shifts_mm: { type: 'array', items: { type: 'number' } },
+            prescribed_focal_length_mm: { type: 'number' },
           },
         },
         chromatic: {
           type: 'object',
-          description: 'Full chromatic-aberration request. Exact shape: { wavelengths_nm: number[] (strictly increasing), reference_wavelength_nm, fields: [{ field_id, angle_deg, azimuth_deg }], coaxial_tolerance?: { lateral_mm, tilt_rad } }.',
+          description: 'Full chromatic-aberration request (half-field angle_deg MUST be in [0, 90) deg). Exact shape: { wavelengths_nm: number[] (strictly increasing), reference_wavelength_nm, fields: [{ field_id, angle_deg, azimuth_deg }], coaxial_tolerance?: { lateral_mm, tilt_rad } }.',
           properties: {
             wavelengths_nm: { type: 'array', items: { type: 'number' } },
             reference_wavelength_nm: { type: 'number' },

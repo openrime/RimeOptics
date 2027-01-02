@@ -3954,4 +3954,64 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
     svc2.dispose()
     svc.dispose()
   })
+
+  it('supports wide-angle sensor-imaging up to <90 deg, lifts top-level sensor/efl_mm aliases, and reports explicit diagnostics for >90 deg or unknown analysis options', () => {
+    const taskId = '11111111-1111-4111-8111-111111111111'
+
+    // 1. Shorthand angle up to 89.5 deg is accepted (no longer capped at 30 deg)
+    const wideQuick = validateAnalysis(
+      normalizeAgentAnalysisRequest(
+        { taskId, kind: 'sensor-imaging', monitor: 'IMG', angle_deg: 85, wavelength_nm: 587.56 },
+        null,
+      ),
+    )
+    expect(wideQuick.angle).toBe(85)
+
+    // 2. Top-level sensor flags (bulk_loss, relative_illumination, interface_loss, mtf, fields) lift cleanly into sensor
+    const lifted = validateAnalysis(
+      normalizeAgentAnalysisRequest(
+        {
+          taskId,
+          kind: 'sensor-imaging',
+          monitor: 'IMG',
+          bulk_loss: false,
+          relative_illumination: true,
+          interface_loss: false,
+          mtf: false,
+          fields: [0, 60, 89.5],
+          wavelength: 587.56,
+        },
+        null,
+      ),
+    )
+    expect(lifted.sensor?.bulk_loss).toBe(false)
+    expect(lifted.sensor?.relative_illumination).toBe(true)
+    expect(lifted.sensor?.interface_loss).toBe(false)
+    expect(lifted.sensor?.mtf).toBe(false)
+    expect(lifted.sensor?.fields.map(f => f.angle_deg)).toEqual([0, 60, 89.5])
+
+    // 3. field-aberrations accepts snake_case efl_mm -> eflMm
+    const fa = validateAnalysis(
+      normalizeAgentAnalysisRequest({ taskId, kind: 'field-aberrations', monitor: 'IMG', efl_mm: 1.3 }, null),
+    )
+    expect(fa.eflMm).toBe(1.3)
+
+    // 4. >= 90 deg field reports actionable < 90 deg diagnostic instead of bare "Invalid field."
+    expect(() =>
+      validateAnalysis(
+        normalizeAgentAnalysisRequest(
+          { taskId, kind: 'sensor-imaging', monitor: 'IMG', fields: [0, 95], wavelength: 587.56 },
+          null,
+        ),
+      ),
+    ).toThrow(/angle_deg=95 must be in \[0, 90\) deg/i)
+
+    // 5. Unknown or unsupported options name the exact offending key and allowed keys
+    expect(() =>
+      validateAnalysis({ taskId, kind: 'field-aberrations', monitor: 'IMG', bogusKey: 1 } as any),
+    ).toThrow(/Unknown analysis option\(s\): \[bogusKey\]/i)
+    expect(() =>
+      validateAnalysis({ taskId, kind: 'field-aberrations', monitor: 'IMG', angle: 10 } as any),
+    ).toThrow(/Option\(s\) \[angle\] not supported for analysis kind 'field-aberrations'; allowed: \[.*eflMm\]/i)
+  })
 })
