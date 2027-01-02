@@ -3800,4 +3800,158 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
     expect(badKeyErr.result.message).toContain("key 'chief_ray' not found")
     expect(badKeyErr.result.message).toContain('Available keys at \'data.fields.0\': field_id, rms_um')
   })
+
+  it('never leaves the UI stuck in running/thinking state after final reply or workbench-to-project bulk session migration', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'fisheye-bulk-migrate.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+
+    // 1. Verify FileAgentSessionStore/Ledger bulk importSessionBatch migrates many entries quickly in one pass
+    const { openProjectAgentStores } = await import('./agent-store')
+    const { InMemorySessionStore, InMemoryArtifactStore, InMemoryLedger } = await import('rimeagent')
+    const memSess = new InMemorySessionStore()
+    const memArt = new InMemoryArtifactStore()
+    const memLedger = new InMemoryLedger()
+    const wbId = 'wb_bulk_test'
+    await memSess.append(wbId, { id: 'e_start', ts: 1, kind: 'run_started', runId: 'run_bulk' })
+    for (let i = 0; i < 60; i++) {
+      await memSess.append(wbId, { id: `e_u_${i}`, ts: 2 + i * 2, kind: 'user_message', content: `step ${i}` })
+      await memSess.append(wbId, { id: `e_a_${i}`, ts: 3 + i * 2, kind: 'assistant_message', content: `reply ${i}` })
+      await memLedger.append({ runId: 'run_bulk', seq: i + 1, ts: 3 + i * 2, event: { kind: 'model_call', provider: 'openai', model: 'm', requestIndex: i, usage: {} } })
+    }
+    await memSess.append(wbId, { id: 'e_end', ts: 500, kind: 'run_completed', runId: 'run_bulk', reason: 'response', iterations: 1 })
+    await memArt.put({ artifactId: 'art_bulk_1', sessionId: wbId, contentType: 'application/json', value: { ok: true } })
+
+    const projStores = await openProjectAgentStores(projPath)
+    const targetSid = projStores.getActiveSessionId()
+    const wbSnap = await memSess.load(wbId)
+    const t0 = Date.now()
+    await projStores.importSessionBatch!(targetSid, {
+      entries: wbSnap!.entries,
+      checkpoints: await memSess.listCheckpoints(wbId),
+      ledgerRecords: await memLedger.query('run_bulk'),
+      artifacts: await memArt.list(wbId),
+    })
+    const elapsedMs = Date.now() - t0
+    expect(elapsedMs).toBeLessThan(5_000)
+    const migrated = await projStores.sessionStore.load(targetSid)
+    expect(migrated?.entries.length).toBe(wbSnap!.entries.length)
+    expect((await projStores.ledger.query('run_bulk')).length).toBe(60)
+    expect((await projStores.artifactStore.get('art_bulk_1'))?.sessionId).toBe(targetSid)
+
+    // 2. Verify final text-only message_end does NOT emit a premature running snapshot with the final reply already persisted
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const emitted: any[] = []
+    const noopCipher: SecretCipher = {
+      isAvailable: async () => false,
+      encrypt: async s => s,
+      decrypt: async s => s,
+    }
+    let callNum = 0
+    const svc = new AgentService({
+      workspace: { store, engine: { doctor: async () => ({}), activeEnvironment: async () => ({ envId: 'e1', root: dir }) } } as any,
+      operations: { activeId: () => null, cancel: async () => {}, run: async (_k: string, fn: any) => fn() } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers-settled.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        callNum++
+        const enc = new TextEncoder()
+        if (callNum === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"先检查项目。","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"inspect_project","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\ndata: [DONE]\n'))
+                c.close()
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"最终设计汇报完毕，请问是否继续优化？"},"finish_reason":"stop"}]}\ndata: [DONE]\n'))
+              c.close()
+            },
+          }),
+          { status: 200 },
+        )
+      },
+      llmBackendOptions: { maxRetries: 0, retryBaseDelayMs: 1 },
+      maxMidStreamRecoveries: 0,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: p => emitted.push(p),
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'openai_compatible', baseUrl: 'https://api.example.com/v1', model: 'm', apiKey: 'sk-test' },
+    })
+    emitted.length = 0
+    const finalView = (await svc.handle({ kind: 'send', message: '完成设计并总结' })) as any
+    expect(finalView.state).toBe('settled')
+    const statePackets = emitted.filter(p => p.kind === 'state').map(p => p.view)
+    // No running state packet should contain the final text-only reply (which would trigger a phantom thinking bubble below it)
+    const phantomRunning = statePackets.find(
+      v => v.state === 'running' && v.items.some((i: any) => i.kind === 'assistant' && String(i.content).includes('最终设计汇报完毕')),
+    )
+    expect(phantomRunning).toBeUndefined()
+    // The final emitted state packet MUST be settled so the input bar unlocks immediately
+    expect(statePackets.at(-1)?.state).toBe('settled')
+
+    // 3. Clicking Stop when already idle still returns & emits a fresh non-running view so stale UIs unlock immediately,
+    // and during an active run abort() prefers synchronous operations.cancelActive().
+    let cancelActiveCalled = false
+    const svc2 = new AgentService({
+      workspace: { store, engine: { doctor: async () => ({}), activeEnvironment: async () => ({ envId: 'e1', root: dir }) } } as any,
+      operations: {
+        activeId: () => 'op-1',
+        cancel: async () => { throw new Error('should prefer cancelActive') },
+        cancelActive: async () => { cancelActiveCalled = true },
+        run: async (_k: string, fn: any) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers-settled.json'),
+      cipher: noopCipher,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: p => emitted.push(p),
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    emitted.length = 0
+    const idleAbort = (await svc2.handle({ kind: 'abort' })) as any
+    expect(idleAbort.aborted).toBe(true)
+    expect(idleAbort.view?.state).not.toBe('running')
+    expect(emitted.some(p => p.kind === 'state' && p.view?.state !== 'running')).toBe(true)
+
+    // Simulate active execution lifecycle and verify abort() invokes cancelActive synchronously
+    const fakeCtrl = new AbortController()
+    ;(svc2 as any).runLifecycleAbortController = fakeCtrl
+    svc2.abort()
+    expect(fakeCtrl.signal.aborted).toBe(true)
+    expect(cancelActiveCalled).toBe(true)
+    ;(svc2 as any).runLifecycleAbortController = null
+
+    svc2.dispose()
+    svc.dispose()
+  })
 })

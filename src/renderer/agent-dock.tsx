@@ -313,6 +313,24 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
     onLog(t('agent.settingsSaved'))
   }
 
+  async function reconcileStateAfterFailure() {
+    if (!bridge?.agent) return
+    try {
+      const stateRes = await bridge.agent({ kind: 'getState' })
+      if (stateRes.status === 'ok') {
+        setView(stateRes.value as AgentSessionView)
+        return
+      }
+    } catch {
+      // fall back to local running-state release below
+    }
+    updateLiveState(prev =>
+      prev.view && prev.view.state === 'running'
+        ? { ...prev, view: { ...prev.view, state: 'idle', activeRunId: null }, streamingText: '', streamingCalls: [] }
+        : prev,
+    )
+  }
+
   async function sendMessage(textToSend = draft) {
     const trimmed = textToSend.trim()
     if (!bridge?.agent || !trimmed || isRunning) return
@@ -330,11 +348,13 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
         setAgentError(res.message)
         setDraft(trimmed)
         onLog(res.message)
+        await reconcileStateAfterFailure()
       } else {
         setView(res.value as AgentSessionView)
       }
     } catch {
       setAgentError(t('app.operationFailed'))
+      await reconcileStateAfterFailure()
     } finally {
       setSubmitting(false)
       updateLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [] }))
@@ -355,9 +375,13 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
       if (res.status === 'error') {
         setAgentError(res.message)
         onLog(res.message)
+        await reconcileStateAfterFailure()
       } else {
         setView(res.value as AgentSessionView)
       }
+    } catch {
+      setAgentError(t('app.operationFailed'))
+      await reconcileStateAfterFailure()
     } finally {
       setSubmitting(false)
       updateLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [] }))
@@ -377,9 +401,13 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
       if (res.status === 'error') {
         setAgentError(res.message)
         onLog(res.message)
+        await reconcileStateAfterFailure()
       } else {
         setView(res.value as AgentSessionView)
       }
+    } catch {
+      setAgentError(t('app.operationFailed'))
+      await reconcileStateAfterFailure()
     } finally {
       setSubmitting(false)
       updateLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [] }))
@@ -388,7 +416,21 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
 
   async function handleStop() {
     if (!bridge?.agent) return
-    await bridge.agent({ kind: 'abort' }).catch(() => {})
+    try {
+      const res = await bridge.agent({ kind: 'abort' })
+      if (res.status === 'ok' && res.value && typeof res.value === 'object' && 'view' in (res.value as Record<string, unknown>)) {
+        const nextView = (res.value as { view?: AgentSessionView }).view
+        if (nextView) {
+          setView(nextView)
+          return
+        }
+      }
+    } catch {
+      // fall through to stale-state reconciliation if no request is in flight
+    }
+    if (!submitting) {
+      await reconcileStateAfterFailure()
+    }
   }
 
   async function handleNewChat() {

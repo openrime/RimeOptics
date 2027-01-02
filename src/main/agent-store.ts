@@ -420,6 +420,48 @@ class FileAgentSessionStore implements AgentSessionStore {
       return state.checkpoints
     })
   }
+
+  importBatch(
+    sessionId: string,
+    incomingEntries: readonly AgentSessionEntry[],
+    incomingCheckpoints: readonly AgentCheckpoint[],
+  ): Promise<void> {
+    return this.serialize(async () => {
+      assertSafeId(sessionId, 'session id')
+      const state = await this.readVerifiedState(sessionId)
+      for (const entry of incomingEntries) {
+        await state.verifier.append(sessionId, entry)
+      }
+      for (const cp of incomingCheckpoints) {
+        if (!cp || typeof cp !== 'object') throw new TypeError('Invalid agent checkpoint')
+        assertSafeId(cp.checkpointId, 'checkpoint id')
+        await state.verifier.saveCheckpoint({ ...cp, sessionId })
+      }
+      const snapshot = await state.verifier.load(sessionId)
+      const entries = snapshot?.entries ?? []
+      const checkpoints = await state.verifier.listCheckpoints(sessionId)
+      const nextSerialized = entries.map(item => serializeAgentSessionEntry(item))
+      const dir = await this.sessionDir(sessionId, true)
+      await writeSegmentedJsonArray(
+        this.projectDir,
+        dir,
+        'entries',
+        nextSerialized,
+        this.forbiddenSecret,
+        this.maxShardBytes,
+      )
+      await writeSegmentedJsonArray(
+        this.projectDir,
+        dir,
+        'checkpoints',
+        checkpoints,
+        this.forbiddenSecret,
+        this.maxShardBytes,
+      )
+      await this.onIndexUpdate(sessionId, entries)
+      this.cache.set(sessionId, { serializedEntries: nextSerialized, checkpoints, exists: true })
+    })
+  }
 }
 
 class FileAgentArtifactStore implements AgentArtifactStore {
@@ -549,6 +591,19 @@ class FileAgentLedger implements RuntimeLedger {
     })
   }
 
+  appendBatch(records: readonly LedgerRecord[]): Promise<void> {
+    if (records.length === 0) return Promise.resolve()
+    return this.serialize(async () => {
+      const state = await this.loadVerifiedLedger(true)
+      for (const rec of records) {
+        await state.ledger.append(rec)
+      }
+      const nextRecords = [...state.records, ...records]
+      await writeSegmentedJsonArray(this.projectDir, state.dir, 'ledger', nextRecords, this.forbiddenSecret, this.maxShardBytes)
+      this.cachedRecords = nextRecords
+    })
+  }
+
   hasExecuted(toolCallId: string): Promise<boolean> {
     return this.serialize(async () => {
       if (!toolCallId || typeof toolCallId !== 'string') throw new TypeError('Invalid tool call id')
@@ -601,6 +656,15 @@ export interface ManagedAgentWorkspaceStores {
   createNewSession(title?: string): Promise<string>
   selectSession(sessionId: string): Promise<string>
   knownToolCallIds(): Promise<string[]>
+  importSessionBatch?(
+    targetSessionId: string,
+    payload: {
+      entries: readonly AgentSessionEntry[]
+      checkpoints: readonly AgentCheckpoint[]
+      ledgerRecords: readonly LedgerRecord[]
+      artifacts: readonly AgentArtifact[]
+    },
+  ): Promise<void>
 }
 
 export async function openProjectAgentStores(
@@ -693,6 +757,13 @@ export async function openProjectAgentStores(
         }
       }
       return [...ids]
+    },
+    async importSessionBatch(targetSessionId, payload) {
+      for (const art of payload.artifacts) {
+        await artifactStore.put({ ...art, sessionId: targetSessionId })
+      }
+      await sessionStore.importBatch(targetSessionId, payload.entries, payload.checkpoints)
+      await ledger.appendBatch(payload.ledgerRecords)
     },
   }
 }
