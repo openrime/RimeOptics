@@ -21,7 +21,16 @@ import {
   type SecretCipher,
 } from './agent-backend'
 import { AGENT_MAX_ITERATIONS, AgentService } from './agent-service'
-import { buildMutatingToolProposal, createOpticalApprovalGate, createOpticalTools, normalizeAgentModelEdit } from './agent-tools'
+import {
+  buildMutatingToolProposal,
+  createOpticalApprovalGate,
+  createOpticalTools,
+  extractQualifiedTrainFaces,
+  normalizeAgentAnalysisRequest,
+  normalizeAgentModelEdit,
+  resolveStopSurfaceId,
+} from './agent-tools'
+import { validateAnalysis } from './science'
 import { planModelEdit } from './model-editor'
 import { Engine, activeProcessCount, execute, terminateActiveProcesses, type ProcessControlOps } from './engine'
 import { OperationHistory } from './operation-history'
@@ -1950,5 +1959,416 @@ describe('ERR_CONNECTION_CLOSED resilience, Node OpenSSL proxy fallback, 999 ite
     expect(view.items.some((i: any) => i.kind === 'assistant' && i.content.includes('Complete recovered answer.'))).toBe(true)
     expect(view.items.some((i: any) => i.kind === 'assistant' && i.content.includes('Half-finished response...'))).toBe(false)
     svc.dispose()
+  })
+
+  it('auto-recovers after the Agent commits a mutating project edit and then hits mid-stream ERR_CONNECTION_CLOSED, while still blocking recovery on true out-of-band external edits', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'post-write-recovery.json')
+    const initialDoc = {
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      components: [
+        { instance_id: 'L1', optical_model_id: 'M1', nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] } },
+      ],
+      optical_models: [
+        {
+          model_id: 'M1',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [{ surface_id: 'S1', vertex_z_mm: '0', radius_mm: '25', clear_radius_mm: '5' }],
+            media: [],
+          },
+        },
+      ],
+      observations: [],
+    }
+    await writeFile(projPath, JSON.stringify(initialDoc, null, 2), 'utf8')
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    const encoder = new TextEncoder()
+    let turn = 0
+    let editModelCalls = 0
+    const progressMessages: string[] = []
+    let injectOutOfBandEditOnNextFailure = false
+
+    const svc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-write-rec' }) },
+        history: async () => [],
+        async editModel(edit: any) {
+          editModelCalls++
+          const doc = JSON.parse(store.snapshot().text)
+          const model = doc.optical_models.find((m: any) => m.model_id === edit.modelId)
+          const surf = model.model.surfaces.find((s: any) => s.surface_id === edit.surfaceId)
+          surf[edit.field] = edit.value
+          return store.replaceFromEngine(JSON.stringify(doc, null, 2))
+        },
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        turn++
+        // Scenario 1: Turn 1 commits edit_optical_model (mutating project SHA-256!), Turn 2 streams partial text then drops with ERR_CONNECTION_CLOSED, Turn 3 finishes via auto-recovery!
+        if (turn === 1) {
+          const args = JSON.stringify({
+            edit: { kind: 'surface', instanceId: 'L1', modelId: 'M1', surfaceId: 'S1', field: 'radius_mm', value: '32.5', scope: 'all' },
+          })
+          const s = new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_write_1', type: 'function', function: { name: 'edit_optical_model', arguments: args } }] }, finish_reason: 'tool_calls' }] })}\n`))
+              c.enqueue(encoder.encode('data: [DONE]\n'))
+              c.close()
+            },
+          })
+          return new Response(s, { status: 200 })
+        }
+        if (turn === 2) {
+          let pulls = 0
+          const droppedAfterWrite = new ReadableStream<Uint8Array>({
+            pull(c) {
+              pulls++
+              if (pulls === 1) {
+                c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"已将 S1 曲率半径修改为 32.5 mm，接下来分析..."}}]}\n'))
+                return
+              }
+              c.error(new Error('net::ERR_CONNECTION_CLOSED'))
+            },
+          })
+          return new Response(droppedAfterWrite, { status: 200 })
+        }
+        if (turn === 3) {
+          const recovered = new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"自动续接完成：S1 曲率半径已保持为 32.5 mm。"},"finish_reason":"stop"}]}\n'))
+              c.enqueue(encoder.encode('data: [DONE]\n'))
+              c.close()
+            },
+          })
+          return new Response(recovered, { status: 200 })
+        }
+
+        // Scenario 2: Out-of-band external modification happens right before stream drops -> MUST NOT auto-recover!
+        let pulls = 0
+        const droppedWithExternalTamper = new ReadableStream<Uint8Array>({
+          async pull(c) {
+            pulls++
+            if (pulls === 1) {
+              c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"正在分析当前参数..."}}]}\n'))
+              if (injectOutOfBandEditOnNextFailure) {
+                injectOutOfBandEditOnNextFailure = false
+                const doc = JSON.parse(store.snapshot().text)
+                doc.optical_models[0].model.surfaces[0].radius_mm = '99.9'
+                await store.replaceFromEngine(JSON.stringify(doc, null, 2))
+              }
+              return
+            }
+            c.error(new Error('net::ERR_CONNECTION_CLOSED'))
+          },
+        })
+        return new Response(droppedWithExternalTamper, { status: 200 })
+      },
+      llmBackendOptions: { maxRetries: 0, retryBaseDelayMs: 1 },
+      maxMidStreamRecoveries: 2,
+      midStreamRecoveryDelayMs: 5,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: text => progressMessages.push(text),
+    })
+
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    // 1. Agent's own edit_optical_model changed project bytes from 25 -> 32.5, then stream dropped -> MUST auto-recover!
+    const recoveredView = (await svc.handle({ kind: 'send', message: '把 S1 曲率半径改为 32.5 mm 并总结' })) as any
+    expect(editModelCalls).toBe(1)
+    expect(turn).toBe(3)
+    expect(JSON.parse(store.snapshot().text).optical_models[0].model.surfaces[0].radius_mm).toBe('32.5')
+    expect(recoveredView.state).toBe('settled')
+    expect(recoveredView.items.some((i: any) => i.kind === 'assistant' && i.content.includes('自动续接完成：S1 曲率半径已保持为 32.5 mm'))).toBe(true)
+    expect(progressMessages.some(m => m.includes('自动恢复'))).toBe(true)
+
+    // 2. True out-of-band external edit (32.5 -> 99.9) during stream failure -> staleBindingConflict blocks auto-recovery!
+    injectOutOfBandEditOnNextFailure = true
+    const blockedView = (await svc.handle({ kind: 'send', message: '再分析一次' })) as any
+    expect(turn).toBe(4) // did NOT auto-retry turn 5!
+    expect(blockedView.staleBindingConflict).toBe(true)
+    expect(blockedView.resumableRunId).toBeNull()
+    expect(JSON.parse(store.snapshot().text).optical_models[0].model.surfaces[0].radius_mm).toBe('99.9')
+    svc.dispose()
+  })
+
+  it('handles 204 No Content in nodeOpenSSLFetch without throwing uncaught exceptions and enters the backend no-body retry path cleanly', async () => {
+    let requestCount = 0
+    const server = http.createServer((_req, res) => {
+      requestCount++
+      if (requestCount === 1) {
+        res.writeHead(204)
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"content":"Recovered after 204!"},"finish_reason":"stop"}]}\n')
+      res.end('data: [DONE]\n')
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address() as { port: number }
+    try {
+      const retryReasons: string[] = []
+      const resilientFetch = createResilientElectronFetch({
+        primaryFetch: async () => {
+          throw new TypeError('net::ERR_CONNECTION_CLOSED')
+        },
+        resolveProxy: async () => 'DIRECT',
+        originCacheTtlMs: 60_000,
+      })
+      const backend = new RimeOpticsLLMBackend(resilientFetch, {
+        maxRetries: 2,
+        retryBaseDelayMs: 5,
+        onRetry: ev => retryReasons.push(ev.reason),
+      })
+      const cfg = backend.bindKind({
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        apiKey: '',
+        model: 'qwen2.5:14b',
+        provider: 'openai',
+        directMode: true,
+      }, 'openai_compatible')
+
+      const chunks = []
+      for await (const chunk of backend.streamChat(cfg, [{ role: 'user', content: 'ping' }])) {
+        chunks.push(chunk)
+      }
+      expect(requestCount).toBe(2)
+      expect(retryReasons).toContain('No response body')
+      expect(chunks.some(c => c.type === 'content_delta' && c.delta === 'Recovered after 204!')).toBe(true)
+      expect(chunks.at(-1)?.type).toBe('done')
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('exposes qualified compound stop/train face IDs in inspect tools and normalizes unambiguous stop_surface_id aliases in analyze_simulation without guessing ambiguous stops', async () => {
+    const compoundDoc = {
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      components: [
+        {
+          instance_id: 'LENS',
+          optical_model_id: 'LENS',
+          nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] },
+        },
+      ],
+      optical_models: [
+        {
+          model_id: 'LENS',
+          model: {
+            model_kind: 'COMPOUND',
+            members: [
+              { member_id: 'L1', model_id: 'LENS-L1', pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] } },
+              { member_id: 'STOP', model_id: 'LENS-STOP', pose: { position_mm: [0, 0, 12], quaternion_wxyz: [1, 0, 0, 0] } },
+              { member_id: 'L2', model_id: 'LENS-L2', pose: { position_mm: [0, 0, 18], quaternion_wxyz: [1, 0, 0, 0] } },
+            ],
+          },
+        },
+        {
+          model_id: 'LENS-L1',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', vertex_z_mm: '0', radius_mm: '20', clear_radius_mm: '6' },
+              { surface_id: 'S2', vertex_z_mm: '3', radius_mm: '-25', clear_radius_mm: '6' },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+        {
+          model_id: 'LENS-STOP',
+          model: {
+            model_kind: 'APERTURE_STOP',
+            opening_radius_mm: '4.5',
+            edge_radius_mm: '6.0',
+            plane_z_mm: '0',
+          },
+        },
+        {
+          model_id: 'LENS-L2',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', vertex_z_mm: '0', radius_mm: '30', clear_radius_mm: '6' },
+              { surface_id: 'S2', vertex_z_mm: '2.5', radius_mm: '-30', clear_radius_mm: '6' },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+      ],
+      model_materials: [{ material_id: 'N-BK7' }],
+      observations: [
+        { observation_id: 'sensor', pose: { position_mm: [0, 0, 45], quaternion_wxyz: [1, 0, 0, 0] }, aperture: { shape: 'rectangle', half_width_mm: 6, half_height_mm: 4.5 } },
+      ],
+    }
+
+    // 1. Face extraction matches exact os-optics train naming: LENS/L1-S1, LENS/STOP-stop, etc.
+    const faces = extractQualifiedTrainFaces(compoundDoc)
+    expect(faces.map(f => f.faceId)).toEqual([
+      'LENS/L1-S1',
+      'LENS/L1-S2',
+      'LENS/STOP-stop',
+      'LENS/L2-S1',
+      'LENS/L2-S2',
+    ])
+    expect(faces.filter(f => f.isApertureStop).map(f => f.faceId)).toEqual(['LENS/STOP-stop'])
+
+    // 2. Unambiguous stop & surface aliases normalize cleanly to exact canonical train face IDs
+    for (const alias of [
+      'LENS/STOP-stop',
+      'LENS/STOP',
+      'LENS/STOP/stop',
+      'LENS-STOP/stop',
+      'LENS-STOP',
+      'STOP/stop',
+      'STOP',
+      'STOP-stop',
+      'LENS/STOP-STOP',
+      'stop',
+    ]) {
+      expect(resolveStopSurfaceId(alias, compoundDoc)).toBe('LENS/STOP-stop')
+    }
+    expect(resolveStopSurfaceId('LENS/L1/S1', compoundDoc)).toBe('LENS/L1-S1')
+    expect(resolveStopSurfaceId('LENS-L1/S1', compoundDoc)).toBe('LENS/L1-S1')
+    expect(resolveStopSurfaceId('L1/S1', compoundDoc)).toBe('LENS/L1-S1')
+
+    // 3. Non-stop multi-surface member or unknown face is NEVER guessed (passes through for Engine STOP_UNKNOWN)
+    expect(resolveStopSurfaceId('LENS/L1', compoundDoc)).toBe('LENS/L1')
+    expect(resolveStopSurfaceId('LENS/UNKNOWN', compoundDoc)).toBe('LENS/UNKNOWN')
+
+    // 4. Ambiguous stop across two components is NEVER guessed
+    const dualStopDoc = {
+      ...compoundDoc,
+      components: [
+        { instance_id: 'LENS_A', optical_model_id: 'LENS', nominal_pose: { position_mm: [0, 0, 0], quaternion_wxyz: [1, 0, 0, 0] } },
+        { instance_id: 'LENS_B', optical_model_id: 'LENS', nominal_pose: { position_mm: [0, 0, 30], quaternion_wxyz: [1, 0, 0, 0] } },
+      ],
+    }
+    expect(resolveStopSurfaceId('STOP', dualStopDoc)).toBe('STOP')
+    expect(resolveStopSurfaceId('stop', dualStopDoc)).toBe('stop')
+    expect(resolveStopSurfaceId('LENS_B/STOP', dualStopDoc)).toBe('LENS_B/STOP-stop')
+
+    // 5. normalizeAgentAnalysisRequest lifts stop_surface_id / observation_id from top-level and nested sensor/chromatic
+    const taskId = '11111111-1111-4111-8111-111111111111'
+    const normalizedSensor = normalizeAgentAnalysisRequest(
+      {
+        task_id: taskId,
+        kind: 'sensor-imaging',
+        sensor: {
+          observation_id: 'sensor',
+          stop_surface_id: 'LENS-STOP/stop',
+          spectrum: [{ wavelength_nm: 587.56, weight: 1 }],
+          reference_wavelength_nm: 587.56,
+          fields: [{ field_id: 'axis', angle_deg: 0, azimuth_deg: 0 }],
+          frequencies_cyc_per_mm: [20],
+          pupil_samples: [17],
+        },
+      },
+      compoundDoc,
+    )
+    expect(validateAnalysis(normalizedSensor)).toMatchObject({
+      taskId,
+      kind: 'sensor-imaging',
+      monitor: 'sensor',
+      stop: 'LENS/STOP-stop',
+    })
+    expect((normalizedSensor.sensor as Record<string, unknown>).stop_surface_id).toBeUndefined()
+    expect((normalizedSensor.sensor as Record<string, unknown>).observation_id).toBeUndefined()
+
+    // 6. End-to-end tool wiring: inspect_project, inspect_optical_model, and analyze_simulation
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'compound-stop.json')
+    await writeFile(projPath, JSON.stringify(compoundDoc, null, 2), 'utf8')
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const receivedAnalyzeRequests: unknown[] = []
+    const tools = createOpticalTools({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-stop' }) },
+        analyze: async (req: unknown) => {
+          receivedAnalyzeRequests.push(req)
+          return {
+            analysisId: '22222222-2222-4222-8222-222222222222',
+            taskId,
+            inputSha256: 'a'.repeat(64),
+            data: { positions: [] },
+            error: null,
+          }
+        },
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      getBinding: () => ({ scopeId: 'scope-stop', version: 'v1' }),
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    })
+
+    const inspectProject = tools.find(t => t.name === 'inspect_project')!
+    const projRes = await inspectProject.execute({})
+    expect(projRes.result.success).toBe(true)
+    expect((projRes.result.data as any)?.apertureStopFaceIds).toEqual(['LENS/STOP-stop'])
+    expect((projRes.result.data as any)?.trainFaceIds).toEqual([
+      'LENS/L1-S1',
+      'LENS/L1-S2',
+      'LENS/STOP-stop',
+      'LENS/L2-S1',
+      'LENS/L2-S2',
+    ])
+
+    const inspectModel = tools.find(t => t.name === 'inspect_optical_model')!
+    const stopModelRes = await inspectModel.execute({ modelId: 'LENS-STOP' })
+    expect(stopModelRes.result.success).toBe(true)
+    expect((stopModelRes.result.data as any)?.qualifiedFaceIds).toEqual(['LENS/STOP-stop'])
+    expect((stopModelRes.result.data as any)?.models?.[0]?.apertureStop).toEqual({
+      surface_id: 'stop',
+      opening_radius_mm: '4.5',
+      edge_radius_mm: '6.0',
+      plane_z_mm: '0',
+    })
+
+    const analyzeTool = tools.find(t => t.name === 'analyze_simulation')!
+    const analyzeRes = await analyzeTool.execute({
+      taskId,
+      kind: 'sensor-imaging',
+      monitor: 'sensor',
+      stop: 'LENS/STOP',
+    })
+    expect(analyzeRes.result.success).toBe(true)
+    expect(receivedAnalyzeRequests).toHaveLength(1)
+    expect(receivedAnalyzeRequests[0]).toMatchObject({
+      taskId,
+      kind: 'sensor-imaging',
+      monitor: 'sensor',
+      stop: 'LENS/STOP-stop',
+    })
   })
 })

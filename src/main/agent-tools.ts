@@ -124,6 +124,184 @@ function summarizeModelUsages(doc: any): Record<string, string[]> {
   return usages
 }
 
+export interface QualifiedTrainFace {
+  faceId: string
+  instanceId: string
+  memberId?: string
+  modelId: string
+  surfaceId: string
+  isApertureStop: boolean
+}
+
+export function extractQualifiedTrainFaces(doc: any): QualifiedTrainFace[] {
+  if (!doc || typeof doc !== 'object') return []
+  const models = Array.isArray(doc.optical_models) ? doc.optical_models : []
+  const modelById = new Map<string, any>()
+  for (const m of models) {
+    if (typeof m?.model_id === 'string') modelById.set(m.model_id, m)
+  }
+  const faces: QualifiedTrainFace[] = []
+  for (const comp of Array.isArray(doc.components) ? doc.components : []) {
+    const instanceId = typeof comp?.instance_id === 'string' ? comp.instance_id : ''
+    const rootModelId = typeof comp?.optical_model_id === 'string' ? comp.optical_model_id : ''
+    if (!instanceId || !rootModelId) continue
+    const rootEntry = modelById.get(rootModelId)
+    const rootKind = rootEntry?.model?.model_kind
+    if (rootKind === 'SURFACE_SEQUENCE') {
+      for (const s of Array.isArray(rootEntry.model.surfaces) ? rootEntry.model.surfaces : []) {
+        if (typeof s?.surface_id === 'string' && s.surface_id) {
+          faces.push({
+            faceId: `${instanceId}/${s.surface_id}`,
+            instanceId,
+            modelId: rootModelId,
+            surfaceId: s.surface_id,
+            isApertureStop: false,
+          })
+        }
+      }
+    } else if (rootKind === 'APERTURE_STOP') {
+      faces.push({
+        faceId: `${instanceId}/stop`,
+        instanceId,
+        modelId: rootModelId,
+        surfaceId: 'stop',
+        isApertureStop: true,
+      })
+    } else if (rootKind === 'COMPOUND') {
+      for (const mem of Array.isArray(rootEntry.model.members) ? rootEntry.model.members : []) {
+        if (mem?.array) continue
+        const memberId = typeof mem?.member_id === 'string' ? mem.member_id : ''
+        const childModelId = typeof mem?.model_id === 'string' ? mem.model_id : ''
+        if (!memberId || !childModelId) continue
+        const childEntry = modelById.get(childModelId)
+        const childKind = childEntry?.model?.model_kind
+        if (childKind === 'SURFACE_SEQUENCE') {
+          for (const s of Array.isArray(childEntry.model.surfaces) ? childEntry.model.surfaces : []) {
+            if (typeof s?.surface_id === 'string' && s.surface_id) {
+              faces.push({
+                faceId: `${instanceId}/${memberId}-${s.surface_id}`,
+                instanceId,
+                memberId,
+                modelId: childModelId,
+                surfaceId: s.surface_id,
+                isApertureStop: false,
+              })
+            }
+          }
+        } else if (childKind === 'APERTURE_STOP') {
+          faces.push({
+            faceId: `${instanceId}/${memberId}-stop`,
+            instanceId,
+            memberId,
+            modelId: childModelId,
+            surfaceId: 'stop',
+            isApertureStop: true,
+          })
+        }
+      }
+    }
+  }
+  return faces
+}
+
+export function resolveStopSurfaceId(rawStop: string, doc: any): string {
+  const trimmed = rawStop.trim()
+  if (!trimmed || !doc || typeof doc !== 'object') return trimmed
+  const faces = extractQualifiedTrainFaces(doc)
+  if (faces.length === 0) return trimmed
+
+  // 1. Exact canonical match
+  if (faces.some(f => f.faceId === trimmed)) return trimmed
+
+  // 2. Unique case-insensitive canonical match
+  const lower = trimmed.toLowerCase()
+  const ciExact = faces.filter(f => f.faceId.toLowerCase() === lower)
+  if (ciExact.length === 1) return ciExact[0]!.faceId
+
+  // 3. Unique unambiguous alias match (never guess when multiple faces match or none match)
+  const apertureStops = faces.filter(f => f.isApertureStop)
+  const matchedFaceIds = new Set<string>()
+  for (const f of faces) {
+    const aliases = new Set<string>()
+    if (f.memberId) {
+      aliases.add(`${f.instanceId}/${f.memberId}/${f.surfaceId}`.toLowerCase())
+      aliases.add(`${f.modelId}/${f.surfaceId}`.toLowerCase())
+      aliases.add(`${f.memberId}/${f.surfaceId}`.toLowerCase())
+      aliases.add(`${f.memberId}-${f.surfaceId}`.toLowerCase())
+      aliases.add(`${f.instanceId}-${f.memberId}-${f.surfaceId}`.toLowerCase())
+      aliases.add(`${f.instanceId}/${f.modelId}-${f.surfaceId}`.toLowerCase())
+      if (f.isApertureStop) {
+        aliases.add(`${f.instanceId}/${f.memberId}`.toLowerCase())
+        aliases.add(`${f.instanceId}-${f.memberId}`.toLowerCase())
+        aliases.add(f.modelId.toLowerCase())
+        aliases.add(f.memberId.toLowerCase())
+        if (apertureStops.length === 1) aliases.add('stop')
+      }
+    } else {
+      aliases.add(`${f.modelId}/${f.surfaceId}`.toLowerCase())
+      aliases.add(`${f.instanceId}-${f.surfaceId}`.toLowerCase())
+      if (f.isApertureStop) {
+        aliases.add(f.instanceId.toLowerCase())
+        aliases.add(f.modelId.toLowerCase())
+        if (apertureStops.length === 1) aliases.add('stop')
+      }
+    }
+    if (aliases.has(lower)) {
+      matchedFaceIds.add(f.faceId)
+    }
+  }
+  if (matchedFaceIds.size === 1) {
+    return [...matchedFaceIds][0]!
+  }
+  return trimmed
+}
+
+export function normalizeAgentAnalysisRequest(
+  rawArgs: Record<string, unknown> | null | undefined,
+  doc: any,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return out
+  for (const [k, v] of Object.entries(rawArgs)) {
+    if (v !== undefined && v !== null && v !== '') out[k] = v
+  }
+  mapKeyAlias(out, 'taskId', ['task_id'])
+  mapKeyAlias(out, 'monitor', ['observation_id', 'observationId'])
+  mapKeyAlias(out, 'stop', ['stop_surface_id', 'stopSurfaceId'])
+
+  for (const nestedKey of ['sensor', 'chromatic'] as const) {
+    const nested = out[nestedKey]
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const clone: Record<string, unknown> = { ...(nested as Record<string, unknown>) }
+      for (const stopKey of ['stop_surface_id', 'stopSurfaceId', 'stop'] as const) {
+        if (clone[stopKey] !== undefined) {
+          if (out.stop === undefined && typeof clone[stopKey] === 'string' && (clone[stopKey] as string).trim()) {
+            out.stop = (clone[stopKey] as string).trim()
+          }
+          delete clone[stopKey]
+        }
+      }
+      for (const obsKey of ['observation_id', 'observationId'] as const) {
+        if (clone[obsKey] !== undefined) {
+          if (out.monitor === undefined && typeof clone[obsKey] === 'string' && (clone[obsKey] as string).trim()) {
+            out.monitor = (clone[obsKey] as string).trim()
+          }
+          delete clone[obsKey]
+        }
+      }
+      out[nestedKey] = clone
+    }
+  }
+
+  if (typeof out.stop === 'string') {
+    const resolved = resolveStopSurfaceId(out.stop, doc)
+    if (resolved) out.stop = resolved
+    else delete out.stop
+  }
+
+  return out
+}
+
 const SCOPELESS_MODEL_EDIT_KINDS = new Set([
   'componentPose',
   'source',
@@ -1330,12 +1508,17 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         : []
 
       const sysAperture = doc.system_aperture ?? doc.aperture ?? null
+      const trainFaces = extractQualifiedTrainFaces(doc)
+      const apertureStopFaceIds = trainFaces.filter(f => f.isApertureStop).map(f => f.faceId)
+      const trainFaceIds = trainFaces.map(f => f.faceId).slice(0, 64)
       return okResult(`Inspected active project ${snap.name} (${components.length} components, ${models.length} optical models).`, {
         open: true,
         name: snap.name,
         schemaVersion: doc.project_schema_version ?? doc.schema_version ?? '2.0',
         systemAperture: sysAperture,
         aperture: sysAperture,
+        apertureStopFaceIds,
+        trainFaceIds,
         components,
         opticalModels: models,
         observations,
@@ -1371,17 +1554,34 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       const usages = summarizeModelUsages(doc)
       const details = ids.map(id => {
         const entry = doc.optical_models?.find((m: any) => m.model_id === id)
+        const modelKind = entry?.model?.model_kind ?? 'unknown'
         return {
           modelId: id,
-          modelKind: entry?.model?.model_kind ?? 'unknown',
+          modelKind,
           usedByComponents: usages[id] ?? [],
           surfaces: entry?.model?.surfaces ?? null,
+          ...(modelKind === 'APERTURE_STOP'
+            ? {
+                apertureStop: {
+                  surface_id: 'stop',
+                  opening_radius_mm: entry?.model?.opening_radius_mm ?? null,
+                  edge_radius_mm: entry?.model?.edge_radius_mm ?? null,
+                  plane_z_mm: entry?.model?.plane_z_mm ?? null,
+                },
+              }
+            : {}),
           media: entry?.model?.media ?? null,
           members: entry?.model?.members ?? null,
         }
       })
+      const idSet = new Set(ids)
+      const requestedInstanceId = typeof args.instanceId === 'string' && args.instanceId.trim() ? args.instanceId.trim() : null
+      const qualifiedFaceIds = extractQualifiedTrainFaces(doc)
+        .filter(f => idSet.has(f.modelId) && (!requestedInstanceId || f.instanceId === requestedInstanceId))
+        .map(f => f.faceId)
       return okResult(`Read ${details.length} reachable optical model definition(s) starting from ${targetModelId}.`, {
         rootModelId: targetModelId,
+        qualifiedFaceIds,
         models: details,
         modelMaterials: doc.model_materials ?? null,
       })
@@ -1739,7 +1939,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         angle: { type: 'number', description: 'Field angle in deg for quick sensor-imaging (0..30).' },
         frequency: { type: 'number', description: 'Spatial frequency in cyc/mm for quick sensor-imaging (0.01..1000).' },
         samples: { type: 'integer', description: 'Pupil sample count 16..65 for quick sensor-imaging.' },
-        stop: { type: 'string', description: 'Optional qualified aperture stop surface ID (component/surface) for sensor-imaging or chromatic-aberration.' },
+        stop: { type: 'string', description: 'Optional qualified aperture stop face ID for sensor-imaging or chromatic-aberration. Omit when the project already declares a single APERTURE_STOP (Engine auto-detects it). Format: "<instanceId>/<surfaceId>" for standalone components (e.g. "L1/S1", "STOP/stop") or "<instanceId>/<memberId>-<surfaceId>" for COMPOUND assemblies (e.g. "LENS/STOP-stop", "LENS/L1-S1").' },
         sensor: {
           type: 'object',
           description: 'Full multi-field/multi-wavelength sensor-imaging request: { spectrum, reference_wavelength_nm, fields, frequencies_cyc_per_mm, pupil_samples, convergence? }.',
@@ -1768,10 +1968,9 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
       const before = host.getBinding()
       if (!store.loaded) return failResult('Open and run a project before requesting analysis.')
       try {
-        const cleanArgs: Record<string, unknown> = {}
-        for (const [k, v] of Object.entries(args)) {
-          if (v !== undefined && v !== null && v !== '') cleanArgs[k] = v
-        }
+        let doc: any = null
+        try { doc = JSON.parse(store.snapshot().text) } catch { doc = null }
+        const cleanArgs = normalizeAgentAnalysisRequest(args, doc)
         const validated = validateAnalysis(cleanArgs)
         const answer = await host.operations.run('analyze', () => host.workspace.analyze(validated, text => host.onProgress(text)))
         if (answer.error) {
