@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useI18n } from './i18n'
 import {
+  formatScaleBarLabel,
   layoutCalloutPositions,
   pickScaleBarForPixelsPerMm,
   type MultiConfigLayoutStack,
@@ -26,6 +27,7 @@ export function PrototypeSectionCanvas({
   zoom = 1,
   pan = [0, 0],
   onPanChange,
+  onWheelZoom,
   showDimensions = true,
   showCallouts = true,
   showRays = true,
@@ -37,6 +39,7 @@ export function PrototypeSectionCanvas({
   zoom?: number
   pan?: [number, number]
   onPanChange?: (updater: (prev: [number, number]) => [number, number]) => void
+  onWheelZoom?: (factor: number, viewBoxAnchor: [number, number], viewBoxSize: [number, number]) => void
   showDimensions?: boolean
   showCallouts?: boolean
   showRays?: boolean
@@ -73,6 +76,9 @@ export function PrototypeSectionCanvas({
   const { scaleMm: liveScaleMm, barPx: liveScalePx } = pickScaleBarForPixelsPerMm(scale * zoom)
   const yDimBase = H - (compact ? 32 : 42)
   const PROTOTYPE_DRAG_THRESHOLD_PX = 3
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const wheelCbRef = useRef(onWheelZoom)
+  wheelCbRef.current = onWheelZoom
   const dragRef = useRef<{
     pointerId: number
     startX: number
@@ -83,6 +89,28 @@ export function PrototypeSectionCanvas({
   } | null>(null)
   const suppressClickRef = useRef(false)
   const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    const svg = svgRef.current
+    if (!svg || !wheelCbRef.current) return
+    const onWheel = (ev: WheelEvent) => {
+      const cb = wheelCbRef.current
+      if (!cb) return
+      ev.preventDefault()
+      const rect = svg.getBoundingClientRect()
+      const cw = rect.width > 0 ? rect.width : W
+      const ch = rect.height > 0 ? rect.height : H
+      const anchorX = ((ev.clientX - rect.left) / cw) * W
+      const anchorY = ((ev.clientY - rect.top) / ch) * H
+      const step = ev.deltaMode === 1 ? ev.deltaY * 24 : ev.deltaMode === 2 ? ev.deltaY * 240 : ev.deltaY
+      const clampedStep = Math.max(-240, Math.min(240, step))
+      const factor = Math.exp(-clampedStep * 0.0025)
+      if (!Number.isFinite(factor) || Math.abs(factor - 1) <= 1e-6) return
+      cb(factor, [anchorX, anchorY], [W, H])
+    }
+    svg.addEventListener('wheel', onWheel, { passive: false })
+    return () => svg.removeEventListener('wheel', onWheel)
+  }, [W, H, Boolean(onWheelZoom)])
 
   const clearSuppressTimer = () => {
     if (suppressTimerRef.current !== null) {
@@ -119,6 +147,7 @@ export function PrototypeSectionCanvas({
   return (
     <div className={`prototype-layout-wrap${compact ? ' prototype-compact' : ''}`}>
       <svg
+        ref={svgRef}
         className="optics-svg prototype-layout-svg"
         viewBox={`0 0 ${W} ${H}`}
         aria-label={t('layout.modePrototype')}
@@ -383,7 +412,7 @@ export function PrototypeSectionCanvas({
           <line x1={W - 24 - liveScalePx} y1={H - 16} x2={W - 24 - liveScalePx} y2={H - 8} className="prototype-scalebar" />
           <line x1={W - 24} y1={H - 16} x2={W - 24} y2={H - 8} className="prototype-scalebar" />
           <text x={W - 24 - liveScalePx / 2} y={H - 17} textAnchor="middle" className="prototype-hud-text">
-            {`${liveScaleMm} mm`}
+            {formatScaleBarLabel(liveScaleMm)}
           </text>
           <text x={14} y={H - 10} className="prototype-hud-muted">
             {`${model.primaryWavelengthNm} nm · ${t('layout.equalScaleBadge')}`}

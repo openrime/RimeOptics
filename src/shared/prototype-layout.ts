@@ -498,6 +498,86 @@ export function pickScaleBarForPixelsPerMm(
   return { scaleMm: best, barPx: best * pxPerMm }
 }
 
+export function formatScaleBarLabel(scaleMm: number): string {
+  if (!Number.isFinite(scaleMm) || scaleMm <= 0) return '1 mm'
+  if (scaleMm < 1) {
+    const um = Number((scaleMm * 1000).toPrecision(4))
+    return `${um} µm`
+  }
+  if (scaleMm >= 1e6) {
+    const km = Number((scaleMm / 1e6).toPrecision(4))
+    return `${km} km`
+  }
+  if (scaleMm >= 1e4) {
+    const m = Number((scaleMm / 1e3).toPrecision(4))
+    return `${m} m`
+  }
+  return `${Number(scaleMm.toPrecision(4))} mm`
+}
+
+function clipSegmentToBox2D(
+  p0: [number, number],
+  p1: [number, number],
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number,
+): [[number, number], [number, number]] | null {
+  const dx = p1[0] - p0[0]
+  const dy = p1[1] - p0[1]
+  let t0 = 0
+  let t1 = 1
+  const checks: [number, number][] = [
+    [-dx, p0[0] - xMin],
+    [dx, xMax - p0[0]],
+    [-dy, p0[1] - yMin],
+    [dy, yMax - p0[1]],
+  ]
+  for (const [p, q] of checks) {
+    if (Math.abs(p) < 1e-12) {
+      if (q < 0) return null
+    } else {
+      const r = q / p
+      if (p < 0) {
+        if (r > t1) return null
+        if (r > t0) t0 = r
+      } else {
+        if (r < t0) return null
+        if (r < t1) t1 = r
+      }
+    }
+  }
+  if (t0 > t1) return null
+  return [
+    [p0[0] + t0 * dx, p0[1] + t0 * dy],
+    [p0[0] + t1 * dx, p0[1] + t1 * dy],
+  ]
+}
+
+function clipPolylineToBox2D(
+  pts: readonly [number, number][],
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number,
+): [number, number][] {
+  if (pts.length < 2) return []
+  const out: [number, number][] = []
+  for (let i = 0; i < pts.length - 1; i++) {
+    const seg = clipSegmentToBox2D(pts[i]!, pts[i + 1]!, xMin, xMax, yMin, yMax)
+    if (!seg) continue
+    const [a, b] = seg
+    const last = out.at(-1)
+    if (!last || Math.hypot(last[0] - a[0], last[1] - a[1]) > 1e-6) {
+      out.push(a)
+    }
+    if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-6) {
+      out.push(b)
+    }
+  }
+  return out
+}
+
 function pickNiceScaleBarMm(spanMm: number): number {
   const approxPxPerMm = 760 / Math.max(1e-6, spanMm)
   return pickScaleBarForPixelsPerMm(approxPxPerMm).scaleMm
@@ -891,11 +971,12 @@ function traceSnellPreviewRays(
     }
 
     let terminatedOnSensor = false
+    const maxPreviewRayTravel = Math.max(500, Math.abs(lastZ - firstZ) * 20, Math.abs(targetZ - firstZ) * 10)
     if (sensorPlane) {
       const denom = dotVec(rayDir, sensorPlane.worldNormal)
-      if (Math.abs(denom) > 1e-6) {
+      if (Math.abs(denom) > 1e-3) {
         const sEnd = dotVec(subVec(sensorPlane.worldPos, rayPos), sensorPlane.worldNormal) / denom
-        if (sEnd > 1e-4) {
+        if (sEnd > 1e-4 && sEnd <= maxPreviewRayTravel) {
           const endWorld = addVec(rayPos, scaleVec(rayDir, sEnd))
           const [ez, et] = projectWorld(endWorld)
           pts.push([ez + zShiftMm, et])
@@ -906,16 +987,16 @@ function traceSnellPreviewRays(
     if (!terminatedOnSensor) {
       const [curZProj] = projectWorld(rayPos)
       const dzProj = dotVec(rayDir, basis.zAxis)
-      const fallbackAdvance = Math.max(5, (lastZ - firstZ) * 0.25, Math.abs(curZProj - zLaunch))
+      const fallbackAdvance = Math.max(5, (lastZ - firstZ) * 0.25, Math.min(maxPreviewRayTravel * 0.25, Math.abs(curZProj - zLaunch)))
       let sEnd = 0
-      if (dzProj > 1e-6) {
+      if (dzProj > 1e-3) {
         const forwardZ = Math.max(targetZ, curZProj + fallbackAdvance)
-        sEnd = (forwardZ - curZProj) / dzProj
-      } else if (dzProj < -1e-6) {
+        sEnd = Math.min(maxPreviewRayTravel, (forwardZ - curZProj) / dzProj)
+      } else if (dzProj < -1e-3) {
         const backwardZ = Math.min(zLaunch, curZProj - fallbackAdvance)
-        sEnd = (backwardZ - curZProj) / dzProj
+        sEnd = Math.min(maxPreviewRayTravel, (backwardZ - curZProj) / dzProj)
       } else {
-        sEnd = fallbackAdvance
+        sEnd = Math.min(maxPreviewRayTravel, fallbackAdvance)
       }
       if (sEnd > 1e-6) {
         const endWorld = addVec(rayPos, scaleVec(rayDir, sEnd))
@@ -1785,23 +1866,93 @@ export function buildPrototypeLayout(
     }
   }
 
-  const allPts: [number, number][] = [
+  // Frame primarily around physical optical elements (lenses, stops, and in-range observations)
+  // so distant infinite-object ray endpoints (e.g. z = ±1e9 mm) or grazing escaped rays never
+  // explode the viewport bounds and scale bar to 100,000,000 mm.
+  const lensStopPts: [number, number][] = [
     ...polygons.flatMap(p => p.points),
     ...stops.flatMap(s => [s.upperOuter, s.upperInner, s.lowerInner, s.lowerOuter]),
-    ...observations.flatMap(o => [[o.zMm, o.tMinMm], [o.zMm, o.tMaxMm]] as [number, number][]),
-    ...rays.flatMap(r => r.points),
   ]
+  let obsPtsForBounds: [number, number][] = observations.flatMap(
+    o => [[o.zMm, o.tMinMm], [o.zMm, o.tMaxMm]] as [number, number][],
+  )
+  if (lensStopPts.length > 0 && observations.length > 0) {
+    let lzMin = Infinity, lzMax = -Infinity, ltAbs = 1
+    for (const [z, t] of lensStopPts) {
+      if (z < lzMin) lzMin = z
+      if (z > lzMax) lzMax = z
+      if (Math.abs(t) > ltAbs) ltAbs = Math.abs(t)
+    }
+    const lensSpan = Math.max(10, lzMax - lzMin, ltAbs * 2)
+    const lensMidZ = 0.5 * (lzMin + lzMax)
+    const maxObsDistZ = Math.max(1000, lensSpan * 50)
+    const maxObsHalfH = Math.max(500, lensSpan * 20)
+    obsPtsForBounds = observations
+      .filter(o => Math.abs(o.zMm - lensMidZ) <= maxObsDistZ && o.halfHeightMm <= maxObsHalfH)
+      .flatMap(o => [[o.zMm, o.tMinMm], [o.zMm, o.tMaxMm]] as [number, number][])
+  }
+
+  const corePts: [number, number][] = [...lensStopPts, ...obsPtsForBounds]
+  const allRayPts: [number, number][] = rays.flatMap(r => r.points)
+  let framingPts: [number, number][] = corePts
+
+  if (corePts.length > 0 && allRayPts.length > 0) {
+    let czMin = Infinity, czMax = -Infinity, ctAbs = 1
+    for (const [z, t] of corePts) {
+      if (z < czMin) czMin = z
+      if (z > czMax) czMax = z
+      if (Math.abs(t) > ctAbs) ctAbs = Math.abs(t)
+    }
+    const coreExtent = Math.max(10, czMax - czMin, ctAbs * 2)
+    const marginZ = coreExtent * 1.25
+    const maxRayT = Math.max(ctAbs * 2.5, coreExtent * 1.5)
+    const inRangeRayPts = allRayPts.filter(
+      ([z, t]) => z >= czMin - marginZ && z <= czMax + marginZ && Math.abs(t) <= maxRayT,
+    )
+    framingPts = [...corePts, ...inRangeRayPts]
+  } else if (corePts.length === 0) {
+    framingPts = allRayPts
+  }
 
   const available = polygons.length > 0 || stops.length > 0
   let zMin = 0, zMax = 10, tMin = -5, tMax = 5
-  if (allPts.length > 0) {
-    zMin = Math.min(...allPts.map(p => p[0]))
-    zMax = Math.max(...allPts.map(p => p[0]))
-    tMin = Math.min(...allPts.map(p => p[1]))
-    tMax = Math.max(...allPts.map(p => p[1]))
+  if (framingPts.length > 0) {
+    zMin = Infinity
+    zMax = -Infinity
+    tMin = Infinity
+    tMax = -Infinity
+    for (const [z, t] of framingPts) {
+      if (z < zMin) zMin = z
+      if (z > zMax) zMax = z
+      if (t < tMin) tMin = t
+      if (t > tMax) tMax = t
+    }
     const tAbs = Math.max(Math.abs(tMin), Math.abs(tMax), 1)
     tMin = Math.min(tMin, -tAbs)
     tMax = Math.max(tMax, tAbs)
+  }
+
+  // Clip extreme outlier ray segments cleanly to a generous box around the optical bounds
+  // so distant infinite-object/escaped rays keep exact physical entry/exit slopes without SVG overflow.
+  if (rays.length > 0 && corePts.length > 0) {
+    const viewSpan = Math.max(10, zMax - zMin, tMax - tMin)
+    const clipZMin = zMin - viewSpan * 1.5
+    const clipZMax = zMax + viewSpan * 1.5
+    const clipTMin = tMin - viewSpan * 1.5
+    const clipTMax = tMax + viewSpan * 1.5
+    for (let i = rays.length - 1; i >= 0; i--) {
+      const r = rays[i]!
+      const hasOutlier = r.points.some(
+        ([z, t]) => z < clipZMin || z > clipZMax || t < clipTMin || t > clipTMax,
+      )
+      if (!hasOutlier) continue
+      const clipped = clipPolylineToBox2D(r.points, clipZMin, clipZMax, clipTMin, clipTMax)
+      if (clipped.length >= 2) {
+        r.points = clipped
+      } else {
+        rays.splice(i, 1)
+      }
+    }
   }
 
   callouts.sort((a, b) => a.anchorZMm - b.anchorZMm)

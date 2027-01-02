@@ -4014,4 +4014,53 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
       validateAnalysis({ taskId, kind: 'field-aberrations', monitor: 'IMG', angle: 10 } as any),
     ).toThrow(/Option\(s\) \[angle\] not supported for analysis kind 'field-aberrations'; allowed: \[.*eflMm\]/i)
   })
+
+  it('keeps Prototype 2D layout framing and scale bar anchored to optical elements when stray/infinite rays reach 1e8-1e9 mm', async () => {
+    const { buildPrototypeLayout, formatScaleBarLabel } = await import('../shared/prototype-layout')
+    const baseText = await readFile(join(process.cwd(), 'resources/examples/sensor-imaging.json'), 'utf8')
+    const sceneWithOutlierRays = {
+      schema: 'opensci.optical_simulation_scene',
+      schema_version: '3.0',
+      beam_paths: [
+        {
+          path_id: 'P0',
+          wavelength_nm: 587.56,
+          chief_ray: {
+            points_mm: [
+              [0, 0, -1e9],
+              [0, 0, 0],
+              [0, 0, 22],
+              [0, 0, 35.82],
+            ],
+          },
+          pupil_rays: [
+            {
+              points_mm: [
+                [0, 3, -20],
+                [0, 3, 0],
+                [0, 1e8, 1e8],
+              ],
+            },
+          ],
+        },
+      ],
+    }
+    const model = buildPrototypeLayout(baseText, { scene: sceneWithOutlierRays })
+    expect(model.available).toBe(true)
+    // Bounds must stay anchored to the ~36 mm lens + sensor, NEVER blown up to 1e8 / 1e9 mm!
+    expect(model.bounds.zMax - model.bounds.zMin).toBeLessThan(200)
+    expect(model.bounds.tMax - model.bounds.tMin).toBeLessThan(200)
+    expect(model.scaleBarMm).toBeLessThanOrEqual(20)
+    expect(model.rays.length).toBeGreaterThanOrEqual(1)
+    // Clipped ray points stay finite and well within reasonable SVG range
+    for (const r of model.rays) {
+      for (const [z, t] of r.points) {
+        expect(Math.abs(z)).toBeLessThan(1000)
+        expect(Math.abs(t)).toBeLessThan(1000)
+      }
+    }
+    expect(formatScaleBarLabel(0.2)).toBe('200 µm')
+    expect(formatScaleBarLabel(10)).toBe('10 mm')
+    expect(formatScaleBarLabel(1e8)).toBe('100 km')
+  })
 })
