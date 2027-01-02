@@ -442,6 +442,105 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
 
     await leftSwitcher.getByRole('button', { name: '项目资源管理器', exact: true }).click()
 
+    // 4. Real Chromium bounding-box & computed-style alignment checks across Header, Toolbar, Optical Path, Native Components, and Design -> Analysis
+    const headerToolbarMetrics = await page.evaluate(() => {
+      const themeBtn = document.querySelector<HTMLElement>('header.header .theme-button')!.getBoundingClientRect()
+      const langSel = document.querySelector<HTMLElement>('header.header .language-control select')!.getBoundingClientRect()
+      const toolbarBtns = Array.from(document.querySelectorAll<HTMLElement>('.toolbar .actions > button')).map(el => el.getBoundingClientRect())
+      const moreSummary = document.querySelector<HTMLElement>('.toolbar .more-actions summary')!.getBoundingClientRect()
+      const plotControls = Array.from(
+        document.querySelectorAll<HTMLElement>('#workspace-panel-opticalPath .plot-controls > select, #workspace-panel-opticalPath .plot-controls > button, #workspace-panel-opticalPath .plot-controls > .plot-toggle'),
+      ).map(el => el.getBoundingClientRect())
+      return { themeBtn, langSel, toolbarBtns, moreSummary, plotControls }
+    })
+    assert.ok(Math.abs(headerToolbarMetrics.themeBtn.height - headerToolbarMetrics.langSel.height) <= 1, 'Header theme button and language select must match height')
+    assert.ok(Math.abs((headerToolbarMetrics.themeBtn.top + headerToolbarMetrics.themeBtn.bottom) / 2 - (headerToolbarMetrics.langSel.top + headerToolbarMetrics.langSel.bottom) / 2) <= 1, 'Header controls must share vertical centerline')
+    for (const r of [...headerToolbarMetrics.toolbarBtns, headerToolbarMetrics.moreSummary]) {
+      assert.ok(Math.abs(r.height - 30) <= 1, `Expected 30px toolbar control height, got ${r.height}`)
+      assert.ok(Math.abs(r.top - headerToolbarMetrics.toolbarBtns[0]!.top) <= 1, 'Top toolbar buttons and overflow summary must align on one horizontal baseline')
+    }
+    for (const r of headerToolbarMetrics.plotControls) {
+      assert.ok(Math.abs(r.height - 28) <= 1, `Expected 28px optical-path toolbar control height, got ${r.height}`)
+    }
+
+    // Check Design -> Native Components (ModelEditor selector bar & Scalar input/button alignment)
+    await workspaceTabs.nth(0).click()
+    await page.locator('.model-editor').getByLabel('组件', { exact: true }).selectOption('L1_PROTO')
+    await page.locator('.model-editor').getByLabel('共享几何操作', { exact: true }).selectOption('all')
+    const modelAlignment = await page.evaluate(() => {
+      const selects = Array.from(document.querySelectorAll<HTMLElement>('.model-editor .model-selector-bar select')).map(el => el.getBoundingClientRect())
+      const scalar = document.querySelector<HTMLElement>('.model-editor .scalar-control')!
+      const sInput = scalar.querySelector<HTMLElement>('input')!.getBoundingClientRect()
+      const sBtn = scalar.querySelector<HTMLElement>('button')!.getBoundingClientRect()
+      return { selects, sInput, sBtn }
+    })
+    assert.ok(modelAlignment.selects.length >= 2)
+    for (const r of modelAlignment.selects) {
+      assert.ok(Math.abs(r.height - 30) <= 1, `Expected 30px ModelEditor select height, got ${r.height}`)
+      assert.ok(Math.abs(r.bottom - modelAlignment.selects[0]!.bottom) <= 1, 'ModelEditor selector dropdowns must share bottom baseline')
+    }
+    assert.ok(Math.abs(modelAlignment.sInput.height - modelAlignment.sBtn.height) <= 1, 'Scalar input and Apply button must match height')
+    assert.ok(Math.abs(modelAlignment.sInput.top - modelAlignment.sBtn.top) <= 1, 'Scalar input and Apply button must align vertically')
+    assert.ok(modelAlignment.sBtn.left - modelAlignment.sInput.right >= 3, 'Scalar input and Apply button must have clean horizontal gap')
+
+    // Check Design -> Analysis (Quick icon grid, Query form selects + Run / Pin / Auto-run CTA alignment, Tolerance toggles, DFX KPI strip)
+    await workspaceTabs.nth(2).click()
+    await page.locator('#workspace-panel-analysis').getByLabel('分析', { exact: true }).selectOption('sensor-imaging')
+    await page.locator('#workspace-panel-analysis .analysis-params-drawer > summary').click()
+    const analysisAlignment = await page.evaluate(() => {
+      const iconBar = document.querySelector<HTMLElement>('#workspace-panel-analysis .analysis-icon-bar')!
+      const iconBarDisplay = getComputedStyle(iconBar).display
+      const iconRects = Array.from(iconBar.querySelectorAll<HTMLElement>('.analysis-icon-btn')).map(el => el.getBoundingClientRect())
+      const qForm = document.querySelector<HTMLElement>('#workspace-panel-analysis .query-form')!
+      const qFormAlign = getComputedStyle(qForm).alignItems
+      const selects = Array.from(qForm.querySelectorAll<HTMLElement>(':scope > label > select')).map(el => el.getBoundingClientRect())
+      const actionBtns = Array.from(qForm.querySelectorAll<HTMLElement>('.query-form-actions > button')).map(el => el.getBoundingClientRect())
+      const inlineCheckbox = qForm.querySelector<HTMLElement>('.analysis-params-drawer .checkbox-inline')!
+      const checkboxDir = getComputedStyle(inlineCheckbox).flexDirection
+      const checkboxInputWidth = inlineCheckbox.querySelector<HTMLElement>('input')!.getBoundingClientRect().width
+      return { iconBarDisplay, iconRects, qFormAlign, selects, actionBtns, checkboxDir, checkboxInputWidth }
+    })
+    assert.equal(analysisAlignment.iconBarDisplay, 'grid')
+    assert.equal(analysisAlignment.qFormAlign, 'flex-end')
+    for (const r of analysisAlignment.iconRects) {
+      assert.ok(Math.abs(r.height - 30) <= 1, `Expected 30px analysis quick-icon button height, got ${r.height}`)
+    }
+    assert.equal(analysisAlignment.selects.length, 2)
+    assert.equal(analysisAlignment.actionBtns.length, 3)
+    for (const s of analysisAlignment.selects) {
+      assert.ok(Math.abs(s.height - 30) <= 1, `Expected 30px query-form select height, got ${s.height}`)
+      assert.ok(s.width >= 84, `Expected balanced query-form select width >= 84px, got ${s.width}`)
+    }
+    assert.ok(Math.abs(analysisAlignment.selects[0]!.bottom - analysisAlignment.selects[1]!.bottom) <= 1, 'Analysis and Monitor selects must share bottom baseline')
+    for (const b of analysisAlignment.actionBtns) {
+      assert.ok(Math.abs(b.height - 30) <= 1, `Expected 30px query-form action button height, got ${b.height}`)
+      // If a button sits on the same row as the selects, its top & bottom must match the selects (never floating mid-label)
+      if (Math.abs(b.bottom - analysisAlignment.selects[0]!.bottom) <= 12) {
+        assert.ok(Math.abs(b.bottom - analysisAlignment.selects[0]!.bottom) <= 1, `Expected query-form button bottom (${b.bottom}) to align flush with select bottom (${analysisAlignment.selects[0]!.bottom})`)
+      }
+    }
+    assert.equal(analysisAlignment.checkboxDir, 'row')
+    assert.ok(analysisAlignment.checkboxInputWidth <= 18, `Expected compact checkbox width <= 18px, got ${analysisAlignment.checkboxInputWidth}`)
+
+    // Check Tolerance toggles & parameter table checkbox sizing + DFX KPI strip grid
+    await page.locator('#workspace-panel-analysis').getByRole('tab', { name: '公差与灵敏度', exact: true }).click()
+    await page.locator('#workspace-panel-analysis .tolerance-workbench .analysis-params-drawer > summary').click()
+    const tolAlignment = await page.evaluate(() => {
+      const toggle = document.querySelector<HTMLElement>('.tolerance-workbench .query-form label.plot-toggle')!
+      const toggleStyle = getComputedStyle(toggle)
+      const toggleRect = toggle.getBoundingClientRect()
+      const tableCb = document.querySelector<HTMLElement>('.tolerance-param-table input[type="checkbox"]')!.getBoundingClientRect()
+      const tableCell = document.querySelector<HTMLElement>('.tolerance-param-table td:first-child')!.getBoundingClientRect()
+      return { dir: toggleStyle.flexDirection, toggleHeight: toggleRect.height, cbWidth: tableCb.width, cellWidth: tableCell.width }
+    })
+    assert.equal(tolAlignment.dir, 'row')
+    assert.ok(Math.abs(tolAlignment.toggleHeight - 30) <= 1, `Expected 30px tolerance plot-toggle height, got ${tolAlignment.toggleHeight}`)
+    assert.ok(tolAlignment.cbWidth <= 18 && tolAlignment.cbWidth < tolAlignment.cellWidth, `Expected table checkbox (${tolAlignment.cbWidth}px) to fit inside first column (${tolAlignment.cellWidth}px)`)
+
+    await page.locator('#workspace-panel-analysis').getByRole('tab', { name: '实体/重量/DFX', exact: true }).click()
+    const dfxGridDisplay = await page.evaluate(() => getComputedStyle(document.querySelector('.dfx-workbench .tolerance-kpi-strip')!).display)
+    assert.equal(dfxGridDisplay, 'grid')
+
     await page.screenshot({ path: join(profile, 'initial.png') })
     await page.getByRole('button', { name: '环境', exact: true }).click()
     await page.getByRole('heading', { name: '私有 Python 环境', exact: true }).waitFor()

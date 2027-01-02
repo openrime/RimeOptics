@@ -70,8 +70,10 @@ export function SensorEditor({ value, onChange }: { value: SensorRequest; onChan
           ))}
         </tbody>
       </table>
-      <button type="button" disabled={value.spectrum.length >= 8} onClick={() => set({ spectrum: [...value.spectrum, { wavelength_nm: 550, weight: 1 }] })}>{t('sensor.addColor')} </button>
-      <label>{t('sensor.reference')} <input type="number" value={value.reference_wavelength_nm} onChange={e => set({ reference_wavelength_nm: Number(e.target.value) })} /></label>
+      <button type="button" disabled={value.spectrum.length >= 8} onClick={() => set({ spectrum: [...value.spectrum, { wavelength_nm: 550, weight: 1 }] })}>{t('sensor.addColor')}</button>
+      <div className="fieldset-grid">
+        <label>{t('sensor.reference')} <input type="number" value={value.reference_wavelength_nm} onChange={e => set({ reference_wavelength_nm: Number(e.target.value) })} /></label>
+      </div>
       <div className="preset-bar">
         <button type="button" className="chip" onClick={() => set({ fields: buildRadial5Fields() })}>{t('sensor.presetRadial5')}</button>
         <button type="button" className="chip" onClick={() => set({ fields: buildGrid3x3Fields(5) })}>{t('sensor.presetGrid9')}</button>
@@ -88,23 +90,29 @@ export function SensorEditor({ value, onChange }: { value: SensorRequest; onChan
                   <input aria-label={t('sensor.fieldLabel', { index: i + 1, field: k })} type={k === 'field_id' ? 'text' : 'number'} value={f[k]} onChange={e => set({ fields: value.fields.map((x, j) => i === j ? { ...x, [k]: k === 'field_id' ? e.target.value : Number(e.target.value) } : x) })} />
                 </td>
               ))}
-              <td><button type="button" disabled={value.fields.length === 1} onClick={() => set({ fields: value.fields.filter((_, j) => j !== i) })}>{t('sensor.removeField')} </button></td>
+              <td><button type="button" disabled={value.fields.length === 1} onClick={() => set({ fields: value.fields.filter((_, j) => j !== i) })}>{t('sensor.removeField')}</button></td>
             </tr>
           ))}
         </tbody>
       </table>
-      <button type="button" disabled={value.fields.length >= 16} onClick={() => set({ fields: [...value.fields, { field_id: `field-${value.fields.length + 1}`, angle_deg: 5, azimuth_deg: 90 }] })}>{t('sensor.addField')} </button>
-      {(['frequencies_cyc_per_mm', 'pupil_samples'] as const).map(k => (
-        <label key={k}>
-          {k === 'pupil_samples' ? t('sensor.densities') : t('sensor.grid')}
-          <input aria-label={t(k === 'pupil_samples' ? 'sensor.densities' : 'sensor.grid')} key={JSON.stringify(value[k]) + 'grid'} defaultValue={value[k].join(', ')} onBlur={e => set({ [k]: e.target.value.split(',').map(x => Number(x.trim())) })} />
-        </label>
-      ))}
-      <label><input type="checkbox" checked={!!value.convergence} onChange={e => set({ convergence: e.target.checked ? { mtf_absolute: .005, relative_illumination_absolute: .01 } : undefined })} />{t('sensor.convergence')} </label>
-      {value.convergence && (['mtf_absolute', 'relative_illumination_absolute'] as const).map(k => (
-        <label key={k}>{t('sensor.tolerance', { field: k })}<input type="number" step="0.001" value={value.convergence![k]} onChange={e => set({ convergence: { ...value.convergence!, [k]: Number(e.target.value) } })} /></label>
-      ))}
-      <label><input type="checkbox" checked={value.bulk_loss === true} onChange={e => set({ bulk_loss: e.target.checked })} />{t('sensor.bulkLoss')}</label>
+      <button type="button" disabled={value.fields.length >= 16} onClick={() => set({ fields: [...value.fields, { field_id: `field-${value.fields.length + 1}`, angle_deg: 5, azimuth_deg: 90 }] })}>{t('sensor.addField')}</button>
+      <div className="fieldset-grid">
+        {(['frequencies_cyc_per_mm', 'pupil_samples'] as const).map(k => (
+          <label key={k}>
+            {k === 'pupil_samples' ? t('sensor.densities') : t('sensor.grid')}
+            <input aria-label={t(k === 'pupil_samples' ? 'sensor.densities' : 'sensor.grid')} key={JSON.stringify(value[k]) + 'grid'} defaultValue={value[k].join(', ')} onBlur={e => set({ [k]: e.target.value.split(',').map(x => Number(x.trim())) })} />
+          </label>
+        ))}
+      </div>
+      <label className="checkbox-inline"><input type="checkbox" checked={!!value.convergence} onChange={e => set({ convergence: e.target.checked ? { mtf_absolute: .005, relative_illumination_absolute: .01 } : undefined })} /><span>{t('sensor.convergence')}</span></label>
+      {value.convergence && (
+        <div className="fieldset-grid">
+          {(['mtf_absolute', 'relative_illumination_absolute'] as const).map(k => (
+            <label key={k}>{t('sensor.tolerance', { field: k })}<input type="number" step="0.001" value={value.convergence![k]} onChange={e => set({ convergence: { ...value.convergence!, [k]: Number(e.target.value) } })} /></label>
+          ))}
+        </div>
+      )}
+      <label className="checkbox-inline"><input type="checkbox" checked={value.bulk_loss === true} onChange={e => set({ bulk_loss: e.target.checked })} /><span>{t('sensor.bulkLoss')}</span></label>
       <p>{t('sensor.convergenceHelp')} </p>
     </fieldset>
   )

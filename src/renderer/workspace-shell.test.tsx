@@ -1,8 +1,14 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import brandIconUrl from '../../docs/images/rimeoptics-icon.png'
+import { ChromaticEditor, defaultChromatic } from './chromatic-view'
 import { I18nProvider } from './i18n'
+import { ModelEditor } from './model-editor'
+import { ScienceAnalysis } from './science-view'
+import { SensorEditor, defaultSensor } from './sensor-view'
 import { WorkspaceApp } from './src'
 
 describe('workspace shell layout', () => {
@@ -52,5 +58,62 @@ describe('workspace shell layout', () => {
     expect(en).not.toContain('>AI Agent</button>')
     expect(zh).toContain('class="status-version-btn"')
     expect(en).toContain('class="status-version-btn"')
+  })
+
+  it('groups analysis query actions, model editor controls, and inline checkboxes for uniform toolbar alignment', () => {
+    const analysisHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'zh-CN',
+        children: createElement(ScienceAnalysis, {
+          hasProject: true,
+          report: null,
+          busy: false,
+          onBusy: () => {},
+          onLog: () => {},
+          onEnsureReport: async () => null,
+        }),
+      }),
+    )
+    expect(analysisHtml).toContain('class="query-form-actions"')
+    expect(analysisHtml).toContain('>运行分析</button>')
+    expect(analysisHtml).toContain('>固定结果（保留最近两个）</button>')
+    expect(analysisHtml).toContain('>▶ 一键计算追迹并生成当前光学图表</button>')
+
+    const sensorHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'zh-CN',
+        children: createElement(SensorEditor, { value: defaultSensor, onChange: () => {} }),
+      }),
+    )
+    expect(sensorHtml).toContain('class="fieldset-grid"')
+    expect((sensorHtml.match(/class="checkbox-inline"/g) ?? []).length).toBe(2)
+
+    const caHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'zh-CN',
+        children: createElement(ChromaticEditor, { value: defaultChromatic, onChange: () => {} }),
+      }),
+    )
+    expect(caHtml).toContain('class="fieldset-grid"')
+    expect(caHtml).toContain('class="checkbox-inline"')
+
+    const sampleDoc = JSON.parse(readFileSync(join(process.cwd(), 'resources/examples/sensor-imaging.json'), 'utf8'))
+    sampleDoc.components = [...sampleDoc.components.filter((c: { instance_id: string }) => c.instance_id !== 'SRC'), ...sampleDoc.components.filter((c: { instance_id: string }) => c.instance_id === 'SRC')]
+    const modelHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        initialLocale: 'zh-CN',
+        children: createElement(ModelEditor, { text: JSON.stringify(sampleDoc), busy: false, onEdit: async () => {} }),
+      }),
+    )
+    expect(modelHtml).toContain('class="query-form model-selector-bar"')
+    expect(modelHtml).toContain('class="scalar-control"')
+    expect(modelHtml).toContain('class="surface-id-row"')
+    expect(modelHtml).toContain('class="model-entity-card"')
+
+    const css = readFileSync(join(process.cwd(), 'src/renderer/style.css'), 'utf8')
+    expect(css).toContain('.query-form { display:flex; flex-wrap:wrap; align-items:flex-end;')
+    expect(css).toContain('.analysis-icon-bar{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr))')
+    expect(css).toContain('.tolerance-kpi-strip{display:grid;')
+    expect(css).toContain('.sensor-subtabs button[aria-pressed=true],.sensor-subtabs button[aria-selected=true]')
   })
 })
