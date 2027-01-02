@@ -105,40 +105,43 @@ const ANALYSIS_KINDS: readonly AnalysisKind[] = [
   'glb-scene',
 ]
 
+const TOP_LEVEL_ANALYSIS_KEYS = [
+  'taskId',
+  'kind',
+  'configuration',
+  'monitor',
+  'path',
+  'crossing',
+  'wavelength',
+  'angle',
+  'frequency',
+  'samples',
+  'stop',
+  'eflMm',
+  'element',
+  'sensor',
+  'chromatic',
+  'throughFocus',
+  'focalField',
+  'imageSim',
+] as const
+
 export function validateAnalysis(value: unknown): AnalysisRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid analysis request.')
   const r = value as Record<string, unknown>
-  if (
-    Object.keys(r).some(
-      k =>
-        ![
-          'taskId',
-          'kind',
-          'configuration',
-          'monitor',
-          'path',
-          'crossing',
-          'wavelength',
-          'angle',
-          'frequency',
-          'samples',
-          'stop',
-          'eflMm',
-          'element',
-          'sensor',
-          'chromatic',
-          'throughFocus',
-          'focalField',
-          'imageSim',
-        ].includes(k),
-    )
-  ) {
-    throw new Error('Unknown analysis option.')
+  const unknownTop = Object.keys(r).filter(k => !(TOP_LEVEL_ANALYSIS_KEYS as readonly string[]).includes(k))
+  if (unknownTop.length > 0) {
+    throw new Error(`Unknown analysis option(s): [${unknownTop.join(', ')}]. Allowed top-level options: [${TOP_LEVEL_ANALYSIS_KEYS.join(', ')}].`)
   }
   if (typeof r.taskId !== 'string' || !/^[a-f0-9-]{36}$/.test(r.taskId) || !ANALYSIS_KINDS.includes(String(r.kind) as AnalysisKind)) throw new Error('Invalid task or analysis kind.')
   for (const k of ['configuration', 'monitor', 'path', 'stop', 'element']) if (r[k] !== undefined && (typeof r[k] !== 'string' || !(r[k] as string).length || (r[k] as string).length > 128 || /[\x00-\x1f/\\]/.test(k === 'configuration' ? (r[k] as string) : '') || /[\x00-\x1f]/.test(r[k] as string))) throw new Error(`Invalid ${k}.`)
   if (r.configuration === '.' || r.configuration === '..') throw new Error('Invalid configuration.')
-  for (const [k, min, max] of [['crossing', 0, 100], ['wavelength', 100, 20000], ['angle', 0, 30], ['frequency', 0.01, 1000], ['samples', 16, 65], ['eflMm', 0.01, 1e6]] as const) if (r[k] !== undefined && (typeof r[k] !== 'number' || !Number.isFinite(r[k]) || (r[k] as number) < min || (r[k] as number) > max)) throw new Error(`Invalid ${k}.`)
+  for (const [k, min, max] of [['crossing', 0, 100], ['wavelength', 100, 20000], ['angle', 0, 89.99], ['frequency', 0.01, 1000], ['samples', 16, 65], ['eflMm', 0.01, 1e6]] as const) {
+    if (r[k] !== undefined && (typeof r[k] !== 'number' || !Number.isFinite(r[k]) || (r[k] as number) < min || (r[k] as number) > max)) {
+      const extraHint = k === 'angle' ? ' (upstream sensor-imaging requires half-field angle < 90 deg)' : ''
+      throw new Error(`Invalid ${k}=${String(r[k])}: expected finite number in [${min}, ${max}]${extraHint}.`)
+    }
+  }
   if (r.crossing !== undefined && !Number.isInteger(r.crossing) || r.samples !== undefined && !Number.isInteger(r.samples)) throw new Error('Sampling and crossing must be integers.')
   const allowed = [
     'taskId',
@@ -155,7 +158,10 @@ export function validateAnalysis(value: unknown): AnalysisRequest {
     ...(r.kind === 'sensor-imaging' ? ['wavelength', 'angle', 'frequency', 'samples', 'stop', 'sensor'] : []),
     ...(r.kind === 'chromatic-aberration' ? ['wavelength', 'stop', 'chromatic'] : []),
   ]
-  if (Object.keys(r).some(k => !allowed.includes(k))) throw new Error('Option not supported for this analysis.')
+  const disallowed = Object.keys(r).filter(k => !allowed.includes(k))
+  if (disallowed.length > 0) {
+    throw new Error(`Option(s) [${disallowed.join(', ')}] not supported for analysis kind '${String(r.kind)}'; allowed: [${allowed.join(', ')}].`)
+  }
   if (['wavefront', 'readings', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'ray-fans', 'ghosts', 'field-aberrations', 'through-focus-imaging', 'image-simulate', 'handoff'].includes(String(r.kind)) && !r.monitor || r.kind === 'wavefront' && !r.path) throw new Error('Select a monitor and, for wavefront, a path.')
   if (r.sensor !== undefined) validateSensor(r.sensor)
   if (r.chromatic !== undefined) validateChromatic(r.chromatic)
@@ -173,6 +179,11 @@ export interface SensorRequest {
   pupil_samples: number[]
   convergence?: { mtf_absolute: number; relative_illumination_absolute: number }
   bulk_loss?: boolean
+  interface_loss?: boolean
+  mtf?: boolean
+  relative_illumination?: boolean
+  sensor_shifts_mm?: number[]
+  prescribed_focal_length_mm?: number
 }
 
 export interface ChromaticCoaxialTolerance {
@@ -196,16 +207,69 @@ export function validateSensor(value: unknown): asserts value is SensorRequest {
   }
   const n = (v: any, lo: number, hi: number) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi
   const list = (v: any, max: number) => { if (!Array.isArray(v) || !v.length || v.length > max) throw new Error('Invalid sensor list length.'); return v }
-  const s = object(value, ['spectrum', 'reference_wavelength_nm', 'fields', 'frequencies_cyc_per_mm', 'pupil_samples', 'convergence', 'bulk_loss'], 'sensor')
-  if (s.bulk_loss !== undefined && typeof s.bulk_loss !== 'boolean') throw new Error('Invalid bulk_loss flag.')
+  const s = object(
+    value,
+    [
+      'spectrum',
+      'reference_wavelength_nm',
+      'fields',
+      'frequencies_cyc_per_mm',
+      'pupil_samples',
+      'convergence',
+      'bulk_loss',
+      'interface_loss',
+      'mtf',
+      'relative_illumination',
+      'sensor_shifts_mm',
+      'prescribed_focal_length_mm',
+    ],
+    'sensor',
+  )
+  for (const flagKey of ['bulk_loss', 'interface_loss', 'mtf', 'relative_illumination'] as const) {
+    if (s[flagKey] !== undefined && typeof s[flagKey] !== 'boolean') throw new Error(`Invalid ${flagKey} flag (expected boolean).`)
+  }
+  if (s.prescribed_focal_length_mm !== undefined && !n(s.prescribed_focal_length_mm, 1e-6, 1e6)) {
+    throw new Error('Invalid prescribed_focal_length_mm (expected positive finite number <= 1e6).')
+  }
+  if (s.sensor_shifts_mm !== undefined) {
+    const shifts = list(s.sensor_shifts_mm, 101)
+    if (shifts.some(v => !n(v, -100, 100)) || new Set(shifts).size !== shifts.length) {
+      throw new Error('Invalid sensor_shifts_mm (expected 1..101 unique finite numbers in [-100, 100] mm).')
+    }
+  }
   const lines = list(s.spectrum, 8), fields = list(s.fields, 16)
   for (const l of lines) { object(l, ['wavelength_nm', 'weight'], 'sensor.spectrum[]'); if (!n(l.wavelength_nm, 100, 20000) || !n(l.weight, 1e-9, 1e6)) throw new Error('Invalid spectral line.') }
   if (!n(s.reference_wavelength_nm, 100, 20000)) throw new Error('Invalid reference wavelength.')
-  for (const f of fields) { object(f, ['field_id', 'angle_deg', 'azimuth_deg'], 'sensor.fields[]'); if (typeof f.field_id !== 'string' || !f.field_id.length || f.field_id.length > 128 || /[\x00-\x1f]/.test(f.field_id) || !n(f.angle_deg, 0, 89) || !n(f.azimuth_deg, -360, 360)) throw new Error('Invalid field.') }
+  for (const f of fields) {
+    object(f, ['field_id', 'angle_deg', 'azimuth_deg'], 'sensor.fields[]')
+    if (typeof f.field_id !== 'string' || !f.field_id.length || f.field_id.length > 128 || /[\x00-\x1f]/.test(f.field_id)) {
+      throw new Error(`Invalid field: field_id '${String(f.field_id)}' must be a non-empty string (<= 128 chars).`)
+    }
+    if (!n(f.angle_deg, 0, 89.99)) {
+      throw new Error(`Invalid field '${f.field_id}': angle_deg=${String(f.angle_deg)} must be in [0, 90) deg (upstream os-optics sensor-imaging requires half-field angle < 90 deg; evaluate up to 89.5 deg or use imaging/ray-fans with tilted sources for >90 deg fisheye angles).`)
+    }
+    if (!n(f.azimuth_deg, -360, 360)) {
+      throw new Error(`Invalid field '${f.field_id}': azimuth_deg=${String(f.azimuth_deg)} must be in [-360, 360] deg.`)
+    }
+  }
   if (new Set(lines.map(l => l.wavelength_nm)).size !== lines.length || new Set(fields.map(f => f.field_id)).size !== fields.length) throw new Error('Duplicate wavelength or field identity.')
-  for (const [key, max, lo, hi] of [['frequencies_cyc_per_mm', 32, 0.001, 10000], ['pupil_samples', 4, 16, 257]] as const) {
-    const values = list(s[key], max)
-    if (values.some((v, i) => !n(v, lo, hi) || (key === 'pupil_samples' && !Number.isInteger(v)) || (i > 0 && v <= values[i - 1]))) throw new Error('Frequency grid and pupil densities must strictly increase within supported workbench limits.')
+  const needFreq = s.mtf !== false
+  if (needFreq) {
+    const freqs = list(s.frequencies_cyc_per_mm, 32)
+    if (freqs.some((v, i) => !n(v, 0.001, 10000) || (i > 0 && v <= freqs[i - 1]))) {
+      throw new Error('Frequency grid and pupil densities must strictly increase within supported workbench limits.')
+    }
+  } else if (s.frequencies_cyc_per_mm !== undefined) {
+    if (!Array.isArray(s.frequencies_cyc_per_mm) || s.frequencies_cyc_per_mm.length > 32) {
+      throw new Error('Invalid sensor list length.')
+    }
+    if (s.frequencies_cyc_per_mm.some((v: unknown, i: number) => !n(v, 0.001, 10000) || (i > 0 && (v as number) <= s.frequencies_cyc_per_mm[i - 1]))) {
+      throw new Error('Frequency grid and pupil densities must strictly increase within supported workbench limits.')
+    }
+  }
+  const pupils = list(s.pupil_samples, 4)
+  if (pupils.some((v, i) => !n(v, 16, 257) || !Number.isInteger(v) || (i > 0 && v <= pupils[i - 1]))) {
+    throw new Error('Frequency grid and pupil densities must strictly increase within supported workbench limits.')
   }
   if (s.convergence !== undefined) { object(s.convergence, ['mtf_absolute', 'relative_illumination_absolute'], 'sensor.convergence'); if (!n(s.convergence.mtf_absolute, 0.000001, 0.99) || !n(s.convergence.relative_illumination_absolute, 0.000001, 0.99) || s.pupil_samples.length < 2) throw new Error('Convergence requires two densities and positive tolerances below one.') }
 }
@@ -234,8 +298,14 @@ export function validateChromatic(value: unknown): asserts value is ChromaticReq
   const fields = list(c.fields, 1, 16)
   for (const f of fields) {
     object(f, ['field_id', 'angle_deg', 'azimuth_deg'], 'chromatic.fields[]')
-    if (typeof f.field_id !== 'string' || !f.field_id.length || f.field_id.length > 128 || /[\x00-\x1f]/.test(f.field_id) || !n(f.angle_deg, 0, 89) || !n(f.azimuth_deg, -360, 360)) {
-      throw new Error('Invalid field.')
+    if (typeof f.field_id !== 'string' || !f.field_id.length || f.field_id.length > 128 || /[\x00-\x1f]/.test(f.field_id)) {
+      throw new Error(`Invalid field: field_id '${String(f.field_id)}' must be a non-empty string (<= 128 chars).`)
+    }
+    if (!n(f.angle_deg, 0, 89.99)) {
+      throw new Error(`Invalid field '${f.field_id}': angle_deg=${String(f.angle_deg)} must be in [0, 90) deg (upstream os-optics chromatic-aberration requires half-field angle < 90 deg).`)
+    }
+    if (!n(f.azimuth_deg, -360, 360)) {
+      throw new Error(`Invalid field '${f.field_id}': azimuth_deg=${String(f.azimuth_deg)} must be in [-360, 360] deg.`)
     }
   }
   if (new Set(fields.map(f => f.field_id)).size !== fields.length) throw new Error('Duplicate field identity.')
