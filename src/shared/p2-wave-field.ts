@@ -86,6 +86,7 @@ export interface ParsedThroughFocusPath {
   pathId: string
   wavelengthNm: number | null
   frequencyCycPerMm: number
+  availableFrequencyRangeCycPerMm: [number, number] | null
   points: ThroughFocusCurvePoint[]
   bestFocusOffsetMm: number | null
   peakMtf: number | null
@@ -100,18 +101,44 @@ export function validThroughFocusResult(v: unknown): boolean {
 }
 
 function interpAtFreq(freqs: number[], vals: number[], targetFreq: number): number | null {
-  if (!freqs.length || freqs.length !== vals.length) return null
-  if (targetFreq <= freqs[0]!) return vals[0]!
-  if (targetFreq >= freqs[freqs.length - 1]!) return vals[vals.length - 1]!
+  if (!freqs.length || freqs.length !== vals.length || !fin(targetFreq)) return null
+  const minFreq = freqs[0]!
+  const maxFreq = freqs[freqs.length - 1]!
+  if (targetFreq < minFreq || targetFreq > maxFreq) return null
+  if (freqs.length === 1) {
+    return targetFreq === minFreq ? vals[0]! : null
+  }
+  if (targetFreq === minFreq) return vals[0]!
+  if (targetFreq === maxFreq) return vals[vals.length - 1]!
   for (let i = 0; i < freqs.length - 1; i++) {
     const f0 = freqs[i]!, f1 = freqs[i + 1]!
     if (targetFreq >= f0 && targetFreq <= f1) {
+      if (targetFreq === f0) return vals[i]!
+      if (targetFreq === f1) return vals[i + 1]!
       const span = f1 - f0
-      const t = span > 1e-9 ? (targetFreq - f0) / span : 0
+      const t = span > 1e-12 ? (targetFreq - f0) / span : 0
       return vals[i]! + t * (vals[i + 1]! - vals[i]!)
     }
   }
   return null
+}
+
+export function getThroughFocusFrequencyRange(data: any): [number, number] | null {
+  if (!validThroughFocusResult(data)) return null
+  let minFreq = Infinity
+  let maxFreq = -Infinity
+  for (const pos of data.positions as any[]) {
+    const arrs: Record<string, any> = isObj(pos?.analysis?.arrays) ? pos.analysis.arrays : {}
+    for (const [key, val] of Object.entries(arrs)) {
+      if (!key.endsWith('.frequencies_cyc_per_mm')) continue
+      if (!Array.isArray(val) || val.length === 0 || !val.every(fin)) continue
+      const lo = val[0] as number
+      const hi = val[val.length - 1] as number
+      if (lo < minFreq) minFreq = lo
+      if (hi > maxFreq) maxFreq = hi
+    }
+  }
+  return Number.isFinite(minFreq) && Number.isFinite(maxFreq) ? [minFreq, maxFreq] : null
 }
 
 export function parseThroughFocusImaging(data: any, targetFrequencyCycPerMm = 30): ParsedThroughFocusPath[] {
@@ -136,6 +163,9 @@ export function parseThroughFocusImaging(data: any, targetFrequencyCycPerMm = 30
   const out: ParsedThroughFocusPath[] = []
   for (const pid of pathIds) {
     const points: ThroughFocusCurvePoint[] = []
+    let pathMinFreq = Infinity
+    let pathMaxFreq = -Infinity
+    let hasFrequencyAxis = false
     for (const pos of positions) {
       if (!isObj(pos) || !fin(pos.focus_offset_mm)) continue
       const ans = pos.analysis
@@ -152,6 +182,11 @@ export function parseThroughFocusImaging(data: any, targetFrequencyCycPerMm = 30
       const freqs: number[] = Array.isArray(arrs[`${pid}.frequencies_cyc_per_mm`]) && arrs[`${pid}.frequencies_cyc_per_mm`].every(fin)
         ? arrs[`${pid}.frequencies_cyc_per_mm`]
         : []
+      if (freqs.length > 0) {
+        hasFrequencyAxis = true
+        if (freqs[0]! < pathMinFreq) pathMinFreq = freqs[0]!
+        if (freqs[freqs.length - 1]! > pathMaxFreq) pathMaxFreq = freqs[freqs.length - 1]!
+      }
       const getKnownMtfAtFreq = (suffix: string): number | null => {
         const q = qMap.get(`${pid}.${suffix}`)
         if (!q || q.state !== 'KNOWN' || !freqs.length) return null
@@ -175,7 +210,7 @@ export function parseThroughFocusImaging(data: any, targetFrequencyCycPerMm = 30
     for (const pt of points) {
       const m = pt.mtfTangential !== null && pt.mtfSagittal !== null
         ? Math.min(pt.mtfTangential, pt.mtfSagittal)
-        : (pt.mtfTangential ?? pt.mtfSagittal ?? pt.strehlRatio)
+        : (pt.mtfTangential ?? pt.mtfSagittal ?? (hasFrequencyAxis ? null : pt.strehlRatio))
       if (m !== null && (peakMtf === null || m > peakMtf)) {
         peakMtf = m
         bestFocusOffsetMm = pt.focusOffsetMm
@@ -185,6 +220,10 @@ export function parseThroughFocusImaging(data: any, targetFrequencyCycPerMm = 30
       pathId: pid,
       wavelengthNm: wlByPath.get(pid) ?? null,
       frequencyCycPerMm: targetFrequencyCycPerMm,
+      availableFrequencyRangeCycPerMm:
+        hasFrequencyAxis && Number.isFinite(pathMinFreq) && Number.isFinite(pathMaxFreq)
+          ? [pathMinFreq, pathMaxFreq]
+          : null,
       points,
       bestFocusOffsetMm,
       peakMtf,
@@ -428,7 +467,11 @@ export function renderFieldAberrationsSvg(answer: any): string {
 }
 
 export function renderThroughFocusSvg(answer: any): string {
-  const paths = parseThroughFocusImaging(answer?.data, 30)
+  const range = getThroughFocusFrequencyRange(answer?.data)
+  const targetFreq = range
+    ? (30 >= range[0] && 30 <= range[1] ? 30 : Number(((range[0] + range[1]) / 2).toFixed(3)))
+    : 30
+  const paths = parseThroughFocusImaging(answer?.data, targetFreq)
   if (!paths.length) throw new Error('No through-focus paths available for SVG export.')
   const W = 760, H = 330, padL = 64, padR = 36, padT = 52, padB = 52
   const allOffsets = paths.flatMap(p => p.points.map(pt => pt.focusOffsetMm))
@@ -449,7 +492,7 @@ export function renderThroughFocusSvg(answer: any): string {
     return `${renderSegmentedSvgSeries(tSegs, col, 1.9)}${renderSegmentedSvgSeries(sSegs, col, 1.7, '5 3')}`
   }).join('')
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="#ffffff"/><g font-family="sans-serif" fill="#1e293b" font-size="11"><text x="20" y="24" font-size="12.5" font-weight="600">Through-Focus Diffraction MTF @ 30 cycles/mm (Solid: T · Dashed: S)</text><path d="M${padL} ${padT}V${H - padB}H${W - padR}" fill="none" stroke="#334155"/><line x1="${sx(0).toFixed(2)}" y1="${padT}" x2="${sx(0).toFixed(2)}" y2="${H - padB}" stroke="#94a3b8" stroke-dasharray="4 3"/>${curves}<text x="${(padL + W - padR) / 2}" y="${H - 18}" text-anchor="middle">Focus offset Δz (${minZ.toFixed(3)} .. ${maxZ.toFixed(3)} mm)</text><text x="20" y="${H - 4}" fill="#64748b" font-size="9.5">${esc(answer?.analysisId ?? '')} · input ${esc(answer?.inputSha256 ?? '')}</text></g></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="#ffffff"/><g font-family="sans-serif" fill="#1e293b" font-size="11"><text x="20" y="24" font-size="12.5" font-weight="600">${esc(`Through-Focus Diffraction MTF @ ${targetFreq} cycles/mm (Solid: T · Dashed: S)`)}</text><path d="M${padL} ${padT}V${H - padB}H${W - padR}" fill="none" stroke="#334155"/><line x1="${sx(0).toFixed(2)}" y1="${padT}" x2="${sx(0).toFixed(2)}" y2="${H - padB}" stroke="#94a3b8" stroke-dasharray="4 3"/>${curves}<text x="${(padL + W - padR) / 2}" y="${H - 18}" text-anchor="middle">Focus offset Δz (${minZ.toFixed(3)} .. ${maxZ.toFixed(3)} mm)</text><text x="20" y="${H - 4}" fill="#64748b" font-size="9.5">${esc(answer?.analysisId ?? '')} · input ${esc(answer?.inputSha256 ?? '')}</text></g></svg>`
 }
 
 export function renderFocalFieldSvg(answer: any): string {

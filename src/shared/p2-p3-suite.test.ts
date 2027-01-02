@@ -752,4 +752,156 @@ describe('Phase P2 & P3 suite + independent review regression tests', () => {
     expect(shared.length).toBe(10)
     expect(toEdgeSet(shared)).toEqual(['0-1', '0-2', '1-2', '1-3', '2-3'])
   })
+
+  it('transforms GLB NORMAL accessors using true inverse-transpose under node rotation and non-uniform scaling', () => {
+    const makeGlbWithNormals = (nodeTransform: Record<string, unknown>, localVerts: number[], localNorms: number[]) => {
+      const pos = new Float32Array(localVerts)
+      const norm = new Float32Array(localNorms)
+      const idx = new Uint16Array([0, 1, 2])
+      const rawBin = Buffer.concat([Buffer.from(pos.buffer), Buffer.from(norm.buffer), Buffer.from(idx.buffer)])
+      const binPad = (4 - (rawBin.length % 4)) % 4
+      const binBuf = binPad > 0 ? Buffer.concat([rawBin, Buffer.alloc(binPad)]) : rawBin
+      const gltf = {
+        asset: { version: '2.0', generator: 'test-normals' },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: 'TILTED_MIRROR', mesh: 0, ...nodeTransform }],
+        meshes: [
+          {
+            name: 'Tri',
+            primitives: [{ attributes: { POSITION: 0, NORMAL: 1 }, indices: 2 }],
+          },
+        ],
+        buffers: [{ byteLength: binBuf.length }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: pos.byteLength },
+          { buffer: 0, byteOffset: pos.byteLength, byteLength: norm.byteLength },
+          { buffer: 0, byteOffset: pos.byteLength + norm.byteLength, byteLength: idx.byteLength },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+          { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+          { bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+        ],
+      }
+      let jsonBytes = Buffer.from(JSON.stringify(gltf), 'utf8')
+      const jsonPad = (4 - (jsonBytes.length % 4)) % 4
+      if (jsonPad > 0) jsonBytes = Buffer.concat([jsonBytes, Buffer.alloc(jsonPad, 0x20)])
+      const totalLen = 12 + 8 + jsonBytes.length + 8 + binBuf.length
+      const out = Buffer.alloc(totalLen)
+      out.writeUInt32LE(0x46546c67, 0)
+      out.writeUInt32LE(2, 4)
+      out.writeUInt32LE(totalLen, 8)
+      out.writeUInt32LE(jsonBytes.length, 12)
+      out.writeUInt32LE(0x4e4f534a, 16)
+      jsonBytes.copy(out, 20)
+      const binOff = 20 + jsonBytes.length
+      out.writeUInt32LE(binBuf.length, binOff)
+      out.writeUInt32LE(0x004e4942, binOff + 4)
+      binBuf.copy(out, binOff + 8)
+      return out
+    }
+
+    // 1. Pure +45° rotation around Y: local normal (0, 0, 1) -> (+sqrt(0.5), 0, +sqrt(0.5))
+    const half45 = Math.PI / 8
+    const rot45Glb = makeGlbWithNormals(
+      { rotation: [0, Math.sin(half45), 0, Math.cos(half45)] },
+      [0, 0, 0, 1, 0, 0, 0, 1, 0],
+      [0, 0, 1, 0, 0, 1, 0, 0, 1],
+    )
+    const parsedRot = parseGlbSolidScene(rot45Glb)
+    const nRot = parsedRot.meshes[0]!.normals
+    expect(nRot[0]).toBeCloseTo(Math.SQRT1_2, 5)
+    expect(nRot[1]).toBeCloseTo(0, 5)
+    expect(nRot[2]).toBeCloseTo(Math.SQRT1_2, 5)
+
+    // 2. Combined rotation + non-uniform scaling [2, 0.5, 3]: transformed normal MUST be orthogonal to transformed triangle edges!
+    const slantedVerts = [0, 0, 0, 1, 0, -1, 0, 1, -2]
+    // Local cross product (v1 - v0) x (v2 - v0) = (1, 0, -1) x (0, 1, -2) = (1, 2, 1)
+    const nLen = Math.hypot(1, 2, 1)
+    const localN = [1 / nLen, 2 / nLen, 1 / nLen]
+    const scaledRotGlb = makeGlbWithNormals(
+      { rotation: [0, Math.sin(half45), 0, Math.cos(half45)], scale: [2, 0.5, 3] },
+      slantedVerts,
+      [...localN, ...localN, ...localN],
+    )
+    const parsedScaled = parseGlbSolidScene(scaledRotGlb)
+    const mesh = parsedScaled.meshes[0]!
+    const p = mesh.positions
+    const n = mesh.normals
+    const e1 = [p[3]! - p[0]!, p[4]! - p[1]!, p[5]! - p[2]!]
+    const e2 = [p[6]! - p[0]!, p[7]! - p[1]!, p[8]! - p[2]!]
+    const dot1 = n[0]! * e1[0]! + n[1]! * e1[1]! + n[2]! * e1[2]!
+    const dot2 = n[0]! * e2[0]! + n[1]! * e2[1]! + n[2]! * e2[2]!
+    expect(Math.abs(dot1)).toBeLessThan(1e-5)
+    expect(Math.abs(dot2)).toBeLessThan(1e-5)
+  })
+
+  it('returns null for through-focus MTF frequencies strictly outside computed range and handles exact endpoints and single-frequency arrays', () => {
+    const tfData = {
+      schema: 'os-optics.through-focus-imaging',
+      positions: [-0.05, 0, 0.05].map(dz => ({
+        focus_offset_mm: dz,
+        status: 'COMPLETED',
+        analysis: {
+          quantities: [
+            { quantity_id: 'f0.strehl_ratio', state: 'KNOWN', value: 0.9 - Math.abs(dz) * 2 },
+            { quantity_id: 'f0.mtf_tangential', state: 'KNOWN', values_ref: 'f0.mtf_tangential' },
+            { quantity_id: 'f0.mtf_sagittal', state: 'KNOWN', values_ref: 'f0.mtf_sagittal' },
+          ],
+          arrays: {
+            'f0.frequencies_cyc_per_mm': [0, 30, 60],
+            'f0.mtf_tangential': [1.0, 0.7 - Math.abs(dz) * 2, 0.4],
+            'f0.mtf_sagittal': [1.0, 0.65 - Math.abs(dz) * 2, 0.35],
+          },
+        },
+      })),
+    }
+
+    // Strictly above max (500 > 60) and strictly below min (-5 < 0) -> null MTF and null bestFocusOffsetMm/peakMtf!
+    for (const outFreq of [500, 60.01, -5]) {
+      const parsed = parseThroughFocusImaging(tfData, outFreq)
+      expect(parsed[0]!.availableFrequencyRangeCycPerMm).toEqual([0, 60])
+      expect(parsed[0]!.bestFocusOffsetMm).toBeNull()
+      expect(parsed[0]!.peakMtf).toBeNull()
+      for (const pt of parsed[0]!.points) {
+        expect(pt.mtfTangential).toBeNull()
+        expect(pt.mtfSagittal).toBeNull()
+      }
+    }
+
+    // Exact endpoints (0 and 60) and interior interpolation (15) succeed
+    expect(parseThroughFocusImaging(tfData, 0)[0]!.points[1]!.mtfTangential).toBeCloseTo(1.0, 6)
+    expect(parseThroughFocusImaging(tfData, 60)[0]!.points[1]!.mtfTangential).toBeCloseTo(0.4, 6)
+    expect(parseThroughFocusImaging(tfData, 15)[0]!.points[1]!.mtfTangential).toBeCloseTo(0.85, 6)
+
+    // Single-frequency array [40]: exact match succeeds, anything else returns null
+    const singleFreqData = {
+      schema: 'os-optics.through-focus-imaging',
+      positions: [
+        {
+          focus_offset_mm: 0,
+          status: 'COMPLETED',
+          analysis: {
+            quantities: [
+              { quantity_id: 'f0.mtf_tangential', state: 'KNOWN', values_ref: 'f0.mtf_tangential' },
+            ],
+            arrays: {
+              'f0.frequencies_cyc_per_mm': [40],
+              'f0.mtf_tangential': [0.55],
+            },
+          },
+        },
+      ],
+    }
+    expect(parseThroughFocusImaging(singleFreqData, 40)[0]!.points[0]!.mtfTangential).toBeCloseTo(0.55, 6)
+    expect(parseThroughFocusImaging(singleFreqData, 39.9)[0]!.points[0]!.mtfTangential).toBeNull()
+    expect(parseThroughFocusImaging(singleFreqData, 40.1)[0]!.points[0]!.mtfTangential).toBeNull()
+
+    // ThroughFocusResult UI constrains input bounds to [0, 60] and displays the computed frequency range
+    const html = renderWithLocale('en', createElement(ThroughFocusResult, { data: tfData }))
+    expect(html).toContain('min="0"')
+    expect(html).toContain('max="60"')
+    expect(html).toContain('[0..60 cycles/mm]')
+  })
 })

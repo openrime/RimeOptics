@@ -2793,7 +2793,57 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
     const manifest = JSON.parse(await readFile(join(outBundleDir, 'offline-bundle-manifest.json'), 'utf8'))
     expect(manifest.schema).toBe('rimeoptics.offline_runtime_bundle')
     expect(manifest.hasWheelhouse).toBe(true)
+    expect(manifest.hasCatalog).toBe(true)
+    expect((await readdir(join(outBundleDir, 'catalog', 'releases'))).length).toBeGreaterThan(0)
   }, 60_000)
+
+  it('refuses to publish a Full-Offline bundle when devRuntime has only completed Engine.setup without initializing catalog', async () => {
+    const uvCandidates = [
+      process.env.RIMEOPTICS_UV_EXE ? resolve(process.env.RIMEOPTICS_UV_EXE) : null,
+      resolve(process.cwd(), 'resources', 'tools', process.platform === 'win32' ? 'uv.exe' : 'uv'),
+      resolve(process.cwd(), '..', '..', 'resources', 'tools', process.platform === 'win32' ? 'uv.exe' : 'uv'),
+    ].filter((p): p is string => Boolean(p))
+    const uvExe = uvCandidates.find(p => existsSync(p))
+    const devRuntimeCandidates = [
+      process.env.RIMEOPTICS_DEV_RUNTIME ? resolve(process.env.RIMEOPTICS_DEV_RUNTIME) : null,
+      resolve(process.cwd(), '.runtime'),
+      resolve(process.cwd(), '..', '..', '.runtime'),
+    ].filter((p): p is string => Boolean(p))
+    const realRuntime = devRuntimeCandidates.find(p =>
+      existsSync(join(p, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')),
+    )
+    if (!uvExe || !realRuntime) return
+
+    // Simulate a clean Engine.setup()-only runtime directory: reuse venv & python via temp dir WITHOUT any catalog/releases
+    const dir = await makeTempDir()
+    const cleanRuntime = join(dir, 'setup-only-runtime')
+    const outBundleDir = join(dir, 'offline-out')
+    await mkdir(cleanRuntime, { recursive: true })
+    const { symlink } = await import('node:fs/promises')
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    await symlink(join(realRuntime, 'venv'), join(cleanRuntime, 'venv'), linkType)
+    if (existsSync(join(realRuntime, 'python'))) {
+      await symlink(join(realRuntime, 'python'), join(cleanRuntime, 'python'), linkType)
+    }
+
+    const res = spawnSync(
+      process.execPath,
+      [resolve(process.cwd(), 'scripts', 'bundle-offline-runtime.mjs')],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          RIMEOPTICS_DEV_RUNTIME: cleanRuntime,
+          RIMEOPTICS_UV_EXE: uvExe,
+          RIMEOPTICS_OFFLINE_OUT: outBundleDir,
+          RIMEOPTICS_NO_CATALOG_SYNC: '1',
+        },
+      },
+    )
+    expect(res.status).not.toBe(0)
+    expect(`${res.stderr}\n${res.stdout}`).toMatch(/Refusing to publish Full-Offline runtime bundle without a verified official catalog/i)
+    expect(existsSync(join(outBundleDir, 'offline-bundle-manifest.json'))).toBe(false)
+  }, 30_000)
 
   it('emits live mid-run state snapshots on run_started, message_end, and tool_result so tool statuses and results remain visible during multi-tool runs', async () => {
     const dir = await makeTempDir()
@@ -4062,5 +4112,240 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
     expect(formatScaleBarLabel(0.2)).toBe('200 µm')
     expect(formatScaleBarLabel(10)).toBe('10 mm')
     expect(formatScaleBarLabel(1e8)).toBe('100 km')
+  })
+
+  it('preserves offloaded context artifacts and compacted history across mid-stream session rotation while denying unrelated sessions', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'rotation-lineage.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    let llmCalls = 0
+    const svc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-lineage' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      maxMidStreamRecoveries: 1,
+      midStreamRecoveryDelayMs: 5,
+      fetchImpl: async () => {
+        llmCalls++
+        const encoder = new TextEncoder()
+        if (llmCalls <= 3) {
+          // Turns 1..3: build multi-turn history so forceCompact drops earlier turns into a real compaction record
+          const body = [
+            `data: {"choices":[{"delta":{"content":"第 ${llmCalls} 轮实测数据已记录。"},"finish_reason":"stop"}]}\n`,
+            'data: [DONE]\n',
+          ].join('\n')
+          return new Response(new ReadableStream({ start(c) { c.enqueue(encoder.encode(body)); c.close() } }), { status: 200 })
+        }
+        if (llmCalls === 4) {
+          // Turn 4 attempt 1: emit partial content first, then drop connection on next read -> triggers closeUnfinishedSessionAndRotate!
+          let sent = false
+          return new Response(
+            new ReadableStream({
+              pull(c) {
+                if (!sent) {
+                  sent = true
+                  c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"正在复核"}}]}\n\n'))
+                } else {
+                  c.error(new Error('net::ERR_CONNECTION_CLOSED'))
+                }
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        if (llmCalls === 5) {
+          // Rotated session 2: call read_context_artifact in all 3 modes (list, artifact, compacted_history)
+          const calls = [
+            { index: 0, id: 'call_list_rot', type: 'function', function: { name: 'read_context_artifact', arguments: JSON.stringify({ mode: 'list' }) } },
+            { index: 1, id: 'call_art_rot', type: 'function', function: { name: 'read_context_artifact', arguments: JSON.stringify({ mode: 'artifact', artifactId: 'context_sim_01', jsonPath: 'metrics.rmsMm' }) } },
+            { index: 2, id: 'call_hist_rot', type: 'function', function: { name: 'read_context_artifact', arguments: JSON.stringify({ mode: 'compacted_history' }) } },
+            { index: 3, id: 'call_other_rot', type: 'function', function: { name: 'read_context_artifact', arguments: JSON.stringify({ mode: 'artifact', artifactId: 'context_unrelated_99' }) } },
+          ]
+          const body = [
+            `data: {"choices":[{"delta":{"tool_calls":${JSON.stringify(calls)}},"finish_reason":"tool_calls"}]}\n`,
+            'data: [DONE]\n',
+          ].join('\n')
+          return new Response(new ReadableStream({ start(c) { c.enqueue(encoder.encode(body)); c.close() } }), { status: 200 })
+        }
+        const body = [
+          'data: {"choices":[{"delta":{"content":"已从轮换后的新会话成功找回旧产物和压缩历史。"},"finish_reason":"stop"}]}\n',
+          'data: [DONE]\n',
+        ].join('\n')
+        return new Response(new ReadableStream({ start(c) { c.enqueue(encoder.encode(body)); c.close() } }), { status: 200 })
+      },
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    await svc.setProvider({ provider: 'openai_compatible', baseUrl: 'https://api.example.com/v1', model: 'test-model', apiKey: 'sk-test' })
+    const v1 = (await svc.handle({ kind: 'send', message: '约束：EFL=50mm，F/2.0，请分析当前系统。' })) as any
+    await svc.handle({ kind: 'send', message: '补充约束：TTL<=65mm，像圆直径>=24mm。' })
+    await svc.handle({ kind: 'send', message: '请给出第一阶段玻璃选型结论。' })
+    const oldSessionId = v1.sessionId
+
+    // Inject an offloaded artifact into oldSessionId + an unrelated artifact in another session, then compact oldSessionId!
+    const internalStores = await (svc as any).activeStores()
+    await internalStores.artifactStore.put({
+      artifactId: 'context_sim_01',
+      sessionId: oldSessionId,
+      contentType: 'application/json',
+      value: { metrics: { rmsMm: 0.0123, mtf30: 0.71 } },
+    })
+    await internalStores.artifactStore.put({
+      artifactId: 'context_unrelated_99',
+      sessionId: 'sess_unrelated_other',
+      contentType: 'application/json',
+      value: { secret: 'must-not-leak' },
+    })
+    const vCompacted = (await svc.handle({ kind: 'compact' })) as any
+    expect(vCompacted.contextStatus.compactionCount).toBeGreaterThanOrEqual(1)
+    expect(vCompacted.contextStatus.compactedEntryCount).toBeGreaterThanOrEqual(1)
+
+    // Trigger mid-stream disconnect -> auto-rotates to a new session and invokes read_context_artifact!
+    const v2 = (await svc.handle({ kind: 'send', message: '继续复查之前的实测数据。' })) as any
+    expect(v2.sessionId).not.toBe(oldSessionId)
+    expect(v2.state).toBe('settled')
+    const toolResults = v2.items.filter((i: any) => i.kind === 'tool_result')
+    const listRes = toolResults.find((i: any) => i.toolCallId === 'call_list_rot')
+    const artRes = toolResults.find((i: any) => i.toolCallId === 'call_art_rot')
+    const histRes = toolResults.find((i: any) => i.toolCallId === 'call_hist_rot')
+    const otherRes = toolResults.find((i: any) => i.toolCallId === 'call_other_rot')
+    expect(listRes?.success).toBe(true)
+    expect(listRes?.message).toMatch(/Found 1 offloaded artifact\(s\)/)
+    expect(artRes?.success).toBe(true)
+    expect(artRes?.message).toMatch(/Loaded context artifact 'context_sim_01'/)
+    expect(histRes?.success).toBe(true)
+    expect(histRes?.message).toMatch(/Loaded \d+ of [1-9]\d* compacted history entries/)
+    // Unrelated session's artifact MUST still be rejected
+    expect(otherRes?.success).toBe(false)
+    expect(otherRes?.message).toMatch(/not found in the active session/i)
+    svc.dispose()
+  })
+
+  it('preserves shortcut sensor-imaging defaults (550 nm spectrum, angle, frequency, samples) when top-level bulk_loss:false is lifted', () => {
+    const taskId = '11111111-2222-3333-4444-555555555555'
+    // Omitting wavelength while passing bulk_loss: false must NOT throw "Invalid sensor list length."
+    const normalizedMinimal = normalizeAgentAnalysisRequest(
+      { taskId, kind: 'sensor-imaging', monitor: 'sensor', angle: 30, bulk_loss: false },
+      null,
+    )
+    const validatedMinimal = validateAnalysis(normalizedMinimal)
+    expect(validatedMinimal.sensor?.bulk_loss).toBe(false)
+    expect(validatedMinimal.sensor?.spectrum).toEqual([{ wavelength_nm: 550, weight: 1 }])
+    expect(validatedMinimal.sensor?.reference_wavelength_nm).toBe(550)
+    expect(validatedMinimal.sensor?.fields).toEqual([{ field_id: 'selected', angle_deg: 30, azimuth_deg: 0 }])
+    expect(validatedMinimal.sensor?.frequencies_cyc_per_mm).toEqual([20])
+    expect(validatedMinimal.sensor?.pupil_samples).toEqual([17])
+
+    // Shortcut frequency & samples are merged when lifting top-level sensor flags
+    const normalizedCustom = normalizeAgentAnalysisRequest(
+      { taskId, kind: 'sensor-imaging', monitor: 'sensor', angle: 15, frequency: 45, samples: 33, bulk_loss: false },
+      null,
+    )
+    const validatedCustom = validateAnalysis(normalizedCustom)
+    expect(validatedCustom.sensor?.spectrum).toEqual([{ wavelength_nm: 550, weight: 1 }])
+    expect(validatedCustom.sensor?.frequencies_cyc_per_mm).toEqual([45])
+    expect(validatedCustom.sensor?.pupil_samples).toEqual([33])
+    expect(validatedCustom.sensor?.bulk_loss).toBe(false)
+  })
+
+  it('exits bundle export immediately on user cancellation without starting subsequent exports, and reports success:false when all bundle sections fail', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'bundle-checks.json')
+    const baseText = await readFile(join(process.cwd(), 'resources/examples/sensor-imaging.json'), 'utf8')
+    await writeFile(projPath, baseText, 'utf8')
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    // 1. Cancellation during first section ('manufacturing') MUST NOT start 'zmx' or write manifest
+    const abortCtrl = new AbortController()
+    const startedFormats: string[] = []
+    const cancelTools = createOpticalTools({
+      workspace: { store, currentRunReport: () => null } as any,
+      operations: {
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {
+        exportProject: async (_p: string, _b: Buffer, _dest: string, fmt: string) => {
+          startedFormats.push(fmt)
+          abortCtrl.abort('Stopped by user')
+          throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
+        },
+      } as any,
+      optimization: {} as any,
+      getBinding: () => ({ scopeId: 's', version: 'v' }),
+      getSignal: () => abortCtrl.signal,
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    })
+    const cancelBundleTool = cancelTools.find(t => t.name === 'export_design_deliverable')!
+    const cancelRes = await cancelBundleTool.execute({ format: 'bundle', includeLayoutSvg: true })
+    expect(cancelRes.result.success).toBe(false)
+    expect(startedFormats).toEqual(['manufacturing'])
+    const deliverablesAfterCancel = await readdir(join(dir, '.rimeoptics', 'deliverables'))
+    expect(deliverablesAfterCancel.length).toBe(1)
+    const cancelDirFiles = await readdir(join(dir, '.rimeoptics', 'deliverables', deliverablesAfterCancel[0]!))
+    expect(cancelDirFiles).not.toContain('DELIVERABLE_MANIFEST.json')
+    expect(cancelDirFiles).not.toContain('layout.svg')
+
+    // 2. When all sections fail (includeLayoutSvg: false, both manufacturing & zmx fail), return success:false with diagnostic manifest
+    const failTools = createOpticalTools({
+      workspace: { store, currentRunReport: () => null } as any,
+      operations: {
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {
+        exportProject: async (_p: string, _b: Buffer, _dest: string, fmt: string) => {
+          throw new Error(`Upstream refused ${fmt} export`)
+        },
+      } as any,
+      optimization: {} as any,
+      getBinding: () => ({ scopeId: 's', version: 'v' }),
+      onProgress: () => {},
+      onProjectMutated: () => {},
+      onCalculationCompleted: () => {},
+    })
+    const failBundleTool = failTools.find(t => t.name === 'export_design_deliverable')!
+    const failRes = await failBundleTool.execute({ format: 'bundle', includeLayoutSvg: false, name: 'all-failed' })
+    expect(failRes.result.success).toBe(false)
+    expect(failRes.result.message).toMatch(/Failed to export any bundle deliverable section/i)
+    const data = failRes.result.data as any
+    expect(data.succeededSections).toEqual([])
+    expect(Object.keys(data.failedSections).sort()).toEqual(['manufacturing', 'zmx'])
+    expect(existsSync(join(dir, data.manifestPath))).toBe(true)
+    const diagManifest = JSON.parse(await readFile(join(dir, data.manifestPath), 'utf8'))
+    expect(diagManifest.succeededSections).toEqual([])
+    expect(diagManifest.failedSections.manufacturing).toContain('Upstream refused manufacturing')
+    expect(diagManifest.failedSections.zmx).toContain('Upstream refused zmx')
   })
 })

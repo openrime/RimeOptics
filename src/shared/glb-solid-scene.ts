@@ -130,15 +130,16 @@ function normalMatrix3(m: Mat4): Float64Array {
     return out
   }
   const invDet = 1 / det
-  // Inverse-transpose stored column-major 3x3
+  // Inverse-transpose = cofactor(A) / det(A), stored column-major 3x3:
+  // out[col * 3 + row] = C_{row, col} / det
   out[0] = b01 * invDet
-  out[1] = b11 * invDet
-  out[2] = b21 * invDet
-  out[3] = (-a22 * a01 + a02 * a21) * invDet
+  out[1] = (-a22 * a01 + a02 * a21) * invDet
+  out[2] = (a12 * a01 - a02 * a11) * invDet
+  out[3] = b11 * invDet
   out[4] = (a22 * a00 - a02 * a20) * invDet
-  out[5] = (-a21 * a00 + a01 * a20) * invDet
-  out[6] = (a12 * a01 - a02 * a11) * invDet
-  out[7] = (-a12 * a00 + a02 * a10) * invDet
+  out[5] = (-a12 * a00 + a02 * a10) * invDet
+  out[6] = b21 * invDet
+  out[7] = (-a21 * a00 + a01 * a20) * invDet
   out[8] = (a11 * a00 - a01 * a10) * invDet
   return out
 }

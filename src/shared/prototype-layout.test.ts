@@ -5,6 +5,7 @@ import {
   PROTOTYPE_CHORD_TOLERANCE_MM,
   buildMultiConfigStack,
   buildPrototypeLayout,
+  clipPolylineToBox2D,
   evalSurfaceSagMm,
   evalSurfaceSlopeDr,
   hasPrototypeGeometry,
@@ -317,5 +318,48 @@ describe('Prototype 2D optical layout geometry & multi-config engine', () => {
     const yTopIn = Number(stopMatch![2])
     const geomPxPerMm = (yTopIn - (yTopOut + 4)) / (60 - 50)
     expect(drawnBarPx / labelMm).toBeCloseTo(geomPxPerMm, 2)
+  })
+
+  it('splits clipped rays that exit, propagate outside, and re-enter the clip box into independent contiguous segments without bridging chords', () => {
+    // Direct unit check on [-1, 1] x [-1, 1]
+    const segs = clipPolylineToBox2D(
+      [[0, 0], [3, 0], [0, 3], [0, 0]],
+      -1,
+      1,
+      -1,
+      1,
+    )
+    expect(segs).toHaveLength(2)
+    expect(segs[0]).toEqual([[0, 0], [1, 0]])
+    expect(segs[1]).toEqual([[0, 1], [0, 0]])
+
+    // End-to-end buildPrototypeLayout + renderPrototypeLayoutSvg check:
+    // Ray starts inside, exits far out to (z=5000, t=0), travels outside to (z=0, t=5000), and re-enters back to (z=0, t=0)
+    const sceneWithReenteringRay = {
+      schema: 'opensci.optical_simulation_scene',
+      schema_version: '3.0',
+      beam_paths: [
+        {
+          path_id: 'REENTER',
+          wavelength_nm: 587.56,
+          chief_ray: {
+            points_mm: [
+              [0, 0, 5],
+              [0, 0, 5000],
+              [5000, 0, 5],
+              [0, 0, 5],
+            ],
+          },
+          pupil_rays: [],
+        },
+      ],
+    }
+    const model = buildPrototypeLayout(sensorImagingText, { scene: sceneWithReenteringRay })
+    expect(model.rays).toHaveLength(2)
+    expect(model.rays[0]!.points).toHaveLength(2)
+    expect(model.rays[1]!.points).toHaveLength(2)
+    // Verify exported SVG emits 2 distinct <polyline> elements rather than 1 bridged polyline
+    const svg = renderPrototypeLayoutSvg(model, { showRays: true, showCallouts: false, showDimensions: false })
+    expect((svg.match(/<polyline\b/g) ?? []).length).toBe(2)
   })
 })

@@ -11,6 +11,7 @@ import { join, resolve } from 'node:path'
 
 const args = new Set(process.argv.slice(2))
 const dryRun = args.has('--dry-run')
+const noCatalogSync = args.has('--no-catalog-sync') || process.env.RIMEOPTICS_NO_CATALOG_SYNC === '1'
 const cwd = process.cwd()
 const devRuntime = process.env.RIMEOPTICS_DEV_RUNTIME
   ? resolve(process.env.RIMEOPTICS_DEV_RUNTIME)
@@ -42,11 +43,74 @@ function buildIsolatedUvEnv(runtimeRoot) {
   )
   return {
     ...env,
+    OPENSCI_CATALOG_DIR: join(runtimeRoot, 'catalog'),
+    OPENSCI_CATALOG_CHECK_INTERVAL: '0',
     PYTHONUTF8: '1',
     UV_PYTHON_INSTALL_DIR: join(runtimeRoot, 'python'),
     UV_CACHE_DIR: join(runtimeRoot, 'cache'),
     UV_PYTHON_BIN_DIR: join(runtimeRoot, 'bin'),
     UV_NO_CONFIG: '1',
+  }
+}
+
+async function hasNonEmptyCatalogReleases(runtimeRoot) {
+  const releasesDir = join(runtimeRoot, 'catalog', 'releases')
+  if (!existsSync(releasesDir)) return false
+  try {
+    const entries = await readdir(releasesDir)
+    return entries.length > 0
+  } catch {
+    return false
+  }
+}
+
+function probeCatalogAvailable(pythonExe, runtimeRoot) {
+  const probe = spawnSync(
+    pythonExe,
+    ['-I', '-m', 'os_optics.cli', 'catalog', 'status'],
+    { encoding: 'utf8', env: buildIsolatedUvEnv(runtimeRoot) },
+  )
+  if (probe.status !== 0) {
+    return { available: false, detail: (probe.stderr || probe.stdout || `exit ${probe.status ?? 'null'}`).trim() }
+  }
+  try {
+    const parsed = JSON.parse(probe.stdout)
+    return { available: Boolean(parsed?.available), detail: probe.stdout.trim() }
+  } catch {
+    return { available: false, detail: (probe.stdout || probe.stderr || 'invalid JSON').trim() }
+  }
+}
+
+async function prepareAndVerifyCatalog(pythonExe, runtimeRoot) {
+  let releasesReady = await hasNonEmptyCatalogReleases(runtimeRoot)
+  let status = probeCatalogAvailable(pythonExe, runtimeRoot)
+  if (releasesReady && status.available) {
+    return
+  }
+
+  if (!dryRun && !noCatalogSync) {
+    process.stdout.write(`Official catalog missing or incomplete in ${join(runtimeRoot, 'catalog')}; running "os_optics catalog sync" before bundling...\n`)
+    const sync = spawnSync(
+      pythonExe,
+      ['-I', '-m', 'os_optics.cli', 'catalog', 'sync'],
+      { encoding: 'utf8', env: buildIsolatedUvEnv(runtimeRoot), stdio: 'inherit' },
+    )
+    if (sync.status !== 0) {
+      throw new Error(
+        `Failed to prepare official optical catalog via "os_optics catalog sync" (exit ${sync.status ?? 'null'}). Full-Offline bundles require a verified seed catalog and cannot be published with hasCatalog: false.`,
+      )
+    }
+    releasesReady = await hasNonEmptyCatalogReleases(runtimeRoot)
+    status = probeCatalogAvailable(pythonExe, runtimeRoot)
+  }
+
+  if (!releasesReady || !status.available) {
+    const reason = !releasesReady
+      ? `catalog releases directory is missing or empty at ${join(runtimeRoot, 'catalog', 'releases')}`
+      : `os_optics catalog status reported unavailable (${status.detail || 'available=false'})`
+    throw new Error(
+      `Refusing to publish Full-Offline runtime bundle without a verified official catalog: ${reason}. Run "os_optics catalog sync" (or allow build-time catalog sync without --no-catalog-sync) before bundling.`,
+    )
   }
 }
 
@@ -142,7 +206,8 @@ async function main() {
   }
   const meta = readInstalledVersions(pythonExe)
   const hasManagedPython = existsSync(join(devRuntime, 'python'))
-  const hasCatalog = existsSync(join(devRuntime, 'catalog', 'releases'))
+  await prepareAndVerifyCatalog(pythonExe, devRuntime)
+  const hasCatalog = true
 
   const manifest = {
     schema: 'rimeoptics.offline_runtime_bundle',
@@ -167,8 +232,9 @@ async function main() {
   if (hasManagedPython) {
     await cp(join(devRuntime, 'python'), join(outDir, 'python'), { recursive: true })
   }
-  if (hasCatalog) {
-    await cp(join(devRuntime, 'catalog'), join(outDir, 'catalog'), { recursive: true })
+  await cp(join(devRuntime, 'catalog'), join(outDir, 'catalog'), { recursive: true })
+  if (!(await hasNonEmptyCatalogReleases(outDir))) {
+    throw new Error(`Bundled catalog verification failed: ${join(outDir, 'catalog', 'releases')} is missing or empty.`)
   }
 
   await downloadHashVerifiedWheels(uvExe, devRuntime, join(outDir, 'wheelhouse'), lockPath)

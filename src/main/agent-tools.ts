@@ -372,20 +372,64 @@ export function normalizeAgentAnalysisRequest(
     ]
     const present = topSensorKeys.filter(k => out[k] !== undefined)
     if (present.length > 0) {
-      const targetSensor: Record<string, unknown> =
-        out.sensor && typeof out.sensor === 'object' && !Array.isArray(out.sensor)
-          ? { ...(out.sensor as Record<string, unknown>) }
-          : {}
+      const hadExplicitSensor = Boolean(out.sensor && typeof out.sensor === 'object' && !Array.isArray(out.sensor))
+      const targetSensor: Record<string, unknown> = hadExplicitSensor
+        ? { ...(out.sensor as Record<string, unknown>) }
+        : {}
       for (const k of present) {
         if (targetSensor[k] === undefined) targetSensor[k] = out[k]
         delete out[k]
       }
-      if (targetSensor.spectrum === undefined && typeof out.wavelength === 'number') {
-        targetSensor.spectrum = [{ wavelength_nm: out.wavelength, weight: 1 }]
-        if (targetSensor.reference_wavelength_nm === undefined) targetSensor.reference_wavelength_nm = out.wavelength
+      const hasSpectrumKey =
+        targetSensor.spectrum !== undefined ||
+        targetSensor.wavelengths_nm !== undefined ||
+        targetSensor.wavelengthsNm !== undefined ||
+        targetSensor.wavelengths !== undefined ||
+        targetSensor.spectral_lines !== undefined ||
+        targetSensor.spectralLines !== undefined
+      if (!hasSpectrumKey) {
+        const wl = typeof out.wavelength === 'number' && Number.isFinite(out.wavelength) ? out.wavelength : 550
+        targetSensor.spectrum = [{ wavelength_nm: wl, weight: 1 }]
+        if (
+          targetSensor.reference_wavelength_nm === undefined &&
+          targetSensor.referenceWavelengthNm === undefined &&
+          targetSensor.reference_wavelength === undefined
+        ) {
+          targetSensor.reference_wavelength_nm = wl
+        }
       }
-      if (targetSensor.fields === undefined && typeof out.angle === 'number') {
-        targetSensor.fields = [{ field_id: out.angle === 0 ? 'on_axis' : 'selected', angle_deg: out.angle, azimuth_deg: 0 }]
+      if (targetSensor.fields === undefined) {
+        if (typeof out.angle === 'number' && Number.isFinite(out.angle)) {
+          targetSensor.fields = [{ field_id: out.angle === 0 ? 'on_axis' : 'selected', angle_deg: out.angle, azimuth_deg: 0 }]
+        } else if (!hadExplicitSensor) {
+          targetSensor.fields = [{ field_id: 'selected', angle_deg: 0, azimuth_deg: 0 }]
+        }
+      }
+      const hasFreqKey =
+        targetSensor.frequencies_cyc_per_mm !== undefined ||
+        targetSensor.frequenciesCycPerMm !== undefined ||
+        targetSensor.spatial_frequencies_cyc_per_mm !== undefined ||
+        targetSensor.spatial_frequencies !== undefined ||
+        targetSensor.frequencies !== undefined
+      if (!hasFreqKey) {
+        if (typeof out.frequency === 'number' && Number.isFinite(out.frequency)) {
+          targetSensor.frequencies_cyc_per_mm = [out.frequency]
+        } else if (!hadExplicitSensor && targetSensor.mtf !== false) {
+          targetSensor.frequencies_cyc_per_mm = [20]
+        }
+      }
+      const hasSamplesKey =
+        targetSensor.pupil_samples !== undefined ||
+        targetSensor.pupilSamples !== undefined ||
+        targetSensor.pupil_grid !== undefined ||
+        targetSensor.pupilGrid !== undefined ||
+        targetSensor.samples !== undefined
+      if (!hasSamplesKey) {
+        if (typeof out.samples === 'number' && Number.isFinite(out.samples)) {
+          targetSensor.pupil_samples = [Math.round(out.samples)]
+        } else if (!hadExplicitSensor && targetSensor.convergence === undefined) {
+          targetSensor.pupil_samples = [17]
+        }
       }
       out.sensor = targetSensor
     }
@@ -517,6 +561,9 @@ export function normalizeAgentAnalysisRequest(
       })
     } else if (typeof s.spectrum === 'number' && Number.isFinite(s.spectrum)) {
       s.spectrum = [{ wavelength_nm: s.spectrum, weight: 1 }]
+    } else if (s.spectrum === undefined) {
+      const wl = typeof out.wavelength === 'number' && Number.isFinite(out.wavelength) ? out.wavelength : 550
+      s.spectrum = [{ wavelength_nm: wl, weight: 1 }]
     }
 
     if (s.reference_wavelength_nm === undefined && Array.isArray(s.spectrum) && s.spectrum.length > 0) {
@@ -3685,10 +3732,30 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         const artifactId = typeof args.artifactId === 'string' && args.artifactId.trim() ? args.artifactId.trim() : ''
         const mode = typeof args.mode === 'string' ? args.mode : (artifactId ? 'artifact' : 'list')
 
+        const isInternalLineageRecord = (art: { artifactId: string; value: unknown } | null | undefined): boolean => {
+          if (!art || !art.artifactId.startsWith('lineage_')) return false
+          const v = art.value as Record<string, unknown> | null
+          return Boolean(v && typeof v === 'object' && !Array.isArray(v) && v.schema === 'rimeoptics.session_lineage' && v.version === 1)
+        }
+        const lineageRecord = await host.artifactStore.get(`lineage_${host.sessionId}`).catch(() => null)
+        const lineageVal =
+          lineageRecord && lineageRecord.sessionId === host.sessionId && isInternalLineageRecord(lineageRecord)
+            ? (lineageRecord.value as {
+                ancestorSessionIds?: unknown
+                compactedHistory?: unknown
+                compactionCount?: unknown
+                latestSummary?: unknown
+              })
+            : null
+        const ancestorSessionIds = Array.isArray(lineageVal?.ancestorSessionIds)
+          ? lineageVal!.ancestorSessionIds.filter((s): s is string => typeof s === 'string' && s.length > 0 && s !== host.sessionId)
+          : []
+        const allowedSessionIds = new Set<string>([host.sessionId, ...ancestorSessionIds])
+
         if (mode === 'artifact') {
           if (!artifactId) return failResult('Provide artifactId to load an offloaded context artifact, or use mode="list".')
           const art = await host.artifactStore.get(artifactId)
-          if (!art || art.sessionId !== host.sessionId) {
+          if (!art || isInternalLineageRecord(art) || !allowedSessionIds.has(art.sessionId)) {
             return failResult(`Context artifact '${artifactId}' was not found in the active session.`)
           }
           let target: unknown = art.value
@@ -3760,28 +3827,77 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
         if (mode === 'compacted_history') {
           const compactedIds = new Set(latestCompaction && latestCompaction.kind === 'compaction' ? latestCompaction.compactedEntryIds : [])
-          const sourceEntries = entries.filter(
-            e =>
-              compactedIds.has(e.id) &&
-              (e.kind === 'user_message' || e.kind === 'assistant_message' || e.kind === 'tool_result'),
-          )
-          const offset = typeof args.offset === 'number' && Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0
-          const limit = typeof args.limit === 'number' && Number.isSafeInteger(args.limit)
-            ? Math.max(1, Math.min(40, args.limit))
-            : 12
-          const page = sourceEntries.slice(offset, offset + limit).map(e => {
-            if (e.kind === 'user_message') return { id: e.id, kind: e.kind, ts: e.ts, content: e.content.slice(0, 2000) }
-            if (e.kind === 'assistant_message') {
-              return {
+          const combinedEntries: Array<Record<string, unknown>> = []
+          const seenEntryIds = new Set<string>()
+          const lineageCompacted = Array.isArray(lineageVal?.compactedHistory) ? lineageVal!.compactedHistory : []
+          for (const rawItem of lineageCompacted) {
+            if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue
+            const rec = rawItem as Record<string, unknown>
+            const id = typeof rec.id === 'string' ? rec.id : ''
+            if (!id || seenEntryIds.has(id)) continue
+            seenEntryIds.add(id)
+            combinedEntries.push(rec)
+          }
+          for (const ancId of [...ancestorSessionIds].reverse()) {
+            const ancSnap = await host.sessionStore.load(ancId).catch(() => null)
+            const ancEntries = ancSnap?.entries ?? []
+            const ancLastCompaction = ancEntries.findLast(e => e.kind === 'compaction')
+            const ancCompactedIds = new Set(
+              ancLastCompaction && ancLastCompaction.kind === 'compaction' ? ancLastCompaction.compactedEntryIds : [],
+            )
+            for (const e of ancEntries) {
+              if (
+                !ancCompactedIds.has(e.id) ||
+                seenEntryIds.has(e.id) ||
+                (e.kind !== 'user_message' && e.kind !== 'assistant_message' && e.kind !== 'tool_result')
+              ) {
+                continue
+              }
+              seenEntryIds.add(e.id)
+              if (e.kind === 'user_message') {
+                combinedEntries.push({ id: e.id, kind: e.kind, ts: e.ts, content: e.content.slice(0, 2000) })
+              } else if (e.kind === 'assistant_message') {
+                combinedEntries.push({
+                  id: e.id,
+                  kind: e.kind,
+                  ts: e.ts,
+                  content: e.content.slice(0, 2000),
+                  toolCalls: e.toolCalls?.map(tc => ({ id: tc.id, name: tc.function.name, arguments: tc.function.arguments.slice(0, 400) })),
+                })
+              } else if (e.kind === 'tool_result') {
+                combinedEntries.push({
+                  id: e.id,
+                  kind: e.kind,
+                  ts: e.ts,
+                  toolCallId: e.toolCallId,
+                  success: e.result.success,
+                  message: e.result.message.slice(0, 1500),
+                  ...(e.artifactId ? { artifactId: e.artifactId } : {}),
+                })
+              }
+            }
+          }
+          for (const e of entries) {
+            if (
+              !compactedIds.has(e.id) ||
+              seenEntryIds.has(e.id) ||
+              (e.kind !== 'user_message' && e.kind !== 'assistant_message' && e.kind !== 'tool_result')
+            ) {
+              continue
+            }
+            seenEntryIds.add(e.id)
+            if (e.kind === 'user_message') {
+              combinedEntries.push({ id: e.id, kind: e.kind, ts: e.ts, content: e.content.slice(0, 2000) })
+            } else if (e.kind === 'assistant_message') {
+              combinedEntries.push({
                 id: e.id,
                 kind: e.kind,
                 ts: e.ts,
                 content: e.content.slice(0, 2000),
                 toolCalls: e.toolCalls?.map(tc => ({ id: tc.id, name: tc.function.name, arguments: tc.function.arguments.slice(0, 400) })),
-              }
-            }
-            if (e.kind === 'tool_result') {
-              return {
+              })
+            } else if (e.kind === 'tool_result') {
+              combinedEntries.push({
                 id: e.id,
                 kind: e.kind,
                 ts: e.ts,
@@ -3789,39 +3905,67 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
                 success: e.result.success,
                 message: e.result.message.slice(0, 1500),
                 ...(e.artifactId ? { artifactId: e.artifactId } : {}),
-              }
+              })
             }
-            return { id: e.id, kind: e.kind, ts: e.ts }
-          })
+          }
+          const offset = typeof args.offset === 'number' && Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+          const limit = typeof args.limit === 'number' && Number.isSafeInteger(args.limit)
+            ? Math.max(1, Math.min(40, args.limit))
+            : 12
+          const page = combinedEntries.slice(offset, offset + limit)
           return okResult(
-            `Loaded ${page.length} of ${sourceEntries.length} compacted history entries (offset=${offset}).`,
+            `Loaded ${page.length} of ${combinedEntries.length} compacted history entries (offset=${offset}).`,
             {
-              totalCompactedEntries: sourceEntries.length,
+              totalCompactedEntries: combinedEntries.length,
               offset,
               returned: page.length,
-              hasMore: offset + page.length < sourceEntries.length,
+              hasMore: offset + page.length < combinedEntries.length,
               entries: page,
             },
           )
         }
 
-        const artifacts = await host.artifactStore.list(host.sessionId)
-        let latestSummary: unknown = null
-        if (latestCompaction && latestCompaction.kind === 'compaction') {
-          try { latestSummary = JSON.parse(latestCompaction.summary) } catch { latestSummary = latestCompaction.summary }
-        }
-        return okResult(
-          `Found ${artifacts.length} offloaded artifact(s) and ${compactions.length} compaction record(s) in active session.`,
-          {
-            sessionId: host.sessionId,
-            compactionCount: compactions.length,
-            compactedEntryCount: latestCompaction && latestCompaction.kind === 'compaction' ? latestCompaction.compactedEntryIds.length : 0,
-            latestSummary,
-            artifacts: artifacts.map(a => ({
+        const aggregatedArtifacts: Array<{ artifactId: string; contentType: string; approxChars: number }> = []
+        const seenListArtifactIds = new Set<string>()
+        for (const sid of [host.sessionId, ...ancestorSessionIds]) {
+          const list = await host.artifactStore.list(sid).catch(() => [])
+          for (const a of list) {
+            if (isInternalLineageRecord(a) || seenListArtifactIds.has(a.artifactId)) continue
+            seenListArtifactIds.add(a.artifactId)
+            aggregatedArtifacts.push({
               artifactId: a.artifactId,
               contentType: a.contentType,
               approxChars: JSON.stringify(a.value).length,
-            })),
+            })
+          }
+        }
+        let latestSummary: unknown = null
+        const rawSummary =
+          latestCompaction && latestCompaction.kind === 'compaction'
+            ? latestCompaction.summary
+            : typeof lineageVal?.latestSummary === 'string'
+              ? lineageVal.latestSummary
+              : null
+        if (rawSummary) {
+          try { latestSummary = JSON.parse(rawSummary) } catch { latestSummary = rawSummary }
+        }
+        const lineageCompactionCount =
+          typeof lineageVal?.compactionCount === 'number' && Number.isFinite(lineageVal.compactionCount)
+            ? lineageVal.compactionCount
+            : 0
+        const lineageCompactedCount = Array.isArray(lineageVal?.compactedHistory) ? lineageVal!.compactedHistory.length : 0
+        const totalCompactionCount = compactions.length + lineageCompactionCount
+        const totalCompactedEntryCount =
+          (latestCompaction && latestCompaction.kind === 'compaction' ? latestCompaction.compactedEntryIds.length : 0) +
+          lineageCompactedCount
+        return okResult(
+          `Found ${aggregatedArtifacts.length} offloaded artifact(s) and ${totalCompactionCount} compaction record(s) in active session.`,
+          {
+            sessionId: host.sessionId,
+            compactionCount: totalCompactionCount,
+            compactedEntryCount: totalCompactedEntryCount,
+            latestSummary,
+            artifacts: aggregatedArtifacts,
           },
         )
       } catch (e) {
@@ -3932,13 +4076,30 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         const configuration = typeof args.configuration === 'string' && args.configuration.trim() ? args.configuration.trim() : null
         const theme: 'light' | 'dark' = args.theme === 'dark' ? 'dark' : 'light'
 
+        const isCancellationError = (err: unknown): boolean => {
+          if (host.getSignal?.()?.aborted) return true
+          if (!err || typeof err !== 'object') return false
+          const rec = err as { name?: unknown; code?: unknown; message?: unknown }
+          if (rec.name === 'AbortError' || rec.code === 'ABORT_ERR' || rec.code === 'ERR_ABORTED') return true
+          return typeof rec.message === 'string' && /\b(?:aborted|cancelled|canceled|stopped by user)\b/i.test(rec.message)
+        }
+        const throwIfCancelled = () => {
+          if (host.getSignal?.()?.aborted) {
+            throw Object.assign(new Error('Deliverable export was cancelled by user.'), { name: 'AbortError' })
+          }
+        }
+        throwIfCancelled()
+
         const bundleDir = await createRimeopticsSubdirectory(projectDir, 'deliverables', dirId)
         const relDir = `.rimeoptics/deliverables/${dirId}`
         const exportedSections: Record<string, unknown> = {}
+        const failedSections: Record<string, string> = {}
+        const succeededSections: string[] = []
         const filesCreated: string[] = []
         const warnings: string[] = []
 
         const runOneExport = async (fmt: 'zmx' | 'manufacturing' | 'tolerance-report') => {
+          throwIfCancelled()
           let tolCtx: Awaited<ReturnType<ToleranceService['resolveStudyForExport']>> | undefined
           if (fmt === 'tolerance-report') {
             if (!host.tolerance) throw new Error('Tolerance service is unavailable.')
@@ -3947,41 +4108,50 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
             const sensId = typeof args.sensitivityTaskId === 'string' && args.sensitivityTaskId.trim() ? args.sensitivityTaskId.trim() : undefined
             tolCtx = await host.tolerance.resolveStudyForExport(tolId, sensId)
           }
+          throwIfCancelled()
           const dest = join(bundleDir, fmt)
-          const res = await host.interop.exportProject(projectPath, bytes, dest, fmt, configuration, tolCtx)
+          const res = await host.interop.exportProject(projectPath, bytes, dest, fmt, configuration, tolCtx, host.getSignal?.())
+          throwIfCancelled()
           exportedSections[fmt] = {
             directory: `${relDir}/${fmt}`,
             lossStatus: res.loss?.status ?? null,
             lossEntriesCount: Array.isArray(res.loss?.entries) ? res.loss.entries.length : 0,
             files: res.files,
           }
+          succeededSections.push(fmt)
           for (const f of res.files) filesCreated.push(`${relDir}/${fmt}/${f}`)
         }
 
         if (format === 'zmx' || format === 'manufacturing' || format === 'tolerance-report') {
           await host.operations.run(`interop:export:${format}`, () => runOneExport(format))
         } else {
-          // bundle: attempt manufacturing + zmx + optional tolerance-report without letting one refusal hide the others
+          // bundle: attempt manufacturing + zmx + optional tolerance-report without letting one refusal hide the others,
+          // but abort immediately on user cancellation without launching subsequent subprocesses.
           for (const fmt of ['manufacturing', 'zmx'] as const) {
+            throwIfCancelled()
             try {
               await host.operations.run(`interop:export:${fmt}`, () => runOneExport(fmt))
             } catch (e) {
+              if (isCancellationError(e)) throw e
               const msg = e instanceof Error ? e.message : `${fmt} export failed.`
               warnings.push(`${fmt}: ${msg}`)
-              exportedSections[fmt] = { error: msg }
+              failedSections[fmt] = msg
             }
           }
           if (typeof args.toleranceTaskId === 'string' && args.toleranceTaskId.trim()) {
+            throwIfCancelled()
             try {
               await host.operations.run('interop:export:tolerance-report', () => runOneExport('tolerance-report'))
             } catch (e) {
+              if (isCancellationError(e)) throw e
               const msg = e instanceof Error ? e.message : 'tolerance-report export failed.'
               warnings.push(`tolerance-report: ${msg}`)
-              exportedSections['tolerance-report'] = { error: msg }
+              failedSections['tolerance-report'] = msg
             }
           }
         }
 
+        throwIfCancelled()
         const wantLayout = typeof args.includeLayoutSvg === 'boolean' ? args.includeLayoutSvg : format === 'bundle'
         if (wantLayout) {
           try {
@@ -3996,13 +4166,18 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
               showCallouts: true,
               showRays: true,
             })
+            throwIfCancelled()
             const layoutPath = join(bundleDir, 'layout.svg')
             await assertSafeRimeopticsWrite(projectDir, 'deliverables', layoutPath)
             await writeFile(layoutPath, layoutContent, 'utf8')
             filesCreated.push(`${relDir}/layout.svg`)
             exportedSections.layoutSvg = `${relDir}/layout.svg`
+            succeededSections.push('layoutSvg')
           } catch (e) {
-            warnings.push(`layout.svg: ${e instanceof Error ? e.message : 'Layout SVG generation failed.'}`)
+            if (isCancellationError(e)) throw e
+            const msg = e instanceof Error ? e.message : 'Layout SVG generation failed.'
+            warnings.push(`layout.svg: ${msg}`)
+            failedSections.layoutSvg = msg
           }
         }
 
@@ -4010,9 +4185,11 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
           const ids = args.analysisIds.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 8)
           const exportedSvgs: string[] = []
           for (const rawId of ids) {
+            throwIfCancelled()
             const id = rawId.trim()
             try {
               const answer = await host.workspace.analysisById(id)
+              throwIfCancelled()
               const svg = analysisSvg(answer)
               const safeAid = id.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 48)
               const fname = `analysis-${safeAid}.svg`
@@ -4022,12 +4199,19 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
               filesCreated.push(`${relDir}/${fname}`)
               exportedSvgs.push(`${relDir}/${fname}`)
             } catch (e) {
-              warnings.push(`analysis ${id}: ${e instanceof Error ? e.message : 'SVG export failed.'}`)
+              if (isCancellationError(e)) throw e
+              const msg = e instanceof Error ? e.message : 'SVG export failed.'
+              warnings.push(`analysis ${id}: ${msg}`)
+              failedSections[`analysis:${id}`] = msg
             }
           }
-          if (exportedSvgs.length > 0) exportedSections.analysisSvgs = exportedSvgs
+          if (exportedSvgs.length > 0) {
+            exportedSections.analysisSvgs = exportedSvgs
+            succeededSections.push('analysisSvgs')
+          }
         }
 
+        throwIfCancelled()
         const manifest = {
           schema: 'rimeoptics.deliverable-manifest',
           schemaVersion: 1,
@@ -4037,7 +4221,9 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
           inputSha256,
           configuration,
           deliverableRelativeDir: relDir,
+          succeededSections,
           sections: exportedSections,
+          failedSections,
           files: filesCreated,
           warnings,
         }
@@ -4046,15 +4232,39 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         await writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8')
         filesCreated.push(`${relDir}/DELIVERABLE_MANIFEST.json`)
 
+        const anySucceeded = succeededSections.length > 0
+        if (!anySucceeded) {
+          return {
+            result: {
+              success: false,
+              message: `Failed to export any ${format} deliverable section (${warnings.length} error(s)); diagnostic manifest written to ${relDir}/DELIVERABLE_MANIFEST.json. Active project JSON was not modified.`,
+              data: toJsonRecord({
+                deliverableDir: relDir,
+                manifestPath: `${relDir}/DELIVERABLE_MANIFEST.json`,
+                format,
+                inputSha256,
+                succeededSections,
+                sections: exportedSections,
+                failedSections,
+                files: filesCreated,
+                warnings,
+              }),
+            },
+            receipt: { operationId: dirId },
+          }
+        }
+
         return {
           result: {
-            success: filesCreated.length > 1 || Object.keys(exportedSections).length > 0,
-            message: `Exported ${format} deliverable into ${relDir} (${filesCreated.length} file(s)${warnings.length ? `, ${warnings.length} warning(s)` : ''}). Active project JSON was not modified.`,
+            success: true,
+            message: `Exported ${format} deliverable into ${relDir} (${succeededSections.length} section(s), ${filesCreated.length} file(s)${warnings.length ? `, ${warnings.length} warning(s)` : ''}). Active project JSON was not modified.`,
             data: toJsonRecord({
               deliverableDir: relDir,
               format,
               inputSha256,
+              succeededSections,
               sections: exportedSections,
+              failedSections,
               files: filesCreated,
               warnings,
             }),

@@ -649,6 +649,7 @@ export function WorkspaceApp() {
                 onProject={receive}
                 onLog={log}
                 onOpenedCopy={() => { pendingNotice.current = t('resources.projectOpened') }}
+                projectKey={project?.sessionId}
                 text={project?.text}
                 persistedState={resourceState}
                 onStateChange={setResourceState}

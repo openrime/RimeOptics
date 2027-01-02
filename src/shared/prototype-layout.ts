@@ -554,28 +554,39 @@ function clipSegmentToBox2D(
   ]
 }
 
-function clipPolylineToBox2D(
+export function clipPolylineToBox2D(
   pts: readonly [number, number][],
   xMin: number,
   xMax: number,
   yMin: number,
   yMax: number,
-): [number, number][] {
+): [number, number][][] {
   if (pts.length < 2) return []
-  const out: [number, number][] = []
+  const segments: [number, number][][] = []
+  let current: [number, number][] = []
   for (let i = 0; i < pts.length - 1; i++) {
     const seg = clipSegmentToBox2D(pts[i]!, pts[i + 1]!, xMin, xMax, yMin, yMax)
-    if (!seg) continue
-    const [a, b] = seg
-    const last = out.at(-1)
-    if (!last || Math.hypot(last[0] - a[0], last[1] - a[1]) > 1e-6) {
-      out.push(a)
+    if (!seg) {
+      if (current.length >= 2) segments.push(current)
+      current = []
+      continue
     }
-    if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-6) {
-      out.push(b)
+    const [a, b] = seg
+    if (Math.hypot(b[0] - a[0], b[1] - a[1]) <= 1e-6) {
+      continue
+    }
+    const last = current.at(-1)
+    if (!last) {
+      current = [a, b]
+    } else if (Math.hypot(last[0] - a[0], last[1] - a[1]) <= 1e-6) {
+      current.push(b)
+    } else {
+      if (current.length >= 2) segments.push(current)
+      current = [a, b]
     }
   }
-  return out
+  if (current.length >= 2) segments.push(current)
+  return segments
 }
 
 function pickNiceScaleBarMm(spanMm: number): number {
@@ -1946,11 +1957,18 @@ export function buildPrototypeLayout(
         ([z, t]) => z < clipZMin || z > clipZMax || t < clipTMin || t > clipTMax,
       )
       if (!hasOutlier) continue
-      const clipped = clipPolylineToBox2D(r.points, clipZMin, clipZMax, clipTMin, clipTMax)
-      if (clipped.length >= 2) {
-        r.points = clipped
-      } else {
+      const clippedSegments = clipPolylineToBox2D(r.points, clipZMin, clipZMax, clipTMin, clipTMax)
+      if (clippedSegments.length === 0) {
         rays.splice(i, 1)
+      } else if (clippedSegments.length === 1) {
+        r.points = clippedSegments[0]!
+      } else {
+        const replacement: PrototypeRayPolyline[] = clippedSegments.map((segPts, segIdx) => ({
+          ...r,
+          id: `${r.id}#seg${segIdx}`,
+          points: segPts,
+        }))
+        rays.splice(i, 1, ...replacement)
       }
     }
   }
