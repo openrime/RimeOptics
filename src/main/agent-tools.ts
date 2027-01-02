@@ -3,6 +3,8 @@ import { link, mkdir, mkdtemp, open, readFile, rm, unlink, writeFile } from 'nod
 import { basename, dirname, extname, join } from 'node:path'
 import {
   computeProposalDigest,
+  type AgentArtifactStore,
+  type AgentSessionStore,
   type ApprovalGate,
   type DurableAgentTool,
   type DurableToolExecution,
@@ -46,6 +48,9 @@ export interface OpticalToolHost {
   readonly tolerance?: ToleranceService
   readonly engineering?: EngineeringSuiteService
   readonly designTree?: DesignTreeService
+  readonly sessionStore?: AgentSessionStore
+  readonly artifactStore?: AgentArtifactStore
+  readonly sessionId?: string
   getBinding(): ExternalStateBinding | undefined
   getSignal?(): AbortSignal | undefined
   isAutoApproveEnabled?(): boolean
@@ -110,6 +115,22 @@ function explainRunExitCode(exitCode: number | null | undefined): string {
     case 3: return 'exit 3: execution incomplete (budget/ray-trace truncation); do not treat results as certified.'
     default: return `exit ${exitCode ?? 'null'}: check command stderr/diagnostics.`
   }
+}
+
+function isDirectlyMountedExclusiveModel(doc: any, modelId: string, users: readonly string[]): boolean {
+  if (users.length !== 1) return false
+  const soleInstanceId = users[0]!
+  const components = Array.isArray(doc?.components) ? doc.components : []
+  const matchingComponents = components.filter((c: any) => c?.instance_id === soleInstanceId)
+  if (matchingComponents.length !== 1) return false
+  if (matchingComponents[0]?.optical_model_id !== modelId) return false
+  const models = Array.isArray(doc?.optical_models) ? doc.optical_models : []
+  for (const entry of models) {
+    const members = entry?.model?.members
+    if (!Array.isArray(members)) continue
+    if (members.some((m: any) => m?.model_id === modelId)) return false
+  }
+  return true
 }
 
 function summarizeModelUsages(doc: any): Record<string, string[]> {
@@ -281,7 +302,7 @@ export function normalizeAgentAnalysisRequest(
           delete clone[stopKey]
         }
       }
-      for (const obsKey of ['observation_id', 'observationId'] as const) {
+      for (const obsKey of ['observation_id', 'observationId', 'monitor'] as const) {
         if (clone[obsKey] !== undefined) {
           if (out.monitor === undefined && typeof clone[obsKey] === 'string' && (clone[obsKey] as string).trim()) {
             out.monitor = (clone[obsKey] as string).trim()
@@ -289,8 +310,170 @@ export function normalizeAgentAnalysisRequest(
           delete clone[obsKey]
         }
       }
+      for (const cfgKey of ['configuration', 'configuration_id', 'configurationId'] as const) {
+        if (clone[cfgKey] !== undefined) {
+          if (out.configuration === undefined && typeof clone[cfgKey] === 'string' && (clone[cfgKey] as string).trim()) {
+            out.configuration = (clone[cfgKey] as string).trim()
+          }
+          delete clone[cfgKey]
+        }
+      }
       out[nestedKey] = clone
     }
+  }
+
+  const normalizeFieldItems = (rawFields: unknown): unknown => {
+    if (!Array.isArray(rawFields)) return rawFields
+    const usedIds = new Set<string>()
+    const nextUniqueId = (base: string): string => {
+      let candidate = base.replace(/[\x00-\x1f]/g, '').trim().slice(0, 120) || 'f0'
+      if (!usedIds.has(candidate)) {
+        usedIds.add(candidate)
+        return candidate
+      }
+      let n = 2
+      while (usedIds.has(`${candidate}_${n}`)) n++
+      const unique = `${candidate}_${n}`
+      usedIds.add(unique)
+      return unique
+    }
+    return rawFields.map((item, idx) => {
+      if (typeof item === 'number' && Number.isFinite(item)) {
+        return {
+          field_id: nextUniqueId(item === 0 ? 'on_axis' : `field_${idx}`),
+          angle_deg: item,
+          azimuth_deg: 0,
+        }
+      }
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item
+      const f = item as Record<string, unknown>
+      const rawAngle = f.angle_deg ?? f.angleDeg ?? f.angle ?? f.field_angle_deg ?? f.fieldAngleDeg ?? f.half_angle_deg ?? f.halfAngleDeg
+      const rawAz = f.azimuth_deg ?? f.azimuthDeg ?? f.azimuth ?? 0
+      const rawId = f.field_id ?? f.fieldId ?? f.id ?? f.name ?? f.label
+      const angle = typeof rawAngle === 'string' && rawAngle.trim() !== '' ? Number(rawAngle) : rawAngle
+      const azimuth = typeof rawAz === 'string' && rawAz.trim() !== '' ? Number(rawAz) : rawAz
+      const idBase = typeof rawId === 'string' && rawId.trim()
+        ? rawId.trim()
+        : (typeof angle === 'number' && angle === 0 ? 'on_axis' : `field_${idx}`)
+      return {
+        field_id: nextUniqueId(idBase),
+        angle_deg: angle,
+        azimuth_deg: azimuth,
+      }
+    })
+  }
+
+  if (out.sensor && typeof out.sensor === 'object' && !Array.isArray(out.sensor)) {
+    const s: Record<string, unknown> = { ...(out.sensor as Record<string, unknown>) }
+    for (const k of Object.keys(s)) {
+      if (s[k] === undefined || s[k] === null) delete s[k]
+    }
+    mapKeyAlias(s, 'spectrum', ['wavelengths_nm', 'wavelengthsNm', 'wavelengths', 'spectral_lines', 'spectralLines'])
+    mapKeyAlias(s, 'reference_wavelength_nm', ['referenceWavelengthNm', 'reference_wavelength', 'ref_wavelength_nm', 'refWavelengthNm'])
+    mapKeyAlias(s, 'frequencies_cyc_per_mm', ['frequenciesCycPerMm', 'spatial_frequencies_cyc_per_mm', 'spatial_frequencies', 'frequencies'])
+    mapKeyAlias(s, 'pupil_samples', ['pupilSamples', 'pupil_grid', 'pupilGrid', 'samples'])
+    mapKeyAlias(s, 'bulk_loss', ['bulkLoss'])
+
+    if (Array.isArray(s.spectrum)) {
+      s.spectrum = s.spectrum.map(item => {
+        if (typeof item === 'number' && Number.isFinite(item)) {
+          return { wavelength_nm: item, weight: 1 }
+        }
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return item
+        const l = item as Record<string, unknown>
+        const rawWl = l.wavelength_nm ?? l.wavelengthNm ?? l.wavelength ?? l.wl_nm
+        const rawW = l.weight ?? l.w ?? 1
+        return {
+          wavelength_nm: typeof rawWl === 'string' && rawWl.trim() !== '' ? Number(rawWl) : rawWl,
+          weight: typeof rawW === 'string' && rawW.trim() !== '' ? Number(rawW) : rawW,
+        }
+      })
+    } else if (typeof s.spectrum === 'number' && Number.isFinite(s.spectrum)) {
+      s.spectrum = [{ wavelength_nm: s.spectrum, weight: 1 }]
+    }
+
+    if (s.reference_wavelength_nm === undefined && Array.isArray(s.spectrum) && s.spectrum.length > 0) {
+      const validLines = s.spectrum.filter(
+        (l: any): l is { wavelength_nm: number; weight: number } =>
+          l && typeof l === 'object' && typeof l.wavelength_nm === 'number' && Number.isFinite(l.wavelength_nm),
+      )
+      if (validLines.length > 0) {
+        const sortedByWl = [...validLines].sort((a, b) => a.wavelength_nm - b.wavelength_nm)
+        const midLine = sortedByWl[Math.floor(sortedByWl.length / 2)]!
+        s.reference_wavelength_nm = midLine.wavelength_nm
+      }
+    } else if (typeof s.reference_wavelength_nm === 'string' && s.reference_wavelength_nm.trim() !== '') {
+      s.reference_wavelength_nm = Number(s.reference_wavelength_nm)
+    }
+
+    if (s.fields !== undefined) {
+      s.fields = normalizeFieldItems(s.fields)
+    } else {
+      s.fields = [{ field_id: 'on_axis', angle_deg: 0, azimuth_deg: 0 }]
+    }
+
+    if (typeof s.frequencies_cyc_per_mm === 'number' && Number.isFinite(s.frequencies_cyc_per_mm)) {
+      s.frequencies_cyc_per_mm = [s.frequencies_cyc_per_mm]
+    } else if (s.frequencies_cyc_per_mm === undefined) {
+      s.frequencies_cyc_per_mm = [10, 20, 40, 60]
+    }
+
+    if (typeof s.pupil_samples === 'number' && Number.isFinite(s.pupil_samples)) {
+      s.pupil_samples = [Math.round(s.pupil_samples)]
+    } else if (s.pupil_samples === undefined) {
+      s.pupil_samples = s.convergence !== undefined ? [17, 33] : [33]
+    }
+
+    if (s.convergence && typeof s.convergence === 'object' && !Array.isArray(s.convergence)) {
+      const c = s.convergence as Record<string, unknown>
+      const mtfAbs = c.mtf_absolute ?? c.mtfAbsolute ?? c.mtf ?? 0.02
+      const riAbs = c.relative_illumination_absolute ?? c.relativeIlluminationAbsolute ?? c.relative_illumination ?? 0.02
+      s.convergence = {
+        mtf_absolute: typeof mtfAbs === 'string' ? Number(mtfAbs) : mtfAbs,
+        relative_illumination_absolute: typeof riAbs === 'string' ? Number(riAbs) : riAbs,
+      }
+    }
+    out.sensor = s
+  }
+
+  if (out.chromatic && typeof out.chromatic === 'object' && !Array.isArray(out.chromatic)) {
+    const ch: Record<string, unknown> = { ...(out.chromatic as Record<string, unknown>) }
+    for (const k of Object.keys(ch)) {
+      if (ch[k] === undefined || ch[k] === null) delete ch[k]
+    }
+    mapKeyAlias(ch, 'wavelengths_nm', ['wavelengthsNm', 'wavelengths', 'spectrum'])
+    mapKeyAlias(ch, 'reference_wavelength_nm', ['referenceWavelengthNm', 'reference_wavelength', 'ref_wavelength_nm', 'refWavelengthNm'])
+    mapKeyAlias(ch, 'coaxial_tolerance', ['coaxialTolerance'])
+    if (Array.isArray(ch.wavelengths_nm)) {
+      const extracted = ch.wavelengths_nm.map(item => {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const raw = (item as Record<string, unknown>).wavelength_nm ?? (item as Record<string, unknown>).wavelength
+          return typeof raw === 'string' ? Number(raw) : raw
+        }
+        return typeof item === 'string' ? Number(item) : item
+      })
+      if (extracted.every(v => typeof v === 'number' && Number.isFinite(v))) {
+        ch.wavelengths_nm = [...new Set(extracted as number[])].sort((a, b) => a - b)
+      } else {
+        ch.wavelengths_nm = extracted
+      }
+    }
+    if (ch.reference_wavelength_nm === undefined && Array.isArray(ch.wavelengths_nm) && ch.wavelengths_nm.length > 0) {
+      ch.reference_wavelength_nm = ch.wavelengths_nm[Math.floor(ch.wavelengths_nm.length / 2)]
+    } else if (typeof ch.reference_wavelength_nm === 'string' && ch.reference_wavelength_nm.trim() !== '') {
+      ch.reference_wavelength_nm = Number(ch.reference_wavelength_nm)
+    }
+    if (ch.fields !== undefined) {
+      ch.fields = normalizeFieldItems(ch.fields)
+    }
+    if (ch.coaxial_tolerance && typeof ch.coaxial_tolerance === 'object' && !Array.isArray(ch.coaxial_tolerance)) {
+      const ct = ch.coaxial_tolerance as Record<string, unknown>
+      ch.coaxial_tolerance = {
+        lateral_mm: ct.lateral_mm ?? ct.lateralMm,
+        tilt_rad: ct.tilt_rad ?? ct.tiltRad,
+      }
+    }
+    out.chromatic = ch
   }
 
   if (typeof out.stop === 'string') {
@@ -626,7 +809,7 @@ export function normalizeAgentModelEdit(
     }
     if (out.scope === undefined && doc && typeof out.modelId === 'string') {
       const users = usages[out.modelId] ?? []
-      if (users.length === 1) {
+      if (isDirectlyMountedExclusiveModel(doc, out.modelId, users)) {
         out.scope = 'all'
       }
     }
@@ -1996,11 +2179,70 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         stop: { type: 'string', description: 'Optional qualified aperture stop face ID for sensor-imaging or chromatic-aberration. Omit when the project already declares a single APERTURE_STOP (Engine auto-detects it). Format: "<instanceId>/<surfaceId>" for standalone components (e.g. "L1/S1", "STOP/stop") or "<instanceId>/<memberId>-<surfaceId>" for COMPOUND assemblies (e.g. "LENS/STOP-stop", "LENS/L1-S1").' },
         sensor: {
           type: 'object',
-          description: 'Full multi-field/multi-wavelength sensor-imaging request: { spectrum, reference_wavelength_nm, fields, frequencies_cyc_per_mm, pupil_samples, convergence? }.',
+          description: 'Full multi-field/multi-wavelength sensor-imaging request. Exact shape: { spectrum: [{ wavelength_nm, weight }], reference_wavelength_nm, fields: [{ field_id, angle_deg, azimuth_deg }], frequencies_cyc_per_mm: number[], pupil_samples: number[], convergence?: { mtf_absolute, relative_illumination_absolute }, bulk_loss?: boolean }.',
+          properties: {
+            spectrum: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  wavelength_nm: { type: 'number' },
+                  weight: { type: 'number' },
+                },
+                required: ['wavelength_nm', 'weight'],
+              },
+            },
+            reference_wavelength_nm: { type: 'number' },
+            fields: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  field_id: { type: 'string' },
+                  angle_deg: { type: 'number' },
+                  azimuth_deg: { type: 'number' },
+                },
+                required: ['field_id', 'angle_deg', 'azimuth_deg'],
+              },
+            },
+            frequencies_cyc_per_mm: { type: 'array', items: { type: 'number' } },
+            pupil_samples: { type: 'array', items: { type: 'integer' } },
+            convergence: {
+              type: 'object',
+              properties: {
+                mtf_absolute: { type: 'number' },
+                relative_illumination_absolute: { type: 'number' },
+              },
+            },
+            bulk_loss: { type: 'boolean' },
+          },
         },
         chromatic: {
           type: 'object',
-          description: 'Full chromatic-aberration request: { wavelengths_nm, reference_wavelength_nm, fields }.',
+          description: 'Full chromatic-aberration request. Exact shape: { wavelengths_nm: number[] (strictly increasing), reference_wavelength_nm, fields: [{ field_id, angle_deg, azimuth_deg }], coaxial_tolerance?: { lateral_mm, tilt_rad } }.',
+          properties: {
+            wavelengths_nm: { type: 'array', items: { type: 'number' } },
+            reference_wavelength_nm: { type: 'number' },
+            fields: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  field_id: { type: 'string' },
+                  angle_deg: { type: 'number' },
+                  azimuth_deg: { type: 'number' },
+                },
+                required: ['field_id', 'angle_deg', 'azimuth_deg'],
+              },
+            },
+            coaxial_tolerance: {
+              type: 'object',
+              properties: {
+                lateral_mm: { type: 'number' },
+                tilt_rad: { type: 'number' },
+              },
+            },
+          },
         },
         throughFocus: {
           type: 'object',
@@ -2721,11 +2963,11 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const consultOpticalSkillTool: DurableAgentTool = {
     name: 'consult_optical_skill',
-    description: 'Read official os-optics-kit domain skill documentation installed in the private Python runtime (schema rules, sequential prescription import/export caveats, DFX public-screening rules, optimization & sweep contracts, tolerancing, ray-fans, diffraction imaging). Omit reference (or pass "list") to list available skill guides, or pass a guide path (e.g. "SKILL.md" or a reference page from the list).',
+    description: 'Read official os-optics-kit domain skill documentation installed in the private Python runtime (schema rules, sequential prescription import/export caveats, DFX public-screening rules, optimization & sweep contracts, tolerancing, ray-fans, diffraction imaging). Always call with reference="list" or "SKILL.md" first instead of guessing paths; exact examples include "guides/delivery/imaging.md", "tools/mtf.md", "tools/field.md", "tools/fans.md", "tools/dfx.md", "tools/tolerance.md", "tools/optimize.md", "tools/sweep.md", and "tools/node.md".',
     parameters: {
       type: 'object',
       properties: {
-        reference: { type: 'string', description: 'Optional skill reference name (e.g. "list", "SKILL.md", or a topic file returned by "list").' },
+        reference: { type: 'string', description: 'Optional skill reference name (e.g. "list", "SKILL.md", or an exact page returned by "list" such as "guides/delivery/imaging.md" or "tools/mtf.md").' },
       },
     },
     annotations: { readOnly: true, idempotent: true, executionMode: 'parallel' },
@@ -3076,10 +3318,151 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     },
   }
 
+  const readContextArtifactTool: DurableAgentTool = {
+    name: 'read_context_artifact',
+    description: 'Inspect or reload offloaded large tool-result artifacts and compacted earlier conversation history persisted by RimeAgent context management. Use mode="list" to list offloaded artifactIds and compaction summaries; pass artifactId (with optional jsonPath, offset, maxChars) to load an offloaded artifact; or use mode="compacted_history" (with optional offset, limit) to reload original compacted entries on demand.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['list', 'artifact', 'compacted_history'], description: 'Operation mode (defaults to "artifact" when artifactId is provided, else "list").' },
+        artifactId: { type: 'string', description: 'Exact artifactId from a truncated tool result (e.g. "context:...") or from mode="list".' },
+        jsonPath: { type: 'string', description: 'Optional dot-separated JSON path inside the artifact value (e.g. "data.elements" or "data.rays.0").' },
+        offset: { type: 'integer', description: 'Optional character offset (for artifact mode) or entry offset (for compacted_history mode).' },
+        maxChars: { type: 'integer', description: 'Optional maximum characters to return when reading an artifact (default 12000, max 32000).' },
+        limit: { type: 'integer', description: 'Optional maximum entries to return in compacted_history mode (default 12, max 40).' },
+      },
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'parallel' },
+    async execute(args) {
+      if (!host.sessionStore || !host.artifactStore || !host.sessionId) {
+        return failResult('Session context artifact store is unavailable.')
+      }
+      try {
+        const artifactId = typeof args.artifactId === 'string' && args.artifactId.trim() ? args.artifactId.trim() : ''
+        const mode = typeof args.mode === 'string' ? args.mode : (artifactId ? 'artifact' : 'list')
+
+        if (mode === 'artifact') {
+          if (!artifactId) return failResult('Provide artifactId to load an offloaded context artifact, or use mode="list".')
+          const art = await host.artifactStore.get(artifactId)
+          if (!art || art.sessionId !== host.sessionId) {
+            return failResult(`Context artifact '${artifactId}' was not found in the active session.`)
+          }
+          let target: unknown = art.value
+          if (typeof args.jsonPath === 'string' && args.jsonPath.trim()) {
+            const parts = args.jsonPath.trim().split('.').filter(Boolean)
+            for (const part of parts) {
+              if (Array.isArray(target) && /^\d+$/.test(part)) {
+                target = target[Number(part)]
+              } else if (target && typeof target === 'object' && Object.hasOwn(target, part)) {
+                target = (target as Record<string, unknown>)[part]
+              } else {
+                return failResult(`Path '${args.jsonPath}' was not found inside artifact '${artifactId}'.`)
+              }
+            }
+          }
+          const serialized = typeof target === 'string' ? target : JSON.stringify(target, null, 2)
+          const offset = typeof args.offset === 'number' && Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+          const maxChars = typeof args.maxChars === 'number' && Number.isSafeInteger(args.maxChars)
+            ? Math.max(500, Math.min(32_000, args.maxChars))
+            : 12_000
+          const slice = serialized.slice(offset, offset + maxChars)
+          const hasMore = offset + slice.length < serialized.length
+          return okResult(
+            `Loaded context artifact '${artifactId}' (${slice.length}/${serialized.length} chars, offset=${offset}${hasMore ? ', more available' : ''}).`,
+            {
+              artifactId,
+              totalChars: serialized.length,
+              offset,
+              returnedChars: slice.length,
+              hasMore,
+              nextOffset: hasMore ? offset + slice.length : null,
+              content: slice,
+            },
+          )
+        }
+
+        const snap = await host.sessionStore.load(host.sessionId)
+        const entries = snap?.entries ?? []
+        const compactions = entries.filter(e => e.kind === 'compaction')
+        const latestCompaction = compactions.at(-1)
+
+        if (mode === 'compacted_history') {
+          const compactedIds = new Set(latestCompaction && latestCompaction.kind === 'compaction' ? latestCompaction.compactedEntryIds : [])
+          const sourceEntries = entries.filter(
+            e =>
+              compactedIds.has(e.id) &&
+              (e.kind === 'user_message' || e.kind === 'assistant_message' || e.kind === 'tool_result'),
+          )
+          const offset = typeof args.offset === 'number' && Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+          const limit = typeof args.limit === 'number' && Number.isSafeInteger(args.limit)
+            ? Math.max(1, Math.min(40, args.limit))
+            : 12
+          const page = sourceEntries.slice(offset, offset + limit).map(e => {
+            if (e.kind === 'user_message') return { id: e.id, kind: e.kind, ts: e.ts, content: e.content.slice(0, 2000) }
+            if (e.kind === 'assistant_message') {
+              return {
+                id: e.id,
+                kind: e.kind,
+                ts: e.ts,
+                content: e.content.slice(0, 2000),
+                toolCalls: e.toolCalls?.map(tc => ({ id: tc.id, name: tc.function.name, arguments: tc.function.arguments.slice(0, 400) })),
+              }
+            }
+            if (e.kind === 'tool_result') {
+              return {
+                id: e.id,
+                kind: e.kind,
+                ts: e.ts,
+                toolCallId: e.toolCallId,
+                success: e.result.success,
+                message: e.result.message.slice(0, 1500),
+                ...(e.artifactId ? { artifactId: e.artifactId } : {}),
+              }
+            }
+            return { id: e.id, kind: e.kind, ts: e.ts }
+          })
+          return okResult(
+            `Loaded ${page.length} of ${sourceEntries.length} compacted history entries (offset=${offset}).`,
+            {
+              totalCompactedEntries: sourceEntries.length,
+              offset,
+              returned: page.length,
+              hasMore: offset + page.length < sourceEntries.length,
+              entries: page,
+            },
+          )
+        }
+
+        const artifacts = await host.artifactStore.list(host.sessionId)
+        let latestSummary: unknown = null
+        if (latestCompaction && latestCompaction.kind === 'compaction') {
+          try { latestSummary = JSON.parse(latestCompaction.summary) } catch { latestSummary = latestCompaction.summary }
+        }
+        return okResult(
+          `Found ${artifacts.length} offloaded artifact(s) and ${compactions.length} compaction record(s) in active session.`,
+          {
+            sessionId: host.sessionId,
+            compactionCount: compactions.length,
+            compactedEntryCount: latestCompaction && latestCompaction.kind === 'compaction' ? latestCompaction.compactedEntryIds.length : 0,
+            latestSummary,
+            artifacts: artifacts.map(a => ({
+              artifactId: a.artifactId,
+              contentType: a.contentType,
+              approxChars: JSON.stringify(a.value).length,
+            })),
+          },
+        )
+      } catch (e) {
+        return failResult(formatToolError(e, 'Failed to read session context artifact.'))
+      }
+    },
+  }
+
   return [
     inspectProjectTool,
     inspectModelTool,
     consultOpticalSkillTool,
+    readContextArtifactTool,
     inspectScientificInteropTool,
     prepareRuntimeTool,
     searchLensTool,

@@ -188,42 +188,52 @@ export interface ChromaticRequest {
 }
 
 export function validateSensor(value: unknown): asserts value is SensorRequest {
-  const object = (v: any, keys: string[]) => { if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !keys.includes(k))) throw new Error('Invalid sensor settings.'); return v }
+  const object = (v: any, keys: string[], label = 'sensor') => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`Invalid sensor settings. Expected object for ${label}.`)
+    const extra = Object.keys(v).filter(k => !keys.includes(k))
+    if (extra.length > 0) throw new Error(`Invalid sensor settings. Unexpected key(s) in ${label}: [${extra.join(', ')}]; allowed: [${keys.join(', ')}].`)
+    return v
+  }
   const n = (v: any, lo: number, hi: number) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi
   const list = (v: any, max: number) => { if (!Array.isArray(v) || !v.length || v.length > max) throw new Error('Invalid sensor list length.'); return v }
-  const s = object(value, ['spectrum', 'reference_wavelength_nm', 'fields', 'frequencies_cyc_per_mm', 'pupil_samples', 'convergence', 'bulk_loss'])
+  const s = object(value, ['spectrum', 'reference_wavelength_nm', 'fields', 'frequencies_cyc_per_mm', 'pupil_samples', 'convergence', 'bulk_loss'], 'sensor')
   if (s.bulk_loss !== undefined && typeof s.bulk_loss !== 'boolean') throw new Error('Invalid bulk_loss flag.')
   const lines = list(s.spectrum, 8), fields = list(s.fields, 16)
-  for (const l of lines) { object(l, ['wavelength_nm', 'weight']); if (!n(l.wavelength_nm, 100, 20000) || !n(l.weight, 1e-9, 1e6)) throw new Error('Invalid spectral line.') }
+  for (const l of lines) { object(l, ['wavelength_nm', 'weight'], 'sensor.spectrum[]'); if (!n(l.wavelength_nm, 100, 20000) || !n(l.weight, 1e-9, 1e6)) throw new Error('Invalid spectral line.') }
   if (!n(s.reference_wavelength_nm, 100, 20000)) throw new Error('Invalid reference wavelength.')
-  for (const f of fields) { object(f, ['field_id', 'angle_deg', 'azimuth_deg']); if (typeof f.field_id !== 'string' || !f.field_id.length || f.field_id.length > 128 || /[\x00-\x1f]/.test(f.field_id) || !n(f.angle_deg, 0, 89) || !n(f.azimuth_deg, -360, 360)) throw new Error('Invalid field.') }
+  for (const f of fields) { object(f, ['field_id', 'angle_deg', 'azimuth_deg'], 'sensor.fields[]'); if (typeof f.field_id !== 'string' || !f.field_id.length || f.field_id.length > 128 || /[\x00-\x1f]/.test(f.field_id) || !n(f.angle_deg, 0, 89) || !n(f.azimuth_deg, -360, 360)) throw new Error('Invalid field.') }
   if (new Set(lines.map(l => l.wavelength_nm)).size !== lines.length || new Set(fields.map(f => f.field_id)).size !== fields.length) throw new Error('Duplicate wavelength or field identity.')
   for (const [key, max, lo, hi] of [['frequencies_cyc_per_mm', 32, 0.001, 10000], ['pupil_samples', 4, 16, 257]] as const) {
     const values = list(s[key], max)
     if (values.some((v, i) => !n(v, lo, hi) || (key === 'pupil_samples' && !Number.isInteger(v)) || (i > 0 && v <= values[i - 1]))) throw new Error('Frequency grid and pupil densities must strictly increase within supported workbench limits.')
   }
-  if (s.convergence !== undefined) { object(s.convergence, ['mtf_absolute', 'relative_illumination_absolute']); if (!n(s.convergence.mtf_absolute, 0.000001, 0.99) || !n(s.convergence.relative_illumination_absolute, 0.000001, 0.99) || s.pupil_samples.length < 2) throw new Error('Convergence requires two densities and positive tolerances below one.') }
+  if (s.convergence !== undefined) { object(s.convergence, ['mtf_absolute', 'relative_illumination_absolute'], 'sensor.convergence'); if (!n(s.convergence.mtf_absolute, 0.000001, 0.99) || !n(s.convergence.relative_illumination_absolute, 0.000001, 0.99) || s.pupil_samples.length < 2) throw new Error('Convergence requires two densities and positive tolerances below one.') }
 }
 
 export function validateChromatic(value: unknown): asserts value is ChromaticRequest {
-  const object = (v: any, keys: string[]) => { if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !keys.includes(k))) throw new Error('Invalid chromatic settings.'); return v }
+  const object = (v: any, keys: string[], label = 'chromatic') => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error(`Invalid chromatic settings. Expected object for ${label}.`)
+    const extra = Object.keys(v).filter(k => !keys.includes(k))
+    if (extra.length > 0) throw new Error(`Invalid chromatic settings. Unexpected key(s) in ${label}: [${extra.join(', ')}]; allowed: [${keys.join(', ')}].`)
+    return v
+  }
   const n = (v: any, lo: number, hi: number) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi
   const list = (v: any, min: number, max: number) => { if (!Array.isArray(v) || v.length < min || v.length > max) throw new Error('Invalid chromatic list length.'); return v }
-  const c = object(value, ['wavelengths_nm', 'reference_wavelength_nm', 'fields', 'coaxial_tolerance'])
+  const c = object(value, ['wavelengths_nm', 'reference_wavelength_nm', 'fields', 'coaxial_tolerance'], 'chromatic')
   const wavelengths = list(c.wavelengths_nm, 2, 8)
   if (wavelengths.some((w, i) => !n(w, 100, 20000) || (i > 0 && w <= wavelengths[i - 1]))) {
     throw new Error('Chromatic wavelengths must strictly increase within 100..20000 nm.')
   }
   if (!n(c.reference_wavelength_nm, 100, 20000)) throw new Error('Invalid reference wavelength.')
   if (c.coaxial_tolerance !== undefined) {
-    object(c.coaxial_tolerance, ['lateral_mm', 'tilt_rad'])
+    object(c.coaxial_tolerance, ['lateral_mm', 'tilt_rad'], 'chromatic.coaxial_tolerance')
     if (!n(c.coaxial_tolerance.lateral_mm, 1e-6, 10) || !n(c.coaxial_tolerance.tilt_rad, 1e-6, 0.2)) {
       throw new Error('Invalid coaxial tolerance bounds.')
     }
   }
   const fields = list(c.fields, 1, 16)
   for (const f of fields) {
-    object(f, ['field_id', 'angle_deg', 'azimuth_deg'])
+    object(f, ['field_id', 'angle_deg', 'azimuth_deg'], 'chromatic.fields[]')
     if (typeof f.field_id !== 'string' || !f.field_id.length || f.field_id.length > 128 || /[\x00-\x1f]/.test(f.field_id) || !n(f.angle_deg, 0, 89) || !n(f.azimuth_deg, -360, 360)) {
       throw new Error('Invalid field.')
     }

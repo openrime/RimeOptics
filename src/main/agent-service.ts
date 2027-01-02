@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import {
+  agentToolToDefinition,
   createAgentRuntime,
+  createContextManager,
   ExpertRoleRegistry,
   normalizeError,
   registerLLMBackendFor,
@@ -20,8 +22,11 @@ import {
   type AgentWorkbenchContext,
 } from '../shared/agent-context'
 import {
+  DEFAULT_AGENT_CONTEXT_TOKENS,
+  DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
   extractAgentErrorMessage,
   type AgentChatItem,
+  type AgentContextStatus,
   type AgentPendingApproval,
   type AgentProposalPayload,
   type AgentProviderUpdate,
@@ -269,6 +274,7 @@ function ensureOpticsExpertRole(): void {
       '4. 镜头库证据纪律：search_lens_library 中的 UNCONFIRMED 代表索引缺失该指标证据，绝不能当作 0 或已满足约束；几何光线交点 (rays) 与瞳面 OPD (wavefront) 不得表述为衍射 PSF；Kit 优化候选必须检查 verificationPassed (REPRODUCED + dense 验证)。',
       '5. 执行与审批策略：只读检索、技能文档查询、仿真/波动与鬼像分析、DFX 筛查、参数扫描、公差评估与优化工具可直接自动触发；项目修改工具（load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate）默认启用免弹卡自动执行（每次写入均经过 Engine 正逆校验、自动生成备份并纳入 Ctrl+Z 撤销栈）；若用户手动切回“逐项审批”模式，则会自动挂起生成差异审批卡等待确认。',
       '6. 设计结果必须落地同步至左侧工作台（禁止仅在聊天输出文字处方）：当用户要求设计、选型、缩放或修改光学系统（如鱼眼镜头、成像物镜、激光扩束光路等）时，严禁只在对话中打印参数表就结束！必须将设计真正落地写入当前工作台项目：(a) 从 2,803 份处方库或 21 个 Kit 案例选型改造时，调用 load_library_resource_to_workspace（可用 scaleFactor = 目标焦距/库焦距 等比缩放几何与非球面系数，并用 observationHalfWidthMm/observationHalfHeightMm 或 observationRadiusMm 设定目标传感器靶面）；(b) 自主构建全新多片顺序处方或批量修改参数时，调用 apply_native_project_design（支持 zmxPrescription 顺序处方自动编译为 opensci.project 2.0、kitEdits 批量原子编辑或完整 projectJson）；(c) 单参数微调用 edit_optical_model 或 edit_component_pose。设计写入获批后，必须在同一轮紧接着调用 run_simulation（以及必要的 analyze_simulation），确保左侧项目树与中央“原生组件 / 光路 / 分析”视图完整同步最新设计结果！',
+      '7. 端到端完整交付与不可行判定纪律（禁止半途而废或无总结静默结束）：一旦用户布置了光学设计/优化/改造任务，必须在同一轮内自主推进完整闭环——完成方案选型或构建、落地写入工作台、迭代调参/优化并运行仿真与关键像质分析；切勿仅检查模型或做完单次扫描就提前停止！任务收尾前必须基于最新实测数据给出清晰完整的中文交付报告，明确落入以下两类结论之一：(a) 可行并已交付完整设计——说明设计已完成、列出已落地结构/材料改动、逐项对照用户约束汇报实测光学指标与达标判定及残余工程权衡；(b) 明确判定在现有约束下无法同时满足——引用实测像差/口径/总长/玻璃/渐晕证据说明冲突根源，并给出可量化、可执行的条件放宽或改型建议（例如增加镜片数、放宽 F/# 或视场/总长、允许非球面或特定玻璃体系、调整靶面或 MTF 门槛），明确告知用户如何修改条件才能得到可行设计。当工具结果被上下文管理卸出到 artifactId 或历史已被自动压缩时，可随时调用 read_context_artifact 按需重新加载完整数据。',
     ].join('\n'),
     systemPromptAdditionEn: [
       'You are the built-in optical engineering assistant inside the RimeOptics desktop workbench, powered by os-optics (Engine), os-optics-kit, and os-optics-lens.',
@@ -279,6 +285,7 @@ function ensureOpticsExpertRole(): void {
       '4. Evidence discipline: UNCONFIRMED in lens search means missing indexed evidence, NEVER zero; geometric ray intersections and pupil wavefront OPD are NOT diffraction PSF; Kit optimization candidates require verificationPassed (REPRODUCED + dense feasibility).',
       '5. Execution & approval policy: read-only, skill-reference, simulation, wave-aberration, DFX, sweep, tolerance, and optimization tools always execute automatically; project-mutating tools (load_library_resource_to_workspace, apply_native_project_design, edit_component_pose, edit_optical_model, adopt_optimization_candidate) also auto-execute by default (every write is Engine-validated with backup & Ctrl+Z undo) without interrupting the user with approval cards, unless the user explicitly switches to manual approval mode.',
       '6. Mandatory workspace materialization (NEVER leave a design only as chat text): whenever the user asks to design, select, scale, or modify an optical system, you MUST materialize the resulting design into the active RimeOptics workspace—use load_library_resource_to_workspace (supports uniform focal scaling via scaleFactor = targetEfl / libraryEfl and sensor sizing via observationHalfWidthMm/observationHalfHeightMm or observationRadiusMm), apply_native_project_design (supports compiling sequential zmxPrescription text into opensci.project 2.0, atomic kitEdits batches, or complete projectJson), edit_optical_model, or edit_component_pose. Immediately after the design is approved and loaded, call run_simulation (and analyze_simulation when relevant) in the same turn so the left Project Explorer and central Design / Optical Path / Analysis views synchronize live.',
+      '7. End-to-end delivery & infeasibility contract (NEVER stop midway or silently after tools): once assigned a design/optimization task, autonomously drive the full loop to completion—select or construct the prescription, materialize it in the workspace, iterate optimization/refinement, and verify with run_simulation and key analyze_simulation checks. Before finishing, ALWAYS deliver one of two explicit verdicts grounded in the latest measured data: (a) Complete feasible design delivered—summarize materialized geometry/materials, measured optical metrics vs every user constraint with pass/fail verdicts, and remaining trade-offs; OR (b) Constraints explicitly infeasible—explain precisely which requirements conflict using measured simulation/aberration/aperture/TTL evidence, and give concrete, quantified recommendations on how to relax or modify the requirements (e.g., element count, F/#, FOV, TTL, aspheres, glass families, sensor size, or MTF target) to reach a feasible design. Whenever large tool outputs are offloaded to an artifactId or earlier history is compacted, call read_context_artifact to reload details on demand.',
     ].join('\n'),
   })
   roleRegistered = true
@@ -305,6 +312,25 @@ export interface AgentServiceOptions {
   readonly emitProjectChanged: (result: ProjectResult) => void
   readonly emitProgress: (text: string) => void
   readonly promptNewProjectPath?: (suggestedFilename: string) => Promise<string | null>
+}
+
+function endedWithoutFinalSummary(entries: readonly AgentSessionEntry[], headRunId: string | null): boolean {
+  if (!headRunId) return false
+  const headStartIdx = entries.findLastIndex(e => e.kind === 'run_started' && e.runId === headRunId)
+  if (headStartIdx < 0) return false
+  const headEntries = entries.slice(headStartIdx)
+  let lastToolResultIdx = -1
+  for (let i = 0; i < headEntries.length; i++) {
+    if (headEntries[i]!.kind === 'tool_result') lastToolResultIdx = i
+  }
+  if (lastToolResultIdx < 0) return false
+  for (let i = lastToolResultIdx + 1; i < headEntries.length; i++) {
+    const entry = headEntries[i]!
+    if (entry.kind === 'assistant_message' && entry.content.trim().length > 0) {
+      return false
+    }
+  }
+  return true
 }
 
 function sameExternalBinding(a: ExternalStateBinding | undefined, b: ExternalStateBinding | undefined): boolean {
@@ -363,6 +389,7 @@ export interface SessionContinuationSeed {
   initialMessages: AgentMessage[]
   continuationPrompt: string
   danglingToolNames: string[]
+  carriedSummary?: string
 }
 
 export function buildContinuationSeedFromEntries(
@@ -370,13 +397,21 @@ export function buildContinuationSeedFromEntries(
   locale: Locale,
   options?: { forResumeFallback?: boolean },
 ): SessionContinuationSeed {
+  const lastCompaction = entries.findLast(
+    (e): e is Extract<AgentSessionEntry, { kind: 'compaction' }> => e.kind === 'compaction',
+  )
+  const compactedIdSet = new Set(lastCompaction?.compactedEntryIds ?? [])
+  const carriedSummary = lastCompaction?.summary
+
   const relevant = entries.filter(
     (
       e,
     ): e is Extract<
       AgentSessionEntry,
       { kind: 'user_message' | 'assistant_message' | 'tool_result' }
-    > => e.kind === 'user_message' || e.kind === 'assistant_message' || e.kind === 'tool_result',
+    > =>
+      !compactedIdSet.has(e.id) &&
+      (e.kind === 'user_message' || e.kind === 'assistant_message' || e.kind === 'tool_result'),
   )
   const nonce = randomUUID().replace(/-/g, '').slice(0, 10)
   let callCounter = 0
@@ -533,6 +568,7 @@ export function buildContinuationSeedFromEntries(
     initialMessages: out,
     continuationPrompt,
     danglingToolNames,
+    ...(carriedSummary ? { carriedSummary } : {}),
   }
 }
 
@@ -564,7 +600,7 @@ export class AgentService {
     runtime: AgentRuntime
     controller: AbortController
   } | null = null
-  private recoveryAbortController: AbortController | null = null
+  private runLifecycleAbortController: AbortController | null = null
   private readonly maxMidStreamRecoveries: number
   private readonly midStreamRecoveryDelayMs: number
 
@@ -634,7 +670,7 @@ export class AgentService {
     if (!this.activeProjectLatestRun()) {
       this.latestRunSummary = null
     }
-    if (this.activeRun) return
+    if (this.hasActiveExecution()) return
     if (await this.workbenchHasUnfinishedRun()) {
       await this.workbenchStores.createNewSession()
     }
@@ -793,11 +829,25 @@ export class AgentService {
     }
   }
 
+  private computeContextConfig(llmConfig: Parameters<typeof createAgentRuntime>[0]['llmConfig']) {
+    const contextTokens = llmConfig.contextLength ?? DEFAULT_AGENT_CONTEXT_TOKENS
+    const maxOutputTokens = llmConfig.maxOutputTokens ?? DEFAULT_AGENT_MAX_OUTPUT_TOKENS
+    const reserveOutputTokens = Math.min(maxOutputTokens, Math.max(1024, Math.floor(contextTokens / 4)))
+    const maxToolResultTokens = Math.min(16_384, Math.max(4_096, Math.floor(contextTokens * 0.02)))
+    return {
+      contextTokens,
+      reserveOutputTokens,
+      compactTriggerRatio: 0.8,
+      maxToolResultTokens,
+    }
+  }
+
   private createRuntimeInstance(
     stores: ManagedAgentWorkspaceStores,
     sessionId: string,
     llmConfig: Parameters<typeof createAgentRuntime>[0]['llmConfig'],
     initialMessages?: readonly AgentMessage[],
+    carriedSummary?: string,
   ): AgentRuntime {
     const toolHost = {
       workspace: this.options.workspace,
@@ -807,8 +857,11 @@ export class AgentService {
       tolerance: this.options.tolerance,
       engineering: this.options.engineering,
       designTree: this.options.designTree,
+      sessionStore: stores.sessionStore,
+      artifactStore: stores.artifactStore,
+      sessionId,
       getBinding: () => this.currentBindingSync(stores),
-      getSignal: () => this.activeRun?.controller.signal,
+      getSignal: () => this.activeRun?.controller.signal ?? this.runLifecycleAbortController?.signal,
       isAutoApproveEnabled: () => this.providerStore.isAutoApproveEnabled(),
       onRuntimePrepared: async () => { await this.refreshCachedEnvId() },
       onProgress: (text: string) => this.options.emitProgress(text),
@@ -836,6 +889,18 @@ export class AgentService {
     const tools = createOpticalTools(toolHost)
     const approval = createOpticalApprovalGate(toolHost)
     const locale = this.options.getLocale() === 'zh-CN' ? 'zh' : 'en'
+    const contextConfig = this.computeContextConfig(llmConfig)
+    const CORE_OVERFLOW_TOOLS = new Set([
+      'inspect_project',
+      'inspect_optical_model',
+      'read_context_artifact',
+      'run_simulation',
+      'analyze_simulation',
+      'edit_optical_model',
+      'apply_native_project_design',
+      'load_library_resource_to_workspace',
+      'run_kit_optimization',
+    ])
 
     return createAgentRuntime({
       sessionId,
@@ -847,18 +912,28 @@ export class AgentService {
       tools,
       approval,
       ...(initialMessages && initialMessages.length > 0 ? { initialMessages: [...initialMessages] } : {}),
+      ...(carriedSummary
+        ? {
+            customLayers: [
+              {
+                id: 'carried-compaction-summary',
+                content: `Historical conversation summary carried from prior compacted session:\n${carriedSummary}`,
+                priority: 26,
+              },
+            ],
+          }
+        : {}),
       executor: { parallelReadOnly: true },
       maxIterations: AGENT_MAX_ITERATIONS,
       locale,
-      context: {
-        contextTokens: 65536,
-        reserveOutputTokens: 4096,
-        compactTriggerRatio: 0.8,
-        maxToolResultTokens: 2500,
-      },
+      context: contextConfig,
       hooks: {
         getHostSnapshot: () => this.getHostSnapshotSync(stores),
         summarizeContext: input => summarizeCompactedContext(input),
+        filterTools: availableTools =>
+          availableTools
+            .map(t => t.function.name)
+            .filter(name => CORE_OVERFLOW_TOOLS.has(name)),
         buildErrorRecovery: failures => {
           const hints: string[] = []
           for (const f of failures) {
@@ -945,12 +1020,25 @@ export class AgentService {
           text: `Run interrupted (${entry.cause}).`,
         })
       } else if (entry.kind === 'compaction') {
+        let goalHint = ''
+        try {
+          const parsedSummary = JSON.parse(entry.summary) as Partial<ContextSummary>
+          if (typeof parsedSummary.goal === 'string' && parsedSummary.goal.trim()) {
+            goalHint = this.options.getLocale() === 'zh-CN'
+              ? `（目标：${compactLine(parsedSummary.goal, 80)}）`
+              : ` (goal: ${compactLine(parsedSummary.goal, 80)})`
+          }
+        } catch {
+          // ignore malformed summary preview
+        }
         items.push({
           kind: 'system_note',
           id: entry.id,
           ts: entry.ts,
           tone: 'info',
-          text: `Compacted ${entry.compactedEntryIds.length} earlier history entries.`,
+          text: this.options.getLocale() === 'zh-CN'
+            ? `已自动压缩前 ${entry.compactedEntryIds.length} 条历史上下文并加载结构化摘要${goalHint}。`
+            : `Compacted ${entry.compactedEntryIds.length} earlier history entries and loaded structured summary${goalHint}.`,
         })
       }
     }
@@ -1017,11 +1105,70 @@ export class AgentService {
       state = 'settled'
       if (headRunId) {
         const failedEntry = headEntries.findLast(e => e.kind === 'run_failed' && e.runId === headRunId)
+        const completedEntry = headEntries.findLast(e => e.kind === 'run_completed' && e.runId === headRunId)
         if (failedEntry && failedEntry.kind === 'run_failed' && isRetryableTransportError(failedEntry.error)) {
           staleBindingConflict = await this.computeStaleBindingForRun(stores, sessionId, headRunId, currentBinding)
           if (!staleBindingConflict) resumableRunId = headRunId
+        } else if (completedEntry && completedEntry.kind === 'run_completed') {
+          if (completedEntry.reason === 'max_iterations') {
+            staleBindingConflict = await this.computeStaleBindingForRun(stores, sessionId, headRunId, currentBinding)
+            if (!staleBindingConflict) resumableRunId = headRunId
+            items.push({
+              kind: 'system_note',
+              id: `note_max_iter_${completedEntry.id}`,
+              ts: completedEntry.ts,
+              tone: 'warning',
+              text: this.options.getLocale() === 'zh-CN'
+                ? `已达到单轮最大工具迭代上限（${completedEntry.iterations} 轮），设计流程尚未完结；可点击下方“继续运行”或发送指令继续。`
+                : `Reached the per-run tool iteration limit (${completedEntry.iterations} iterations) before finishing; click "Resume" below or send a follow-up message to continue.`,
+            })
+          } else if (endedWithoutFinalSummary(entries, headRunId)) {
+            staleBindingConflict = await this.computeStaleBindingForRun(stores, sessionId, headRunId, currentBinding)
+            if (!staleBindingConflict) resumableRunId = headRunId
+            items.push({
+              kind: 'system_note',
+              id: `note_incomplete_${completedEntry.id}`,
+              ts: completedEntry.ts,
+              tone: 'warning',
+              text: this.options.getLocale() === 'zh-CN'
+                ? '本轮工具执行结束后模型未返回最终结论或后续步骤，设计流程可能尚未完成。可点击下方“继续运行”或发送指令继续。'
+                : 'The run ended after tool execution without a final summary or next step; the design workflow may be incomplete. Click "Resume" below or send a follow-up message to continue.',
+            })
+          }
         }
       }
+    }
+
+    const contextTokens = provider.contextTokens ?? DEFAULT_AGENT_CONTEXT_TOKENS
+    const maxOutputTokens = provider.maxOutputTokens ?? DEFAULT_AGENT_MAX_OUTPUT_TOKENS
+    const reserveOutputTokens = Math.min(maxOutputTokens, Math.max(1024, Math.floor(contextTokens / 4)))
+    const inputTokens = Math.max(1, contextTokens - reserveOutputTokens)
+    const triggerTokens = Math.floor(inputTokens * 0.8)
+    const compactions = entries.filter(
+      (e): e is Extract<AgentSessionEntry, { kind: 'compaction' }> => e.kind === 'compaction',
+    )
+    const lastCompaction = compactions.at(-1)
+    const compactedIdSet = new Set(lastCompaction?.compactedEntryIds ?? [])
+    let activeChars = lastCompaction ? lastCompaction.summary.length : 0
+    for (const e of entries) {
+      if (compactedIdSet.has(e.id)) continue
+      if (e.kind === 'user_message') activeChars += e.content.length
+      else if (e.kind === 'assistant_message') {
+        activeChars += e.content.length
+        if (e.toolCalls) activeChars += JSON.stringify(e.toolCalls).length
+      } else if (e.kind === 'tool_result') {
+        activeChars += Math.min(JSON.stringify(e.result).length, 65_536)
+      }
+    }
+    const artifacts = await stores.artifactStore.list(sessionId).catch(() => [])
+    const contextStatus: AgentContextStatus = {
+      contextTokens,
+      reserveOutputTokens,
+      triggerTokens,
+      estimatedUsedTokens: Math.ceil(activeChars / 4),
+      compactionCount: compactions.length,
+      compactedEntryCount: lastCompaction ? lastCompaction.compactedEntryIds.length : 0,
+      artifactCount: artifacts.length,
     }
 
     return {
@@ -1037,6 +1184,7 @@ export class AgentService {
       staleBindingConflict,
       pendingApproval,
       autoApprove: this.providerStore.isAutoApproveEnabled(),
+      contextStatus,
       items,
       provider,
     }
@@ -1051,8 +1199,12 @@ export class AgentService {
     return this.projectEntriesToView(stores, sessionId, snap?.entries ?? [], provider)
   }
 
+  private hasActiveExecution(): boolean {
+    return Boolean(this.activeRun || this.runLifecycleAbortController)
+  }
+
   async setProvider(update: AgentProviderUpdate): Promise<AgentProviderView> {
-    if (this.activeRun) throw new Error('Stop the active Agent run before changing LLM provider settings.')
+    if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before changing LLM provider settings.')
     return this.providerStore.update(update)
   }
 
@@ -1061,12 +1213,17 @@ export class AgentService {
   }
 
   abort(): void {
-    if (this.recoveryAbortController) {
-      this.recoveryAbortController.abort('Stopped by user')
+    const wasActive = this.hasActiveExecution()
+    if (this.runLifecycleAbortController && !this.runLifecycleAbortController.signal.aborted) {
+      this.runLifecycleAbortController.abort('Stopped by user')
     }
-    if (!this.activeRun) return
-    this.activeRun.controller.abort('Stopped by user')
-    this.activeRun.runtime.abort('Stopped by user')
+    if (this.activeRun) {
+      if (!this.activeRun.controller.signal.aborted) {
+        this.activeRun.controller.abort('Stopped by user')
+      }
+      this.activeRun.runtime.abort('Stopped by user')
+    }
+    if (!wasActive) return
     const opId = this.options.operations.activeId()
     if (opId) {
       void this.options.operations.cancel(opId).catch(() => {})
@@ -1123,11 +1280,12 @@ export class AgentService {
     runtime: AgentRuntime,
     generator: AsyncGenerator<AgentRuntimeEvent>,
     controller: AbortController,
-  ): Promise<{ runId: string | null; failedError: unknown | null; aborted: boolean }> {
+  ): Promise<{ runId: string | null; failedError: unknown | null; completedReason: string | null; aborted: boolean }> {
     const active = { sessionId, runId: null as string | null, runtime, controller }
     this.activeRun = active
     const callNames = new Map<string, string>()
     let failedError: unknown | null = null
+    let completedReason: string | null = null
     const provider = await this.providerStore.getView()
     const emitLiveStateSnapshot = async () => {
       try {
@@ -1183,15 +1341,25 @@ export class AgentService {
             message: String(p.result.message ?? ''),
           })
           await emitLiveStateSnapshot()
+        } else if (event.type === 'compaction_completed') {
+          const dropped = typeof p?.droppedEntries === 'number' ? p.droppedEntries : 0
+          this.options.emitProgress(
+            this.options.getLocale() === 'zh-CN'
+              ? `上下文已达压缩阈值，已自动压缩 ${dropped} 条历史记录并加载摘要继续…`
+              : `Context threshold reached; automatically compacted ${dropped} entries and loaded summary…`,
+          )
+          await emitLiveStateSnapshot()
         } else if (event.type === 'run_failed') {
           failedError = p?.error ?? new Error('Model request failed')
+        } else if (event.type === 'run_completed') {
+          completedReason = typeof p?.reason === 'string' ? p.reason : 'response'
         }
       }
     } finally {
       if (this.activeRun === active) this.activeRun = null
     }
 
-    return { runId: active.runId, failedError, aborted: controller.signal.aborted }
+    return { runId: active.runId, failedError, completedReason, aborted: controller.signal.aborted }
   }
 
   private async consumeStreamWithRecovery(
@@ -1206,9 +1374,11 @@ export class AgentService {
     let currentSessionId = sessionId
     let currentRuntime = runtime
     let currentGenerator = generator
-    let currentController = controller
+    const currentController = controller
+    let summaryContinuationAttempts = 0
 
     for (let recovery = 0; ; recovery++) {
+      if (currentController.signal.aborted) break
       const bindingBefore = this.currentBindingSync(currentStores)
       const outcome = await this.consumeStreamAttempt(
         currentStores,
@@ -1221,6 +1391,7 @@ export class AgentService {
       if (
         outcome.failedError !== null &&
         !outcome.aborted &&
+        !currentController.signal.aborted &&
         recovery < this.maxMidStreamRecoveries &&
         isRetryableTransportError(outcome.failedError)
       ) {
@@ -1230,7 +1401,7 @@ export class AgentService {
           outcome.runId,
           bindingBefore,
         )
-        if (staleBinding) {
+        if (staleBinding || currentController.signal.aborted) {
           break
         }
         const errText = extractAgentErrorMessage(outcome.failedError, 'Connection closed')
@@ -1240,26 +1411,96 @@ export class AgentService {
             ? `流式连接中断（${errText}），正在自动恢复并续接（${recovery + 1}/${this.maxMidStreamRecoveries}）…`
             : `Stream interrupted (${errText}); automatically recovering and continuing (${recovery + 1}/${this.maxMidStreamRecoveries})…`,
         )
-        const waitController = new AbortController()
-        this.recoveryAbortController = waitController
         try {
-          await this.delayForRecovery(waitMs, waitController)
+          await this.delayForRecovery(waitMs, currentController)
         } catch {
           break
-        } finally {
-          if (this.recoveryAbortController === waitController) this.recoveryAbortController = null
+        }
+        if (currentController.signal.aborted) {
+          break
         }
 
-        const rotated = await this.closeUnfinishedSessionAndRotate(currentStores, currentSessionId)
+        const rotated = await this.closeUnfinishedSessionAndRotate(
+          currentStores,
+          currentSessionId,
+          undefined,
+          currentController.signal,
+        )
+        if (!rotated || currentController.signal.aborted) {
+          break
+        }
         currentStores = rotated.targetStores
         currentSessionId = rotated.nextSessionId
         const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
           forResumeFallback: true,
         })
-        currentRuntime = this.createRuntimeInstance(currentStores, currentSessionId, boundConfig, seed.initialMessages)
-        currentController = new AbortController()
+        if (currentController.signal.aborted) {
+          break
+        }
+        currentRuntime = this.createRuntimeInstance(
+          currentStores,
+          currentSessionId,
+          boundConfig,
+          seed.initialMessages,
+          seed.carriedSummary,
+        )
         currentGenerator = currentRuntime.run(seed.continuationPrompt, currentController.signal)
         continue
+      }
+
+      if (
+        outcome.failedError === null &&
+        !outcome.aborted &&
+        !currentController.signal.aborted &&
+        outcome.completedReason === 'response' &&
+        summaryContinuationAttempts < 1
+      ) {
+        const snap = await currentStores.sessionStore.load(currentSessionId)
+        if (endedWithoutFinalSummary(snap?.entries ?? [], outcome.runId)) {
+          const staleBinding = await this.computeStaleBindingForRun(
+            currentStores,
+            currentSessionId,
+            outcome.runId,
+            bindingBefore,
+          )
+          if (!staleBinding && !currentController.signal.aborted) {
+            summaryContinuationAttempts++
+            this.options.emitProgress(
+              this.options.getLocale() === 'zh-CN'
+                ? '工具调用结束后未收到阶段总结或后续步骤，正在自动续接…'
+                : 'Tool calls finished without a final summary or next step; automatically continuing…',
+            )
+            const rotated = await this.closeUnfinishedSessionAndRotate(
+              currentStores,
+              currentSessionId,
+              undefined,
+              currentController.signal,
+            )
+            if (!rotated || currentController.signal.aborted) {
+              break
+            }
+            currentStores = rotated.targetStores
+            currentSessionId = rotated.nextSessionId
+            const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
+              forResumeFallback: true,
+            })
+            if (currentController.signal.aborted) {
+              break
+            }
+            const nudgePrompt = this.options.getLocale() === 'zh-CN'
+              ? '上一轮工具调用已完成，但尚未输出交付结论或继续推进。请立即继续完成设计直至交付；若已达成目标请给出基于最新实测指标的完整设计总结与达标判定，若确认在现有约束下无法实现请明确指出冲突原因并给出可量化的条件修改建议以达到可行设计。'
+              : 'The previous tool calls finished without delivering a conclusion or continuing the workflow. Continue executing until the design is complete; if complete, deliver a full summary with measured metrics and pass/fail verdicts, or if the constraints are infeasible, explain which requirements conflict and give quantified condition modifications to reach a feasible design.'
+            currentRuntime = this.createRuntimeInstance(
+              currentStores,
+              currentSessionId,
+              boundConfig,
+              seed.initialMessages,
+              seed.carriedSummary,
+            )
+            currentGenerator = currentRuntime.run(nudgePrompt, currentController.signal)
+            continue
+          }
+        }
       }
       break
     }
@@ -1274,8 +1515,11 @@ export class AgentService {
     stores: ManagedAgentWorkspaceStores,
     sessionId: string,
     reasonError?: unknown,
-  ): Promise<{ targetStores: ManagedAgentWorkspaceStores; nextSessionId: string; priorEntries: AgentSessionEntry[] }> {
+    signal?: AbortSignal,
+  ): Promise<{ targetStores: ManagedAgentWorkspaceStores; nextSessionId: string; priorEntries: AgentSessionEntry[] } | null> {
+    if (signal?.aborted) return null
     const snap = await stores.sessionStore.load(sessionId)
+    if (signal?.aborted) return null
     const priorEntries = [...(snap?.entries ?? [])]
     const headStartIdx = priorEntries.findLastIndex(e => e.kind === 'run_started')
     const headStart = headStartIdx >= 0 ? priorEntries[headStartIdx] : undefined
@@ -1295,10 +1539,15 @@ export class AgentService {
       }
     }
 
+    if (signal?.aborted) return null
     await this.migrateFinishedWorkbenchSessionIfLoaded(stores, sessionId).catch(() => {})
+    if (signal?.aborted) return null
     const targetStores = await this.activeStores()
+    if (signal?.aborted) return null
     const nextSessionId = await targetStores.createNewSession()
+    if (signal?.aborted) return null
     this.backend.rememberToolCallIds(await targetStores.knownToolCallIds())
+    if (signal?.aborted) return null
     return { targetStores, nextSessionId, priorEntries }
   }
 
@@ -1321,14 +1570,14 @@ export class AgentService {
       return provider
     }
     if (request.kind === 'setAutoApprove') {
-      if (this.activeRun) throw new Error('Stop the active Agent run before changing approval mode.')
+      if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before changing approval mode.')
       await this.providerStore.setAutoApprove(request.autoApprove)
       const view = await this.getState()
       this.options.emitPacket({ kind: 'state', view })
       return view
     }
     if (request.kind === 'newSession') {
-      if (this.activeRun) throw new Error('Stop the active Agent run before starting a new session.')
+      if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before starting a new session.')
       const stores = await this.activeStores()
       await stores.createNewSession()
       const view = await this.getState()
@@ -1336,21 +1585,81 @@ export class AgentService {
       return view
     }
     if (request.kind === 'selectSession') {
-      if (this.activeRun) throw new Error('Stop the active Agent run before switching sessions.')
+      if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before switching sessions.')
       const stores = await this.activeStores()
       await stores.selectSession(request.sessionId)
       const view = await this.getState()
       this.options.emitPacket({ kind: 'state', view })
       return view
     }
+    if (request.kind === 'compact') {
+      if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before compacting context.')
+      await this.refreshCachedEnvId()
+      const stores = await this.activeStores()
+      const sessionId = stores.getActiveSessionId()
+      const provider = await this.providerStore.getView()
+      const llmConfig = {
+        baseUrl: provider.baseUrl,
+        apiKey: '',
+        model: provider.model,
+        provider: (provider.provider === 'anthropic' ? 'anthropic' : 'openai') as 'anthropic' | 'openai',
+        directMode: true,
+        contextLength: provider.contextTokens ?? DEFAULT_AGENT_CONTEXT_TOKENS,
+        maxOutputTokens: provider.maxOutputTokens ?? DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
+      }
+      const contextConfig = this.computeContextConfig(llmConfig)
+      const manager = createContextManager({
+        sessionId,
+        sessionStore: stores.sessionStore,
+        artifactStore: stores.artifactStore,
+        config: contextConfig,
+        summarize: input => summarizeCompactedContext(input),
+      })
+      const tools = createOpticalTools({
+        workspace: this.options.workspace,
+        operations: this.options.operations,
+        interop: this.options.interop,
+        optimization: this.options.optimization,
+        tolerance: this.options.tolerance,
+        engineering: this.options.engineering,
+        designTree: this.options.designTree,
+        sessionStore: stores.sessionStore,
+        artifactStore: stores.artifactStore,
+        sessionId,
+        getBinding: () => this.currentBindingSync(stores),
+        onProgress: text => this.options.emitProgress(text),
+        onProjectMutated: () => {},
+        onCalculationCompleted: () => {},
+      }).map(agentToolToDefinition)
+      const facts = this.getHostSnapshotSync(stores).authoritativeContext
+      const projection = await manager.project({
+        llmConfig,
+        systemPrompt: '',
+        tools,
+        ...(facts ? { authoritativeContext: facts } : {}),
+        forceCompact: true,
+      })
+      if (projection.compacted && projection.compaction) {
+        this.options.emitProgress(
+          this.options.getLocale() === 'zh-CN'
+            ? `已手动压缩 ${projection.compaction.droppedEntries} 条历史上下文并加载摘要。`
+            : `Compacted ${projection.compaction.droppedEntries} earlier history entries and loaded summary.`,
+        )
+      }
+      const view = await this.getState()
+      this.options.emitPacket({ kind: 'state', view })
+      return view
+    }
 
     if (request.context) this.syncContext(request.context)
-    if (this.activeRun) throw new Error('An Agent run is already in progress.')
+    if (this.hasActiveExecution()) throw new Error('An Agent run is already in progress.')
     if (!this.options.acquireBusy()) {
       const busyErr = Object.assign(new Error('Another workbench operation is in progress.'), { code: 'BUSY' as const })
       throw busyErr
     }
 
+    const lifecycleController = new AbortController()
+    this.runLifecycleAbortController = lifecycleController
     try {
       await this.refreshCachedEnvId()
       let stores = await this.activeStores()
@@ -1358,11 +1667,17 @@ export class AgentService {
       this.backend.rememberToolCallIds(await stores.knownToolCallIds())
       const currentView = await this.getState()
 
+      if (lifecycleController.signal.aborted) {
+        this.options.emitPacket({ kind: 'state', view: currentView })
+        return currentView
+      }
+
       if (request.kind === 'send') {
         if (currentView.state === 'awaiting_approval' && !currentView.staleBindingConflict) {
           throw new Error('Resolve (approve or deny) the pending proposal card above before sending a new message, or start a new session.')
         }
         let initialMessages: AgentMessage[] | undefined
+        let carriedSummary: string | undefined
         // If the previous head run in this session was interrupted or invalidated by manual project edits,
         // preserve its immutable ledger/history and transparently rotate to a clean session seeded with completed context.
         if (currentView.state === 'interrupted' || (currentView.state === 'awaiting_approval' && currentView.staleBindingConflict)) {
@@ -1370,24 +1685,35 @@ export class AgentService {
             stores,
             sessionId,
             new Error('Interrupted run superseded by follow-up user prompt'),
+            lifecycleController.signal,
           )
+          if (!rotated || lifecycleController.signal.aborted) {
+            const finalView = await this.getState()
+            this.options.emitPacket({ kind: 'state', view: finalView })
+            return finalView
+          }
           stores = rotated.targetStores
           sessionId = rotated.nextSessionId
           const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
             forResumeFallback: false,
           })
           initialMessages = seed.initialMessages
+          carriedSummary = seed.carriedSummary
         }
         const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        if (lifecycleController.signal.aborted) {
+          const finalView = await this.getState()
+          this.options.emitPacket({ kind: 'state', view: finalView })
+          return finalView
+        }
         const boundConfig = this.backend.bindKind(llmConfig, kind)
-        const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig, initialMessages)
-        const controller = new AbortController()
+        const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig, initialMessages, carriedSummary)
         return await this.consumeStreamWithRecovery(
           stores,
           sessionId,
           runtime,
-          runtime.run(request.message, controller.signal),
-          controller,
+          runtime.run(request.message, lifecycleController.signal),
+          lifecycleController,
           boundConfig,
         )
       }
@@ -1401,40 +1727,59 @@ export class AgentService {
           )
         }
         const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        if (lifecycleController.signal.aborted) {
+          const finalView = await this.getState()
+          this.options.emitPacket({ kind: 'state', view: finalView })
+          return finalView
+        }
         const boundConfig = this.backend.bindKind(llmConfig, kind)
         const bindingBeforeResume = this.currentBindingSync(stores)
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
-        const controller = new AbortController()
         try {
           return await this.consumeStreamWithRecovery(
             stores,
             sessionId,
             runtime,
-            runtime.resume(request.runId, controller.signal),
-            controller,
+            runtime.resume(request.runId, lifecycleController.signal),
+            lifecycleController,
             boundConfig,
           )
         } catch (err) {
           const bindingAfterFailure = this.currentBindingSync(stores)
           if (
-            !controller.signal.aborted &&
+            !lifecycleController.signal.aborted &&
             sameExternalBinding(bindingBeforeResume, bindingAfterFailure) &&
             isRecoverableReplayRejection(err)
           ) {
-            const rotated = await this.closeUnfinishedSessionAndRotate(stores, sessionId, err)
+            const rotated = await this.closeUnfinishedSessionAndRotate(stores, sessionId, err, lifecycleController.signal)
+            if (!rotated || lifecycleController.signal.aborted) {
+              const finalView = await this.getState()
+              this.options.emitPacket({ kind: 'state', view: finalView })
+              return finalView
+            }
             stores = rotated.targetStores
             sessionId = rotated.nextSessionId
             const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
               forResumeFallback: true,
             })
-            const followupRuntime = this.createRuntimeInstance(stores, sessionId, boundConfig, seed.initialMessages)
-            const followupController = new AbortController()
+            if (lifecycleController.signal.aborted) {
+              const finalView = await this.getState()
+              this.options.emitPacket({ kind: 'state', view: finalView })
+              return finalView
+            }
+            const followupRuntime = this.createRuntimeInstance(
+              stores,
+              sessionId,
+              boundConfig,
+              seed.initialMessages,
+              seed.carriedSummary,
+            )
             return await this.consumeStreamWithRecovery(
               stores,
               sessionId,
               followupRuntime,
-              followupRuntime.run(seed.continuationPrompt, followupController.signal),
-              followupController,
+              followupRuntime.run(seed.continuationPrompt, lifecycleController.signal),
+              lifecycleController,
               boundConfig,
             )
           }
@@ -1447,22 +1792,34 @@ export class AgentService {
           throw new Error('No pending tool approval was found in the active session.')
         }
         const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        if (lifecycleController.signal.aborted) {
+          const finalView = await this.getState()
+          this.options.emitPacket({ kind: 'state', view: finalView })
+          return finalView
+        }
         const boundConfig = this.backend.bindKind(llmConfig, kind)
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
         await runtime.resolveApproval(request.toolCallId, request.decision, request.note)
-        const controller = new AbortController()
+        if (lifecycleController.signal.aborted) {
+          const finalView = await this.getState()
+          this.options.emitPacket({ kind: 'state', view: finalView })
+          return finalView
+        }
         return await this.consumeStreamWithRecovery(
           stores,
           sessionId,
           runtime,
-          runtime.resume(currentView.pendingApproval.runId, controller.signal),
-          controller,
+          runtime.resume(currentView.pendingApproval.runId, lifecycleController.signal),
+          lifecycleController,
           boundConfig,
         )
       }
 
       throw new Error('Unsupported Agent action.')
     } finally {
+      if (this.runLifecycleAbortController === lifecycleController) {
+        this.runLifecycleAbortController = null
+      }
       this.options.releaseBusy()
     }
   }

@@ -15,13 +15,14 @@ import {
   RimeOpticsLLMBackend,
   convertToAnthropicPayload,
   createResilientElectronFetch,
+  isProviderContextOverflowError,
   isRetryableTransportError,
   nodeOpenSSLFetch,
   parseElectronProxyRules,
   sanitizeOpenAIMessages,
   type SecretCipher,
 } from './agent-backend'
-import { AGENT_MAX_ITERATIONS, AgentService } from './agent-service'
+import { AGENT_MAX_ITERATIONS, AgentService, buildContinuationSeedFromEntries } from './agent-service'
 import {
   buildMutatingToolProposal,
   createOpticalApprovalGate,
@@ -32,6 +33,7 @@ import {
   resolveStopSurfaceId,
 } from './agent-tools'
 import { DesignTreeService } from './design-tree'
+import { resolveUniqueSkillPageAlias, suggestSkillPages } from './engineering-suite'
 import { validateAnalysis } from './science'
 import { planModelEdit } from './model-editor'
 import { Engine, activeProcessCount, execute, terminateActiveProcesses, type ProcessControlOps } from './engine'
@@ -316,7 +318,7 @@ describe('LLM streaming resilience, timeouts, retries, and protocol sanitization
     // 2. Anthropic terminal events (message_delta stop_reason, message_stop, error) on open HTTP body
     for (const ssePayload of [
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Optics"}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":5}}\n\n',
-      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Optics"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
       'event: error\ndata: {"type":"error","error":{"message":"Overloaded"}}\n\n',
     ]) {
       let cancelCalls = 0
@@ -2705,7 +2707,7 @@ describe('ERR_CONNECTION_CLOSED resilience, Node OpenSSL proxy fallback, 999 ite
     tamperedDoc.observations[0].pose.position_mm[2] = Number(tamperedDoc.observations[0].pose.position_mm[2]) + 5.0
     await writeFile(projPath, `${JSON.stringify(tamperedDoc, null, 2)}\n`, 'utf8')
 
-    await expect(tree.checkoutToActiveProject(n1)).rejects.toThrow()
+    await expect(tree.checkoutToActiveProject(n1)).rejects.toThrow(/changed on disk/i)
 
     // Real design-tree HEAD MUST still point to N2 (never prematurely moved to N1!)
     const stAfterFail = await tree.status()
@@ -2871,6 +2873,601 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
       ),
     ).toBe(true)
     expect(finalView.items.filter((i: any) => i.kind === 'tool_result')).toHaveLength(2)
+    svc.dispose()
+  })
+
+  it('aborts cleanly during async session rotation in auto-recovery and never sends a follow-up model request or executes tools', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'abort-rotation.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    let fetchCalls = 0
+    const svc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-abort-rot' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        fetchCalls++
+        const encoder = new TextEncoder()
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"准备续接"}}]}\n'))
+              c.error(new Error('net::ERR_CONNECTION_CLOSED'))
+            },
+          }),
+          { status: 200 },
+        )
+      },
+      llmBackendOptions: { maxRetries: 0, retryBaseDelayMs: 1 },
+      maxMidStreamRecoveries: 2,
+      midStreamRecoveryDelayMs: 1,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    // Intercept closeUnfinishedSessionAndRotate so we deterministically pause inside session rotation,
+    // call abort() while blocked, and then release the rotation barrier.
+    let rotationEntered!: () => void
+    const enteredPromise = new Promise<void>(r => { rotationEntered = r })
+    let releaseRotation!: () => void
+    const releasePromise = new Promise<void>(r => { releaseRotation = r })
+
+    const origRotate = (svc as any).closeUnfinishedSessionAndRotate.bind(svc)
+    ;(svc as any).closeUnfinishedSessionAndRotate = async (...args: any[]) => {
+      rotationEntered()
+      await releasePromise
+      return origRotate(...args)
+    }
+
+    const runPromise = svc.handle({ kind: 'send', message: '分析光路' })
+    await enteredPromise
+    // User clicks Stop during async session rotation!
+    await svc.handle({ kind: 'abort' })
+    releaseRotation()
+
+    const finalView = (await runPromise) as any
+    expect(fetchCalls).toBe(1)
+    expect(finalView.state).not.toBe('running')
+    svc.dispose()
+  })
+
+  it('does not infer default scope="all" for COMPOUND sub-models (including two members sharing one sub-model inside a single component)', () => {
+    const doc = {
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      components: [
+        { instance_id: 'LENS', optical_model_id: 'M_COMPOUND', nominal_pose: { position_mm: [0, 0, 0] } },
+      ],
+      optical_models: [
+        {
+          model_id: 'M_COMPOUND',
+          model: {
+            model_kind: 'COMPOUND',
+            members: [
+              { member_id: 'A', model_id: 'M_SUB', pose: { position_mm: [0, 0, 0] } },
+              { member_id: 'B', model_id: 'M_SUB', pose: { position_mm: [0, 0, 10] } },
+              { member_id: 'C', model_id: 'M_SINGLE_CHILD', pose: { position_mm: [0, 0, 20] } },
+            ],
+          },
+        },
+        {
+          model_id: 'M_SUB',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', radius_mm: '40', vertex_z_mm: '0', clear_radius_mm: '10' },
+              { surface_id: 'S2', radius_mm: '-40', vertex_z_mm: '4', clear_radius_mm: '10' },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+        {
+          model_id: 'M_SINGLE_CHILD',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', radius_mm: '50', vertex_z_mm: '0', clear_radius_mm: '10' },
+              { surface_id: 'S2', radius_mm: '-50', vertex_z_mm: '4', clear_radius_mm: '10' },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+      ],
+      model_materials: [{ material_id: 'N-BK7', dispersion: { kind: 'SELLMEIER', b: ['1', '0', '0'], c_um2: ['0.01', '0', '0'] } }],
+    }
+    const text = JSON.stringify(doc)
+
+    // Two members A & B inside LENS share M_SUB: omitting scope MUST NOT auto-fill scope="all"
+    const normSharedChild = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'LENS', modelId: 'M_SUB', surfaceId: 'S1', field: 'radius_mm', value: '35' },
+    }, doc)
+    expect(normSharedChild.scope).toBeUndefined()
+    expect(() => planModelEdit(text, normSharedChild)).toThrow(/missing \[scope\]/)
+
+    // Even a single-member COMPOUND sub-model retains explicit scope requirement
+    const normSingleChild = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'LENS', modelId: 'M_SINGLE_CHILD', surfaceId: 'S1', field: 'radius_mm', value: '45' },
+    }, doc)
+    expect(normSingleChild.scope).toBeUndefined()
+    expect(() => planModelEdit(text, normSingleChild)).toThrow(/missing \[scope\]/)
+
+    // Explicit scope="all" on COMPOUND sub-model continues to succeed
+    const normExplicit = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'LENS', modelId: 'M_SUB', surfaceId: 'S1', field: 'radius_mm', value: '35', scope: 'all' },
+    }, doc)
+    expect(normExplicit.scope).toBe('all')
+    expect(() => planModelEdit(text, normExplicit)).not.toThrow()
+  })
+
+  it('preserves exact undo/redo history and project bytes when real design-tree HEAD advancement fails during checkoutToActiveProject', async () => {
+    const devRuntimeCandidates = [
+      process.env.RIMEOPTICS_DEV_RUNTIME ? resolve(process.env.RIMEOPTICS_DEV_RUNTIME) : null,
+      resolve(process.cwd(), '.runtime'),
+      resolve(process.cwd(), '..', '..', '.runtime'),
+    ].filter((p): p is string => Boolean(p))
+    const devRuntime = devRuntimeCandidates.find(p =>
+      existsSync(join(p, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')),
+    )
+    if (!devRuntime) return
+
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'design-tree-rollback-undo.json')
+    const baseText = await readFile(join(process.cwd(), 'resources/examples/sensor-imaging.json'), 'utf8')
+    await writeFile(projPath, baseText, 'utf8')
+
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const engine = new Engine(process.execPath, '.', true, process.cwd(), devRuntime)
+    const workspace = new Workspace(store, engine)
+    const tree = new DesignTreeService(workspace)
+
+    // State A (baseline) -> commit design-tree node N1
+    const textA = store.snapshot().text
+    const st1 = await tree.commitActiveProject({ message: 'Node A', attachLatestRun: false })
+    const n1 = st1.head!
+
+    // State B -> commit design-tree node N2
+    const docB = JSON.parse(textA)
+    docB.observations[0].pose.position_mm[2] = Number(docB.observations[0].pose.position_mm[2]) + 0.25
+    const textB = `${JSON.stringify(docB, null, 2)}\n`
+    await store.replaceFromEngine(textB)
+    const st2 = await tree.commitActiveProject({ message: 'Node B', attachLatestRun: false })
+    const n2 = st2.head!
+
+    // State C -> then undo back to B so undo=[A], current=B, redo=[C]
+    const docC = JSON.parse(textA)
+    docC.observations[0].pose.position_mm[2] = Number(docC.observations[0].pose.position_mm[2]) + 0.75
+    const textC = `${JSON.stringify(docC, null, 2)}\n`
+    await store.replaceFromEngine(textC)
+    await store.travel('undo')
+    expect(store.snapshot().text).toBe(textB)
+    expect(store.snapshot().canUndo).toBe(true)
+    expect(store.snapshot().canRedo).toBe(true)
+
+    // Fail ONLY the Phase-3 real treeDir checkout call (after isolated pre-flight checkout + project check + store commit succeed)
+    const origRunNodeCli = (tree as any).runNodeCli.bind(tree)
+    let checkoutCalls = 0
+    ;(tree as any).runNodeCli = async (cwd: string, args: string[], progress?: any, signal?: any) => {
+      if (args[0] === 'checkout') {
+        checkoutCalls++
+        if (checkoutCalls === 2) {
+          throw new Error('Simulated real HEAD advancement failure')
+        }
+      }
+      return origRunNodeCli(cwd, args, progress, signal)
+    }
+
+    await expect(tree.checkoutToActiveProject(n1)).rejects.toThrow('Simulated real HEAD advancement failure')
+
+    // Active project bytes AND undo/redo stacks MUST be restored exactly as before checkout!
+    expect(store.snapshot().text).toBe(textB)
+    expect(await readFile(projPath, 'utf8')).toBe(textB)
+    expect(store.snapshot().canUndo).toBe(true)
+    expect(store.snapshot().canRedo).toBe(true)
+
+    // Ctrl+Z MUST undo to A (never replay failed candidate N1), and redo MUST still reach C!
+    const undone = await store.travel('undo')
+    expect(undone.text).toBe(textA)
+    const redone1 = await store.travel('redo')
+    expect(redone1.text).toBe(textB)
+    const redone2 = await store.travel('redo')
+    expect(redone2.text).toBe(textC)
+
+    // Real design-tree HEAD remains at N2
+    ;(tree as any).runNodeCli = origRunNodeCli
+    const stAfter = await tree.status()
+    expect(stAfter.head).toBe(n2)
+  }, 60_000)
+
+  it('resolves unique optical skill page aliases cleanly without guessing ambiguous pages and normalizes LLM sensor/chromatic requests', () => {
+    const known = [
+      'SKILL.md',
+      'guides/delivery/imaging.md',
+      'tools/image.md',
+      'tools/mtf.md',
+      'tools/compare.md',
+      'tools/present/compare.md',
+      'tools/dfx.md',
+    ]
+    expect(resolveUniqueSkillPageAlias('tools/imaging.md', known)).toBe('guides/delivery/imaging.md')
+    expect(resolveUniqueSkillPageAlias('dfx', known)).toBe('tools/dfx.md')
+    // Ambiguous basename compare.md MUST NOT guess
+    expect(resolveUniqueSkillPageAlias('compare.md', known)).toBeNull()
+    expect(suggestSkillPages('compare.md', known)).toEqual(['tools/compare.md', 'tools/present/compare.md'])
+
+    // Shorthand sensor settings from LLM (missing azimuth_deg, numeric spectrum, scalar pupil_samples, extra field label)
+    const normSensor = normalizeAgentAnalysisRequest({
+      taskId: '11111111-1111-4111-8111-111111111111',
+      kind: 'sensor-imaging',
+      sensor: {
+        monitor: 'sensor',
+        spectrum: [486.1, 587.6, 656.3],
+        fields: [
+          { field_id: 'on_axis', angle_deg: 0, label: 'center' },
+          { id: 'edge', angle: 12 },
+        ],
+        frequencies: [10, 30, 60],
+        pupil_samples: 33,
+      },
+    }, null)
+    const validatedSensor = validateAnalysis(normSensor)
+    expect(validatedSensor.kind).toBe('sensor-imaging')
+    expect(validatedSensor.monitor).toBe('sensor')
+    expect(validatedSensor.sensor?.reference_wavelength_nm).toBe(587.6)
+    expect(validatedSensor.sensor?.fields).toEqual([
+      { field_id: 'on_axis', angle_deg: 0, azimuth_deg: 0 },
+      { field_id: 'edge', angle_deg: 12, azimuth_deg: 0 },
+    ])
+
+    // Genuinely invalid top-level key in sensor gives diagnostic message naming the offending key
+    expect(() =>
+      validateAnalysis({
+        taskId: '11111111-1111-4111-8111-111111111111',
+        kind: 'sensor-imaging',
+        monitor: 'sensor',
+        sensor: {
+          bogus_key: true,
+          spectrum: [{ wavelength_nm: 587.6, weight: 1 }],
+          reference_wavelength_nm: 587.6,
+          fields: [{ field_id: 'f0', angle_deg: 0, azimuth_deg: 0 }],
+          frequencies_cyc_per_mm: [10],
+          pupil_samples: [33],
+        },
+      }),
+    ).toThrow(/Invalid sensor settings\. Unexpected key\(s\) in sensor: \[bogus_key\]/)
+  })
+
+  it('retries empty or reasoning-only max_tokens LLM turns after tool calls instead of silently stopping, and surfaces an explicit error + resume banner if exhausted', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'empty-turn.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    // Case 1: Turn 1 calls inspect_project, Turn 2 returns reasoning-only max_tokens empty output,
+    // backend automatically retries and Turn 2b returns the final summary!
+    let callNum = 0
+    const svc1 = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-empty-retry' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers1.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        callNum++
+        const encoder = new TextEncoder()
+        let sse = ''
+        if (callNum === 1) {
+          sse = [
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_empty_1","type":"function","function":{"name":"inspect_project","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n',
+            'data: [DONE]\n',
+          ].join('')
+        } else if (callNum === 2) {
+          // Reasoning-only turn that hits max_tokens with zero visible content and zero tool calls
+          sse = [
+            'data: {"choices":[{"delta":{"reasoning_content":"思考中..."}}]}\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n',
+            'data: [DONE]\n',
+          ].join('')
+        } else {
+          sse = [
+            'data: {"choices":[{"delta":{"content":"检查完成，当前项目包含 1 个组件 L1。"},"finish_reason":"stop"}]}\n',
+            'data: [DONE]\n',
+          ].join('')
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode(sse))
+              c.close()
+            },
+          }),
+          { status: 200 },
+        )
+      },
+      llmBackendOptions: { maxRetries: 2, retryBaseDelayMs: 1 },
+      maxMidStreamRecoveries: 0,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    await svc1.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+    const view1 = (await svc1.handle({ kind: 'send', message: '检查项目并总结' })) as any
+    expect(callNum).toBe(3)
+    expect(view1.state).toBe('settled')
+    expect(view1.items.some((i: any) => i.kind === 'assistant' && i.content.includes('检查完成'))).toBe(true)
+    svc1.dispose()
+
+    // Case 2: If gateway keeps returning empty responses after tool execution and exhausts retries,
+    // Agent MUST NOT silently finish with no notice — it must emit an explicit error note and expose resumableRunId!
+    let callNum2 = 0
+    const svc2 = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-empty-exhaust' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers2.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        callNum2++
+        const encoder = new TextEncoder()
+        const sse = callNum2 === 1
+          ? [
+              'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_empty_2","type":"function","function":{"name":"inspect_project","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n',
+              'data: [DONE]\n',
+            ].join('')
+          : [
+              'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+              'data: [DONE]\n',
+            ].join('')
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode(sse))
+              c.close()
+            },
+          }),
+          { status: 200 },
+        )
+      },
+      llmBackendOptions: { maxRetries: 1, retryBaseDelayMs: 1 },
+      maxMidStreamRecoveries: 0,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    await svc2.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+    const view2 = (await svc2.handle({ kind: 'send', message: '检查项目并总结' })) as any
+    expect(view2.resumableRunId).toBeTruthy()
+    expect(view2.items.some((i: any) => i.kind === 'system_note' && i.tone === 'error' && /empty response/i.test(i.text))).toBe(true)
+    svc2.dispose()
+  })
+
+  it('supports 1M context window, automatic provider context_overflow compaction & reload, on-demand compact, read_context_artifact, and OpenAI max_tokens fallback', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'ctx-1m.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    // 1. Verify default 1M context & 32K maxOutputTokens for cloud providers and provider overflow detection
+    expect(isProviderContextOverflowError(400, '{"error":{"code":"context_length_exceeded"}}')).toBe(true)
+    expect(isProviderContextOverflowError(413, 'Request too large')).toBe(true)
+    expect(isProviderContextOverflowError(400, '{"error":{"message":"max_tokens must be <= 8192"}}')).toBe(false)
+
+    const seenRequestBodies: any[] = []
+    let turnCall = 0
+    const svc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-1m-ctx' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers-1m.json'),
+      cipher: noopCipher,
+      fetchImpl: async (_url, init) => {
+        turnCall++
+        const parsedBody = JSON.parse(String(init?.body ?? '{}'))
+        seenRequestBodies.push(parsedBody)
+        const encoder = new TextEncoder()
+
+        // Turn 1: simulate an OpenAI-compatible gateway rejecting max_tokens=32768 -> MUST auto-retry once without max_tokens!
+        if (turnCall === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: 'Invalid max_tokens: exceeds model limit' } }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (turnCall === 2) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"第一轮分析完成，EFL=50mm，F/2.8。"},"finish_reason":"stop"}]}\ndata: [DONE]\n'))
+                c.close()
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        // Turn 2: simulate provider HTTP 400 context_length_exceeded -> MUST trigger rimeagent forceCompact & retry with compacted summary!
+        if (turnCall === 3) {
+          return new Response(
+            JSON.stringify({ error: { code: 'context_length_exceeded', message: 'This model maximum context length exceeded' } }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        // Retry after compaction -> verify compacted summary system message is loaded, then invoke read_context_artifact(mode="list")!
+        if (turnCall === 4) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                c.enqueue(encoder.encode(
+                  'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read_art_1","type":"function","function":{"name":"read_context_artifact","arguments":"{\\"mode\\":\\"list\\"}"}}]},"finish_reason":"tool_calls"}]}\ndata: [DONE]\n',
+                ))
+                c.close()
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"已从压缩摘要与会话产物恢复上下文并完成最终交付。"},"finish_reason":"stop"}]}\ndata: [DONE]\n'))
+              c.close()
+            },
+          }),
+          { status: 200 },
+        )
+      },
+      llmBackendOptions: { maxRetries: 0, retryBaseDelayMs: 1 },
+      maxMidStreamRecoveries: 0,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    const initialState = await svc.getState()
+    expect(initialState.provider.profiles.openai_compatible.contextTokens).toBe(1_000_000)
+    expect(initialState.provider.profiles.openai_compatible.maxOutputTokens).toBe(32_768)
+    expect(initialState.contextStatus?.contextTokens).toBe(1_000_000)
+
+    await svc.handle({
+      kind: 'setProvider',
+      config: {
+        provider: 'openai_compatible',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'frontier-1m',
+        apiKey: 'sk-test-1m',
+        contextTokens: 1_000_000,
+        maxOutputTokens: 32_768,
+      },
+    })
+
+    // Turn 1: max_tokens fallback succeeds cleanly
+    const v1 = (await svc.handle({ kind: 'send', message: '设计一款 EFL=50mm F/2.8 镜头' })) as any
+    expect(v1.state).toBe('settled')
+    expect(seenRequestBodies[0].max_tokens).toBe(32_768)
+    expect(seenRequestBodies[1].max_tokens).toBeUndefined()
+
+    // Turn 2: provider context_length_exceeded triggers automatic compaction + retry + read_context_artifact!
+    const v2 = (await svc.handle({ kind: 'send', message: '基于上一轮继续优化并交付' })) as any
+    expect(v2.state).toBe('settled')
+    expect(v2.contextStatus.compactionCount).toBeGreaterThanOrEqual(1)
+    expect(v2.contextStatus.compactedEntryCount).toBeGreaterThanOrEqual(2)
+    // Request 4 (after compaction) MUST include the loaded historical conversation summary in the system prompt!
+    const compactedReqSystem = String(seenRequestBodies[3]?.messages?.[0]?.content ?? '')
+    expect(compactedReqSystem).toContain('Historical conversation summary')
+    expect(compactedReqSystem).toContain('EFL=50mm')
+    // read_context_artifact succeeded and returned compaction info
+    expect(v2.items.some((i: any) => i.kind === 'tool_result' && i.toolName === 'read_context_artifact' && i.success === true)).toBe(true)
+
+    // 3. On-demand manual compact request also works and buildContinuationSeedFromEntries preserves carriedSummary without re-expanding compacted entries
+    const v3 = (await svc.handle({ kind: 'compact' })) as any
+    expect(v3.contextStatus.compactionCount).toBeGreaterThanOrEqual(1)
+
+    const stores = await (svc as any).activeStores()
+    const snap = await stores.sessionStore.load(v3.sessionId)
+    const seed = buildContinuationSeedFromEntries(snap.entries, 'zh-CN', { forResumeFallback: true })
+    expect(seed.carriedSummary).toBeTruthy()
+    expect(seed.carriedSummary).toContain('EFL=50mm')
     svc.dispose()
   })
 })

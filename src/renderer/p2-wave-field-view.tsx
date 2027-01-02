@@ -5,41 +5,16 @@ import {
   parseFieldAberrations,
   parseFocalField,
   parseThroughFocusImaging,
+  splitValidPolylineSegments,
   validFieldAberrationsResult,
   validFocalFieldResult,
   validHandoffResult,
   validImageSimulateResult,
   validThroughFocusResult,
+  type CurvePoint,
 } from '../shared/p2-wave-field'
 
-export interface CurvePoint {
-  x: number
-  y: number
-}
-
-/**
- * Splits a sampled curve into maximal contiguous runs of valid points so
- * missing / non-KNOWN samples produce explicit visual breaks rather than
- * bridging across invalid regions with a single polyline.
- */
-export function splitValidPolylineSegments<T>(
-  items: readonly T[],
-  toPoint: (item: T) => CurvePoint | null,
-): CurvePoint[][] {
-  const segments: CurvePoint[][] = []
-  let current: CurvePoint[] = []
-  for (const item of items) {
-    const pt = toPoint(item)
-    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
-      current.push(pt)
-    } else if (current.length > 0) {
-      segments.push(current)
-      current = []
-    }
-  }
-  if (current.length > 0) segments.push(current)
-  return segments
-}
+export { splitValidPolylineSegments, type CurvePoint }
 
 function renderSegmentedCurve(
   segments: readonly CurvePoint[][],

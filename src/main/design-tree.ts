@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { execute, runtimeEnvironment } from './engine'
 import { preserveNativeOmissions } from './model-editor'
@@ -287,19 +288,13 @@ export class DesignTreeService {
     if (!existsSync(join(treeDir, '.os-optics'))) {
       throw new Error('Design tree is not initialized for this project yet.')
     }
-    const stageDir = await mkdtemp(join(treeDir, '.preview-checkout-'))
+    // Clone .os-optics into a short OS temp directory so previewCheckout stays 100% read-only
+    // and never hits Windows 260-char MAX_PATH on 64-char node filenames inside deep project paths.
+    const stageDir = await mkdtemp(join(tmpdir(), 'ro-dt-'))
     try {
-      const outPath = join(stageDir, 'project.json')
-      await assertSafeRimeopticsWrite(projectDir, 'design-tree', outPath)
-      // Use `node show` or `node checkout` on a temporary preview copy? Note `node checkout` moves HEAD;
-      // for a non-mutating preview before user approval, read current HEAD so we only inspect or restore if needed,
-      // OR check if `os-optics-kit node show <ref>` returns metadata while checkout writes verified bytes.
-      // Even cleaner: copy `.os-optics` is tiny (<200 KB), or run checkout in preview and if only previewing, restore HEAD?
-      // Let's copy `.os-optics` into stageDir/.os-optics so previewCheckout is 100% read-only and never moves real HEAD!
-      const previewWs = join(stageDir, 'ws')
-      await mkdir(previewWs, { recursive: true })
-      await cp(join(treeDir, '.os-optics'), join(previewWs, '.os-optics'), { recursive: true })
-      await this.runNodeCli(previewWs, ['checkout', ref, '--workspace', previewWs, '--out', outPath, '--overwrite'], undefined, signal)
+      const outPath = join(stageDir, 'p.json')
+      await cp(join(treeDir, '.os-optics'), join(stageDir, '.os-optics'), { recursive: true })
+      await this.runNodeCli(stageDir, ['checkout', ref, '--workspace', stageDir, '--out', outPath, '--overwrite'], undefined, signal)
       const bytes = await readFile(outPath)
       const chk = await this.workspace.engine.command(['project', 'check', outPath, '--pattern-dir', projectDir], projectDir, undefined, signal)
       if (chk.cancelled || chk.truncated || chk.exitCode !== 0) {
@@ -328,16 +323,14 @@ export class DesignTreeService {
     if (!existsSync(join(treeDir, '.os-optics'))) {
       throw new Error('Design tree is not initialized for this project yet.')
     }
-    const stageDir = await mkdtemp(join(treeDir, '.checkout-'))
+    // Clone .os-optics into a short OS temp directory to stay well within Windows MAX_PATH.
+    const stageDir = await mkdtemp(join(tmpdir(), 'ro-dt-'))
     try {
       // Phase 1: pre-flight checkout + Engine project check on an isolated clone of .os-optics
       // so any invalid ref, failed project check, cancellation, or store refusal never mutates real HEAD.
-      const stagedWs = join(stageDir, 'ws')
-      const stagedOut = join(stageDir, 'project.json')
-      await mkdir(stagedWs, { recursive: true })
-      await cp(join(treeDir, '.os-optics'), join(stagedWs, '.os-optics'), { recursive: true })
-      await assertSafeRimeopticsWrite(projectDir, 'design-tree', stagedOut)
-      await this.runNodeCli(stagedWs, ['checkout', ref, '--workspace', stagedWs, '--out', stagedOut, '--overwrite'], progress, signal)
+      const stagedOut = join(stageDir, 'p.json')
+      await cp(join(treeDir, '.os-optics'), join(stageDir, '.os-optics'), { recursive: true })
+      await this.runNodeCli(stageDir, ['checkout', ref, '--workspace', stageDir, '--out', stagedOut, '--overwrite'], progress, signal)
       const bytes = await readFile(stagedOut)
       const chk = await this.workspace.engine.command(['project', 'check', stagedOut, '--pattern-dir', projectDir], projectDir, progress, signal)
       if (chk.cancelled) {
@@ -348,22 +341,16 @@ export class DesignTreeService {
       }
       signal?.throwIfAborted()
 
-      // Phase 2: commit active project BEFORE moving real design-tree HEAD.
+      // Phase 2 & 3: commit active project before advancing real design-tree HEAD.
       // If replaceFromEngine rejects (e.g. external disk modification), real HEAD remains untouched.
+      // If advancing real HEAD fails, transactional rollback restores exact project bytes, resource
+      // manifest binding, and undo/redo history without polluting undoEntries or clearing redoEntries.
       const beforeText = this.workspace.store.snapshot().text
       const nextText = preserveNativeOmissions(beforeText, bytes.toString('utf8'))
-      const updated = await this.workspace.store.replaceFromEngine(nextText)
-
-      // Phase 3: advance real design-tree HEAD; roll back active project if HEAD update unexpectedly fails.
-      const realOut = join(stageDir, 'real-project.json')
-      await assertSafeRimeopticsWrite(projectDir, 'design-tree', realOut)
-      try {
+      const realOut = join(stageDir, 'r.json')
+      return await this.workspace.store.replaceFromEngineTransactional(nextText, async () => {
         await this.runNodeCli(treeDir, ['checkout', ref, '--workspace', treeDir, '--out', realOut, '--overwrite'], progress)
-      } catch (headErr) {
-        await this.workspace.store.replaceFromEngine(beforeText).catch(() => {})
-        throw headErr
-      }
-      return updated
+      })
     } finally {
       await rm(stageDir, { recursive: true, force: true }).catch(() => {})
     }

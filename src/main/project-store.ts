@@ -112,6 +112,69 @@ export class ProjectStore {
     this.current = { ...this.current, bytes, text }
     return this.snapshot()
   }
+  async replaceFromEngineTransactional(
+    text: string,
+    afterCommit: () => Promise<void>,
+    nextNotices?: Buffer,
+  ): Promise<ProjectSnapshot> {
+    if (!this.current) throw new Error('Open a project first.')
+    const previousCurrent = {
+      ...this.current,
+      bytes: Buffer.from(this.current.bytes),
+    }
+    const previousUndo = this.undoEntries.map(entry => ({
+      bytes: Buffer.from(entry.bytes),
+      ...(entry.notices !== undefined ? { notices: entry.notices ? Buffer.from(entry.notices) : null } : {}),
+    }))
+    const previousRedo = this.redoEntries.map(entry => ({
+      bytes: Buffer.from(entry.bytes),
+      ...(entry.notices !== undefined ? { notices: entry.notices ? Buffer.from(entry.notices) : null } : {}),
+    }))
+    const manifestPath = `${previousCurrent.path}.resources.json`
+    let previousManifest: Buffer | undefined
+    try {
+      previousManifest = await readFile(manifestPath)
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+    }
+    const previousNotices = nextNotices !== undefined ? await readNotices(previousCurrent.path) : undefined
+
+    const updated = await this.replaceFromEngine(text, nextNotices)
+    try {
+      await afterCommit()
+      return updated
+    } catch (commitErr) {
+      const failures: unknown[] = [commitErr]
+      let rolledBack = false
+      try {
+        await this.assertUnchanged()
+        await atomicWrite(previousCurrent.path, previousCurrent.bytes)
+        if (previousManifest !== undefined) {
+          await atomicWrite(manifestPath, previousManifest)
+        }
+        if (nextNotices !== undefined) {
+          const noticesPath = `${previousCurrent.path}.notices.json`
+          if (previousNotices) {
+            await atomicWrite(noticesPath, previousNotices)
+          } else {
+            await unlink(noticesPath).catch(e => {
+              if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+            })
+          }
+        }
+        this.current = previousCurrent
+        this.undoEntries = previousUndo
+        this.redoEntries = previousRedo
+        rolledBack = true
+      } catch (rollbackErr) {
+        failures.push(rollbackErr)
+      }
+      if (!rolledBack) {
+        throw new AggregateError(failures, 'Post-commit step failed and transactional rollback was incomplete. Reopen before editing.')
+      }
+      throw commitErr
+    }
+  }
   private async writeProjectManifestAndNotices(
     path: string,
     previous: Buffer,
