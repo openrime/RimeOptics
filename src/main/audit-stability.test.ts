@@ -3914,6 +3914,44 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
     expect(phantomRunning).toBeUndefined()
     // The final emitted state packet MUST be settled so the input bar unlocks immediately
     expect(statePackets.at(-1)?.state).toBe('settled')
+
+    // 3. Clicking Stop when already idle still returns & emits a fresh non-running view so stale UIs unlock immediately,
+    // and during an active run abort() prefers synchronous operations.cancelActive().
+    let cancelActiveCalled = false
+    const svc2 = new AgentService({
+      workspace: { store, engine: { doctor: async () => ({}), activeEnvironment: async () => ({ envId: 'e1', root: dir }) } } as any,
+      operations: {
+        activeId: () => 'op-1',
+        cancel: async () => { throw new Error('should prefer cancelActive') },
+        cancelActive: async () => { cancelActiveCalled = true },
+        run: async (_k: string, fn: any) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers-settled.json'),
+      cipher: noopCipher,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: p => emitted.push(p),
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+    emitted.length = 0
+    const idleAbort = (await svc2.handle({ kind: 'abort' })) as any
+    expect(idleAbort.aborted).toBe(true)
+    expect(idleAbort.view?.state).not.toBe('running')
+    expect(emitted.some(p => p.kind === 'state' && p.view?.state !== 'running')).toBe(true)
+
+    // Simulate active execution lifecycle and verify abort() invokes cancelActive synchronously
+    const fakeCtrl = new AbortController()
+    ;(svc2 as any).runLifecycleAbortController = fakeCtrl
+    svc2.abort()
+    expect(fakeCtrl.signal.aborted).toBe(true)
+    expect(cancelActiveCalled).toBe(true)
+    ;(svc2 as any).runLifecycleAbortController = null
+
+    svc2.dispose()
     svc.dispose()
   })
 })

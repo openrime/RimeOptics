@@ -416,7 +416,21 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
 
   async function handleStop() {
     if (!bridge?.agent) return
-    await bridge.agent({ kind: 'abort' }).catch(() => {})
+    try {
+      const res = await bridge.agent({ kind: 'abort' })
+      if (res.status === 'ok' && res.value && typeof res.value === 'object' && 'view' in (res.value as Record<string, unknown>)) {
+        const nextView = (res.value as { view?: AgentSessionView }).view
+        if (nextView) {
+          setView(nextView)
+          return
+        }
+      }
+    } catch {
+      // fall through to stale-state reconciliation if no request is in flight
+    }
+    if (!submitting) {
+      await reconcileStateAfterFailure()
+    }
   }
 
   async function handleNewChat() {

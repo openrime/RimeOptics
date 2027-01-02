@@ -1242,6 +1242,10 @@ export class AgentService {
       this.activeRun.runtime.abort('Stopped by user')
     }
     if (!wasActive) return
+    if (typeof this.options.operations.cancelActive === 'function') {
+      void this.options.operations.cancelActive().catch(() => {})
+      return
+    }
     const opId = this.options.operations.activeId()
     if (opId) {
       void this.options.operations.cancel(opId).catch(() => {})
@@ -1588,7 +1592,13 @@ export class AgentService {
       return { synced: true }
     }
     if (request.kind === 'abort') {
+      const wasActive = this.hasActiveExecution()
       this.abort()
+      if (!wasActive) {
+        const view = await this.getState()
+        this.options.emitPacket({ kind: 'state', view })
+        return { aborted: true, view }
+      }
       return { aborted: true }
     }
     if (request.kind === 'setProvider') {
