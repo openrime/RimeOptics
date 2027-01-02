@@ -334,35 +334,41 @@ function openHttpProxyTunnel(
   })
 }
 
-export async function nodeOpenSSLFetch(
-  urlStr: string,
-  init: RequestInit | undefined,
-  proxyRule: ParsedProxyRule,
-  tlsOptions?: tls.ConnectionOptions,
-): Promise<Response> {
-  const parsed = new URL(urlStr)
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`Unsupported protocol: ${parsed.protocol}`)
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const MAX_REDIRECTS = 10
+const SENSITIVE_CROSS_ORIGIN_HEADERS = new Set(['authorization', 'x-api-key', 'cookie', 'proxy-authorization'])
+const BODY_HEADERS = new Set(['content-length', 'content-type', 'content-encoding', 'content-language', 'content-location'])
+
+function deleteHeadersCaseInsensitive(headers: Record<string, string>, names: ReadonlySet<string>): void {
+  for (const key of Object.keys(headers)) {
+    if (names.has(key.toLowerCase())) delete headers[key]
   }
-  const signal = init?.signal ?? undefined
+}
+
+export interface NodeOpenSSLFetchOptions {
+  tlsOptions?: tls.ConnectionOptions
+  maxRedirects?: number
+  resolveProxyRule?: (url: string) => Promise<ParsedProxyRule>
+}
+
+async function nodeOpenSSLRequestOnce(
+  parsed: URL,
+  method: string,
+  headers: Record<string, string>,
+  bodyBuf: Buffer | undefined,
+  proxyRule: ParsedProxyRule,
+  signal: AbortSignal | undefined,
+  tlsOptions: tls.ConnectionOptions | undefined,
+): Promise<{
+  status: number
+  location: string | null
+  res: http.IncomingMessage
+  req: http.ClientRequest
+  finish: () => void
+}> {
   if (signal?.aborted) {
     throw signal.reason instanceof Error ? signal.reason : new Error('Aborted')
   }
-  const method = (init?.method ?? 'GET').toUpperCase()
-  const headers = normalizeHeadersRecord(init?.headers)
-  if (!Object.keys(headers).some(k => k.toLowerCase() === 'accept-encoding')) {
-    headers['Accept-Encoding'] = 'identity'
-  }
-  let bodyBuf: Buffer | undefined
-  if (typeof init?.body === 'string') {
-    bodyBuf = Buffer.from(init.body, 'utf8')
-  } else if (init?.body instanceof Uint8Array) {
-    bodyBuf = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength)
-  }
-  if (bodyBuf && !Object.keys(headers).some(k => k.toLowerCase() === 'content-length')) {
-    headers['Content-Length'] = String(bodyBuf.byteLength)
-  }
-
   const isHttps = parsed.protocol === 'https:'
   const targetPort = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80)
   const targetHost = parsed.hostname.replace(/^\[|\]$/g, '')
@@ -401,7 +407,7 @@ export async function nodeOpenSSLFetch(
     }
   }
 
-  return await new Promise<Response>((resolve, reject) => {
+  return await new Promise((resolve, reject) => {
     let settled = false
     let req: http.ClientRequest
     if (proxyRule.kind === 'http_proxy' && !isHttps) {
@@ -465,14 +471,17 @@ export async function nodeOpenSSLFetch(
         signal?.removeEventListener('abort', onAbort)
         cleanupTunnel()
       }
-      try {
-        resolve(incomingMessageToResponse(res, req, finish))
-      } catch (err) {
-        res.destroy()
-        req.destroy()
-        finish()
-        reject(err)
-      }
+      const rawLoc = res.headers.location
+      const location = Array.isArray(rawLoc)
+        ? (rawLoc[0]?.trim() || null)
+        : (typeof rawLoc === 'string' && rawLoc.trim() ? rawLoc.trim() : null)
+      resolve({
+        status: res.statusCode ?? 500,
+        location,
+        res,
+        req,
+        finish,
+      })
     })
     req.once('error', err => {
       signal?.removeEventListener('abort', onAbort)
@@ -485,6 +494,110 @@ export async function nodeOpenSSLFetch(
     if (bodyBuf) req.write(bodyBuf)
     req.end()
   })
+}
+
+export async function nodeOpenSSLFetch(
+  urlStr: string,
+  init: RequestInit | undefined,
+  proxyRule: ParsedProxyRule,
+  tlsOptionsOrConfig?: tls.ConnectionOptions | NodeOpenSSLFetchOptions,
+): Promise<Response> {
+  const config: NodeOpenSSLFetchOptions =
+    tlsOptionsOrConfig &&
+    ('tlsOptions' in tlsOptionsOrConfig || 'maxRedirects' in tlsOptionsOrConfig || 'resolveProxyRule' in tlsOptionsOrConfig)
+      ? (tlsOptionsOrConfig as NodeOpenSSLFetchOptions)
+      : { tlsOptions: tlsOptionsOrConfig as tls.ConnectionOptions | undefined }
+  const maxRedirects = config.maxRedirects ?? MAX_REDIRECTS
+  const redirectMode = init?.redirect ?? 'follow'
+
+  let currentUrl = new URL(urlStr)
+  if (currentUrl.protocol !== 'https:' && currentUrl.protocol !== 'http:') {
+    throw new Error(`Unsupported protocol: ${currentUrl.protocol}`)
+  }
+  const signal = init?.signal ?? undefined
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('Aborted')
+  }
+  let method = (init?.method ?? 'GET').toUpperCase()
+  const headers = normalizeHeadersRecord(init?.headers)
+  if (!Object.keys(headers).some(k => k.toLowerCase() === 'accept-encoding')) {
+    headers['Accept-Encoding'] = 'identity'
+  }
+  let bodyBuf: Buffer | undefined
+  if (typeof init?.body === 'string') {
+    bodyBuf = Buffer.from(init.body, 'utf8')
+  } else if (init?.body instanceof Uint8Array) {
+    bodyBuf = Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength)
+  }
+  if (bodyBuf && !Object.keys(headers).some(k => k.toLowerCase() === 'content-length')) {
+    headers['Content-Length'] = String(bodyBuf.byteLength)
+  }
+
+  let currentProxyRule = proxyRule
+  for (let redirects = 0; ; redirects++) {
+    const hop = await nodeOpenSSLRequestOnce(
+      currentUrl,
+      method,
+      headers,
+      bodyBuf,
+      currentProxyRule,
+      signal,
+      config.tlsOptions,
+    )
+
+    if (REDIRECT_STATUSES.has(hop.status) && hop.location !== null && redirectMode !== 'manual') {
+      hop.res.resume()
+      hop.res.destroy()
+      hop.req.destroy()
+      hop.finish()
+
+      if (redirectMode === 'error') {
+        throw new TypeError(`Redirect blocked (redirect=error, HTTP ${hop.status})`)
+      }
+      if (redirects >= maxRedirects) {
+        throw new TypeError(`Too many redirects (exceeded ${maxRedirects})`)
+      }
+
+      let nextUrl: URL
+      try {
+        nextUrl = new URL(hop.location, currentUrl)
+      } catch {
+        throw new TypeError(`Invalid redirect Location header: ${hop.location}`)
+      }
+      if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+        throw new TypeError(`Unsupported redirect protocol: ${nextUrl.protocol}`)
+      }
+
+      const dropBody =
+        (hop.status === 303 && method !== 'GET' && method !== 'HEAD') ||
+        ((hop.status === 301 || hop.status === 302) && method === 'POST')
+      if (dropBody) {
+        method = 'GET'
+        bodyBuf = undefined
+        deleteHeadersCaseInsensitive(headers, BODY_HEADERS)
+      }
+
+      if (nextUrl.origin !== currentUrl.origin) {
+        deleteHeadersCaseInsensitive(headers, SENSITIVE_CROSS_ORIGIN_HEADERS)
+        deleteHeadersCaseInsensitive(headers, new Set(['host']))
+      }
+
+      currentUrl = nextUrl
+      if (config.resolveProxyRule) {
+        currentProxyRule = await config.resolveProxyRule(currentUrl.href)
+      }
+      continue
+    }
+
+    try {
+      return incomingMessageToResponse(hop.res, hop.req, hop.finish)
+    } catch (err) {
+      hop.res.destroy()
+      hop.req.destroy()
+      hop.finish()
+      throw err
+    }
+  }
 }
 
 export interface ResilientElectronFetchOptions {
@@ -501,7 +614,19 @@ export interface ResilientElectronFetchOptions {
  */
 export function createResilientElectronFetch(options: ResilientElectronFetchOptions): FetchLike {
   const { primaryFetch, resolveProxy, originCacheTtlMs = 10 * 60_000 } = options
-  const fallbackImpl = options.fallbackFetch ?? nodeOpenSSLFetch
+  const resolveSingleProxyRule = async (nextUrl: string): Promise<ParsedProxyRule> => {
+    let pac = 'DIRECT'
+    try {
+      pac = await resolveProxy(nextUrl)
+    } catch {
+      pac = 'DIRECT'
+    }
+    return parseElectronProxyRules(pac)[0] ?? { kind: 'direct' }
+  }
+  const fallbackImpl =
+    options.fallbackFetch ??
+    ((url: string, init: RequestInit | undefined, rule: ParsedProxyRule) =>
+      nodeOpenSSLFetch(url, init, rule, { resolveProxyRule: resolveSingleProxyRule }))
   const preferFallbackByOrigin = new Map<string, number>()
 
   const tryFallback = async (urlStr: string, init: RequestInit | undefined): Promise<{ ok: true; response: Response } | { ok: false; error?: unknown }> => {

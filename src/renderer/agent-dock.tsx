@@ -27,6 +27,87 @@ export function createInitialAgentLiveDockState(): AgentLiveDockState {
   }
 }
 
+export function applyAgentStreamPacket(
+  prev: AgentLiveDockState,
+  packet: AgentStreamPacket,
+): AgentLiveDockState {
+  if (packet.kind === 'run_started') {
+    return { ...prev, streamingText: '', streamingCalls: [], agentError: null }
+  }
+  if (packet.kind === 'text_delta') {
+    return { ...prev, streamingText: prev.streamingText + packet.delta }
+  }
+  if (packet.kind === 'tool_calls') {
+    return { ...prev, streamingCalls: packet.calls }
+  }
+  if (packet.kind === 'tool_result') {
+    const nextCalls = prev.streamingCalls.filter(c => c.id !== packet.toolCallId)
+    if (!prev.view) {
+      return { ...prev, streamingCalls: nextCalls }
+    }
+    const alreadyPresent = prev.view.items.some(
+      item => item.kind === 'tool_result' && item.toolCallId === packet.toolCallId,
+    )
+    if (alreadyPresent) {
+      return { ...prev, streamingCalls: nextCalls }
+    }
+    return {
+      ...prev,
+      streamingCalls: nextCalls,
+      view: {
+        ...prev.view,
+        items: [
+          ...prev.view.items,
+          {
+            kind: 'tool_result',
+            id: `live_tr_${packet.toolCallId}`,
+            ts: Date.now(),
+            toolCallId: packet.toolCallId,
+            toolName: packet.toolName,
+            success: packet.success,
+            message: packet.message,
+          },
+        ],
+      },
+    }
+  }
+  if (packet.kind === 'state') {
+    const sessionSwitched = Boolean(prev.view && packet.view.sessionId !== prev.view.sessionId)
+    if (packet.view.state !== 'running') {
+      return {
+        ...prev,
+        view: packet.view,
+        ...(sessionSwitched ? { agentError: null } : {}),
+        streamingText: '',
+        streamingCalls: [],
+      }
+    }
+    const prevAssistantCount =
+      prev.view && !sessionSwitched
+        ? prev.view.items.filter(i => i.kind === 'assistant').length
+        : 0
+    const nextAssistantCount = packet.view.items.filter(i => i.kind === 'assistant').length
+    const completedToolIds = new Set(
+      packet.view.items
+        .filter((i): i is Extract<AgentSessionView['items'][number], { kind: 'tool_result' }> => i.kind === 'tool_result')
+        .map(i => i.toolCallId),
+    )
+    const remainingCalls = sessionSwitched
+      ? []
+      : prev.streamingCalls.filter(c => !completedToolIds.has(c.id))
+    const nextStreamingText =
+      sessionSwitched || nextAssistantCount > prevAssistantCount ? '' : prev.streamingText
+    return {
+      ...prev,
+      view: packet.view,
+      ...(sessionSwitched ? { agentError: null } : {}),
+      streamingText: nextStreamingText,
+      streamingCalls: remainingCalls,
+    }
+  }
+  return prev
+}
+
 export interface AgentDockPanelProps {
   bridge: ProjectBridge | undefined
   busy: boolean
@@ -131,23 +212,12 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
   useEffect(() => {
     if (!bridge?.onAgentEvent || streamManagedByHost) return
     return bridge.onAgentEvent((packet: AgentStreamPacket) => {
-      if (packet.kind === 'run_started') {
-        updateLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [], agentError: null }))
-      } else if (packet.kind === 'text_delta') {
-        updateLiveState(prev => ({ ...prev, streamingText: prev.streamingText + packet.delta }))
-      } else if (packet.kind === 'tool_calls') {
-        updateLiveState(prev => ({ ...prev, streamingCalls: packet.calls }))
-      } else if (packet.kind === 'calculation_completed') {
+      if (packet.kind === 'calculation_completed') {
         onCalculationReport?.(packet.report)
       } else if (packet.kind === 'analysis_completed') {
         onAnalysisReport?.(packet.analysis)
-      } else if (packet.kind === 'state') {
-        updateLiveState(prev => ({
-          ...prev,
-          view: packet.view,
-          ...(prev.view && packet.view.sessionId !== prev.view.sessionId ? { agentError: null } : {}),
-          ...(packet.view.state !== 'running' ? { streamingText: '', streamingCalls: [] } : {}),
-        }))
+      } else {
+        updateLiveState(prev => applyAgentStreamPacket(prev, packet))
       }
     })
   }, [bridge, streamManagedByHost, onCalculationReport, onAnalysisReport])
@@ -530,9 +600,9 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
             <header>{t('agent.roleAssistant')}</header>
             {streamingText ? (
               <div className="agent-msg-body"><RichTextWithJsonFold text={streamingText} isStreaming /></div>
-            ) : (
+            ) : streamingCalls.length === 0 ? (
               <div className="agent-thinking">{t('agent.thinking')}</div>
-            )}
+            ) : null}
             {streamingCalls.length > 0 && (
               <div className="agent-tool-chips">
                 {streamingCalls.map(tc => (

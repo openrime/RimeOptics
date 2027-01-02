@@ -26,18 +26,25 @@ export async function assertSafeRimeopticsSubdirectory(
 export async function assertSafeTaskDirectory(project: string, directory: string): Promise<void> {
   return assertSafeRimeopticsSubdirectory(project, 'tasks', directory)
 }
-export async function createTaskDirectory(project: string, id: string): Promise<string> {
+export async function createRimeopticsSubdirectory(
+  project: string,
+  bucket: 'tasks' | 'design-tree',
+  id: string,
+): Promise<string> {
   const base = resolve(project)
   await noLinks(base)
   let current = base
-  for (const part of ['.rimeoptics', 'tasks', id]) {
+  for (const part of ['.rimeoptics', bucket, id]) {
     await noLinks(current)
     current = join(current, part)
     try { await mkdir(current) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e }
     await noLinks(current)
   }
-  await assertSafeTaskDirectory(base, current)
+  await assertSafeRimeopticsSubdirectory(base, bucket, current)
   return current
+}
+export async function createTaskDirectory(project: string, id: string): Promise<string> {
+  return createRimeopticsSubdirectory(project, 'tasks', id)
 }
 
 export async function assertSafeRimeopticsWrite(

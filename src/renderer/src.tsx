@@ -1,6 +1,11 @@
 import { ResourcePanel, createInitialResourceState, type ResourcePanelState } from './resource-panel'
 import { NewProjectModal } from './new-project-modal'
-import { AgentDockPanel, createInitialAgentLiveDockState, type AgentLiveDockState } from './agent-dock'
+import {
+  AgentDockPanel,
+  applyAgentStreamPacket,
+  createInitialAgentLiveDockState,
+  type AgentLiveDockState,
+} from './agent-dock'
 import { AboutDialog, DesktopUpdateCard, UpdateIndicator, useDesktopUpdate } from './about-dialog'
 import { connectDesktopUpdater, desktopUpdater } from './desktop-updater'
 import { StrictMode, useEffect, useRef, useState } from 'react'
@@ -244,20 +249,7 @@ export function WorkspaceApp() {
   useEffect(() => {
     if (!bridge?.onAgentEvent) return
     return bridge.onAgentEvent((packet: AgentStreamPacket) => {
-      if (packet.kind === 'run_started') {
-        setAgentLiveState(prev => ({ ...prev, streamingText: '', streamingCalls: [], agentError: null }))
-      } else if (packet.kind === 'text_delta') {
-        setAgentLiveState(prev => ({ ...prev, streamingText: prev.streamingText + packet.delta }))
-      } else if (packet.kind === 'tool_calls') {
-        setAgentLiveState(prev => ({ ...prev, streamingCalls: packet.calls }))
-      } else if (packet.kind === 'state') {
-        setAgentLiveState(prev => ({
-          ...prev,
-          view: packet.view,
-          ...(prev.view && packet.view.sessionId !== prev.view.sessionId ? { agentError: null } : {}),
-          ...(packet.view.state !== 'running' ? { streamingText: '', streamingCalls: [] } : {}),
-        }))
-      } else if (packet.kind === 'calculation_completed') {
+      if (packet.kind === 'calculation_completed') {
         agentSyncRef.current.onCalculation(packet.report)
       } else if (packet.kind === 'analysis_completed') {
         agentSyncRef.current.onAnalysis(packet.analysis)
@@ -267,6 +259,8 @@ export function WorkspaceApp() {
         agentSyncRef.current.onDfx(packet.report)
       } else if (packet.kind === 'sweep_completed') {
         agentSyncRef.current.onSweep(packet.report)
+      } else {
+        setAgentLiveState(prev => applyAgentStreamPacket(prev, packet))
       }
     })
   }, [bridge])

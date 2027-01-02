@@ -927,7 +927,7 @@ export const messages = {
   'p2.imageSimInputTitle': { 'zh-CN': '输入理想角度测试卡 (sRGB)', en: 'Input angular test chart (sRGB)' },
   'p2.imageSimOutputTitle': { 'zh-CN': '视场相关 PSF 卷积像面输出', en: 'Field-dependent PSF simulated detector output' },
   'p2.chartKind': { 'zh-CN': '测试卡图案', en: 'Test chart' },
-  'p2.handoffElement': { 'zh-CN': '元件 ID（可选，替代观察面）', en: 'Element ID (optional, instead of monitor)' },
+  'p2.handoffElement': { 'zh-CN': '元件 ID（可选，附带该元件通光孔径）', en: 'Element ID (optional, include element clear apertures)' },
   'p2.badHandoff': { 'zh-CN': '外部光束交接数据格式无效。', en: 'Malformed external beam handoff payload.' },
   'p2.handoffHelp': { 'zh-CN': '导出指定观察面或元件处的结构化光线/高斯光束复振幅与偏振参数，供外部物理光学工具（LightPipes / prysm / POPPY / Finesse 3）无损接续计算。', en: 'Structured beam state, complex parameters and polarization at the selected monitor or element for external wave/cavity simulators.' },
   'p2.handoffJsonLabel': { 'zh-CN': 'os-optics results handoff 交接载荷 JSON', en: 'os-optics results handoff JSON' },
