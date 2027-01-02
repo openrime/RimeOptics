@@ -43,8 +43,8 @@ td button { min-height: 28px; height: 28px; padding: 0 10px; font-size: 11.5px; 
 .plot-mode-group { display:inline-flex; gap:4px; align-items:center; }
 .plot-controls button[aria-pressed=true] { background:var(--accent-soft); border-color:var(--accent); color:var(--accent); font-weight:600; }
 .query-form { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px 10px; padding:10px 12px; margin:6px 0; background:var(--subtle); border:1px solid var(--line); border-radius:7px; }
-.query-form > label:not(.plot-toggle):not(.checkbox-inline) { display:flex; flex-direction:column; align-items:stretch; gap:4px; margin:0!important; min-width:118px; max-width:220px; font-size:11px; font-weight:550; color:var(--muted); }
-.query-form > label:not(.plot-toggle):not(.checkbox-inline) > input:not([type="checkbox"]):not([type="radio"]), .query-form > label:not(.plot-toggle):not(.checkbox-inline) > select { width:100%; min-width:84px; max-width:220px; height:30px; padding:0 8px; font-size:12px; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:5px; }
+.query-form > label:not(.plot-toggle):not(.checkbox-inline) { display:flex; flex-direction:column; align-items:stretch; gap:4px; margin:0!important; min-width:108px; max-width:205px; font-size:11px; font-weight:550; color:var(--muted); }
+.query-form > label:not(.plot-toggle):not(.checkbox-inline) > input:not([type="checkbox"]):not([type="radio"]), .query-form > label:not(.plot-toggle):not(.checkbox-inline) > select { width:100%; min-width:84px; max-width:205px; height:30px; padding:0 8px; font-size:12px; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:5px; }
 .query-form > button, .query-form-actions > button, .query-form > label.plot-toggle { height:30px; min-height:30px; padding:0 11px; font-size:12px; margin:0!important; }
 .query-form > label.plot-toggle { display:inline-flex; flex-direction:row; align-items:center; max-width:none; }
 .query-form-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
@@ -415,6 +415,7 @@ circle.wave-curve-sag{fill:var(--plot-positive);stroke:none}
 .scientific-interop-workbench .actions{margin-bottom:8px}
 .link-inline-btn{min-height:0;height:auto;display:inline;background:transparent;border:none;padding:0 2px;color:var(--accent);cursor:pointer;font-size:inherit;text-decoration:underline}
 .model-editor{display:flex;flex-direction:column;gap:10px;margin-top:6px}
+.model-editor .model-selector-bar>label:not(.plot-toggle):not(.checkbox-inline){flex:1 1 115px;min-width:105px}
 .model-editor h2,.model-editor h3{margin:6px 0 0}
 .surface-id-cell{min-width:215px}
 .surface-id-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-bottom:6px}

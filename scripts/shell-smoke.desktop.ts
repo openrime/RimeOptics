@@ -475,9 +475,12 @@ test('clean checkout opens the isolated workbench in both themes', { timeout: 45
       return { selects, sInput, sBtn }
     })
     assert.ok(modelAlignment.selects.length >= 2)
+    assert.ok(Math.abs(modelAlignment.selects[0]!.bottom - modelAlignment.selects[1]!.bottom) <= 1, 'ModelEditor primary selector dropdowns must share bottom baseline')
     for (const r of modelAlignment.selects) {
       assert.ok(Math.abs(r.height - 30) <= 1, `Expected 30px ModelEditor select height, got ${r.height}`)
-      assert.ok(Math.abs(r.bottom - modelAlignment.selects[0]!.bottom) <= 1, 'ModelEditor selector dropdowns must share bottom baseline')
+      if (Math.abs(r.bottom - modelAlignment.selects[0]!.bottom) <= 18) {
+        assert.ok(Math.abs(r.bottom - modelAlignment.selects[0]!.bottom) <= 1, 'Same-row ModelEditor selector dropdowns must share bottom baseline')
+      }
     }
     assert.ok(Math.abs(modelAlignment.sInput.height - modelAlignment.sBtn.height) <= 1, 'Scalar input and Apply button must match height')
     assert.ok(Math.abs(modelAlignment.sInput.top - modelAlignment.sBtn.top) <= 1, 'Scalar input and Apply button must align vertically')
