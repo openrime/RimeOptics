@@ -17,6 +17,7 @@ references:
   - rimeoptics-goals
   - rimeoptics-architecture
   - rimeoptics-opensci-audit
+  - rimeoptics-optics-agent-design
 ---
 
 # RimeOptics 系统总规格与架构边界
@@ -87,6 +88,7 @@ flowchart TD
   ARCH --> AGENT["rimeoptics-agent-dock (docs/agent-dock.md)"]
   ARCH --> UPSTREAM["rimeoptics-upstream (docs/upstream-integration.md)"]
   ARCH --> AUDIT["rimeoptics-opensci-audit (docs/opensci-audit.md)"]
+  ARCH --> AGENT_DESIGN["rimeoptics-optics-agent-design (docs/optics-agent-design.md)"]
 ```
 
 - [产品目标与需求](docs/goal-and-requirements.md)（`rimeoptics-goals`）：用户画像、关键顺序成像与自由空间场景、成功判据与非功能约束。
@@ -97,6 +99,7 @@ flowchart TD
 - [RimeAgent 协同面板与持久化执行契约](docs/agent-dock.md)（`rimeoptics-agent-dock`）：内置 AI 光学工程师运行时、分片旁置存储、审批门禁与中断恢复契约。
 - [上游来源、能力映射与兼容边界](docs/upstream-integration.md)（`rimeoptics-upstream`）：上游四仓源码证据、命令映射、退出码语义与许可证边界。
 - [OpenSci 对标审计与 Prototype Layout / 公差分析借鉴方案](docs/opensci-audit.md)（`rimeoptics-opensci-audit`）：对照 `https://opensci-optics.com/` 全站生态与 30 组工程案例的系统化差距审计、真比例光学剖面图（Prototype Layout）与蒙特卡洛公差/灵敏度分析图落地架构及分阶段路线图。
+- [OS Optics Connect / Harness / Agent 对标分析与 RimeAgent 下一代演进设计方案](docs/optics-agent-design.md)（`rimeoptics-optics-agent-design`，`draft` 提案）：对照 `opensci-optics.com/connect/`、`os-optics-harness` 与 `os-optics-agent` 的深度源码审计，以及面向 `openrime/RimeAgent` 内核层与 `RimeOptics` 光学智能体宿主层的分层演进蓝图（Phase A1–A4）。
 
 ## OpenSci 对标路线图交付状态与外部边界（Phase P0–P3 全量落地）
 
