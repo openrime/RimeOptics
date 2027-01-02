@@ -22,12 +22,16 @@ import {
   buildDefaultGenericOptimizeConfig,
   buildDefaultSweepConfig,
   discoverProjectTunableParameters,
+  type CustomOptimizeConfig,
+  type CustomOptimizeConstraintSpec,
+  type CustomOptimizeObjectiveSpec,
+  type GenericOptimizeVariableSpec,
 } from '../shared/engineering-ledger'
 import type { ProjectResult } from '../shared/contracts'
 import { validateDesignTreeRequest } from '../shared/design-tree'
 import { execute, runtimeEnvironment } from './engine'
 import type { DesignTreeService } from './design-tree'
-import type { EngineeringSuiteService } from './engineering-suite'
+import type { EngineeringSuiteService, GlassCatalogSearchQuery } from './engineering-suite'
 import type { Interop } from './interop'
 import { planModelEdit } from './model-editor'
 import { validateEdit } from './native-edit'
@@ -38,6 +42,8 @@ import { inspectResources, safeResourcePath } from './project-resources'
 import { assertNewProjectDestination, inspectBytes } from './project-store'
 import { noticeBytes, readNotices } from './resource-notices'
 import { validateAnalysis } from './science'
+import { analysisSvg, prototypeLayoutSvg } from './science-export'
+import { assertSafeRimeopticsWrite, createRimeopticsSubdirectory } from './task-path'
 import type { Workspace } from './workspace'
 
 export interface OpticalToolHost {
@@ -96,6 +102,47 @@ function sameBinding(a: ExternalStateBinding | undefined, b: ExternalStateBindin
 
 function sha256(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex')
+}
+
+const STRICT_FINITE_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/
+
+function coerceFiniteNumericString(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const trimmed = value.trim()
+  if (!STRICT_FINITE_DECIMAL_RE.test(trimmed)) return value
+  const parsed = Number(trimmed)
+  return Number.isFinite(parsed) ? parsed : value
+}
+
+function coerceNumericArray(value: unknown): unknown {
+  return Array.isArray(value) ? value.map(coerceFiniteNumericString) : value
+}
+
+export function normalizeKitEditOps(ops: readonly unknown[]): unknown[] {
+  return ops.map(rawItem => {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return rawItem
+    const item = { ...(rawItem as Record<string, unknown>) }
+    if (typeof item.kind === 'string' && item.op === undefined) {
+      item.op = item.kind
+      delete item.kind
+    }
+    const op = typeof item.op === 'string' ? item.op : ''
+    if (op === 'set_optical_model_value' && 'value' in item) {
+      item.value = coerceFiniteNumericString(item.value)
+    } else if (op === 'transform') {
+      if ('translation_mm' in item) item.translation_mm = coerceNumericArray(item.translation_mm)
+      if (item.rotation && typeof item.rotation === 'object' && !Array.isArray(item.rotation)) {
+        const rot = { ...(item.rotation as Record<string, unknown>) }
+        if ('angle_deg' in rot) rot.angle_deg = coerceFiniteNumericString(rot.angle_deg)
+        if ('axis' in rot) rot.axis = coerceNumericArray(rot.axis)
+        item.rotation = rot
+      }
+    } else if (op === 'set_component_pose' || op === 'set_observation_pose') {
+      if ('position_mm' in item) item.position_mm = coerceNumericArray(item.position_mm)
+      if ('quaternion_wxyz' in item) item.quaternion_wxyz = coerceNumericArray(item.quaternion_wxyz)
+    }
+    return item
+  })
 }
 
 function parseCallArgs(raw: string): Record<string, unknown> | null {
@@ -2336,27 +2383,244 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
 
   const runOptimizationTool: DurableAgentTool = {
     name: 'run_kit_optimization',
-    description: 'Load or execute bounded os-optics-kit local optimization without overwriting the active project JSON. Supports both the beam-expander optimization fixture (action="load_template"|"run") and generic multi-variable optimization on any project declaring targets (action="run_generic").',
+    description: [
+      'Inspect tunable variables or execute bounded os-optics-kit local optimization without overwriting the active project JSON.',
+      'Actions:',
+      '- "list_variables": returns all discovered tunable parameters (surface radii, vertex_z, component axial shifts), nominal values, safe default bounds, declared targets, observations, and lens component IDs.',
+      '- "run_generic": runs multi-variable bounded optimization via os-optics-kit optimize. Supports BOTH declared targets AND target-free imaging/geometric specs using explicit objectives ({"target": ID}, {"paraxial": {"components": [...], "wavelength_nm": 587.56, "quantity": "efl_mm"|"bfl_mm"|"ffd_mm"|"front_principal_plane_mm"|"rear_principal_plane_mm"}}, {"solids": {"quantity": "min_thickness_mm"|"edge_thickness_mm"|"centre_thickness_mm"|"clear_aperture_min_thickness_mm", "component"?: ID}}) and constraints (target, rays, paraxial, solids, or {"mtf": {"observation": ID, "frequency_cyc_per_mm": F, "direction"?: "tangential"|"sagittal"}}). Note: MTF is allowed in constraints only, never as an objective.',
+      '- "load_template" / "run": inspect or execute the bound beam-expander fixture.',
+      'Verified candidates (REPRODUCED + dense feasibility) are NOT written to the project until adopt_optimization_candidate(taskId) is called.',
+    ].join('\n'),
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['load_template', 'run', 'run_generic'], description: '"load_template" inspects the bound expander spec; "run" executes the expander fixture; "run_generic" runs multi-variable bounded optimization on any project declaring targets.' },
-        method: { type: 'string', enum: ['trf', 'slsqp'], description: 'Optional solver method override ("trf" or "slsqp").' },
-        maxEvaluations: { type: 'integer', description: 'Optional evaluation budget 1..200.' },
+        action: {
+          type: 'string',
+          enum: ['list_variables', 'load_template', 'run', 'run_generic'],
+          description: '"list_variables" lists tunable parameters & targets; "run_generic" runs multi-variable/multi-objective bounded optimization; "load_template"/"run" operate on the bound expander fixture.',
+        },
+        method: { type: 'string', enum: ['trf', 'slsqp'], description: 'Optional solver method ("trf" for sum_squares least-squares, "slsqp" for constrained optimization).' },
+        maxEvaluations: { type: 'integer', description: 'Optional evaluation budget 2..300.' },
         boundsMm: { type: 'array', items: { type: 'number' }, description: 'Optional [min, max] separation bounds within 150..250 mm for action="run".' },
-        objectiveTargetId: { type: 'string', description: 'Optional target_id to optimize when action="run_generic".' },
-        objectiveGoal: { type: 'number', description: 'Optional target goal value when action="run_generic" (default 0).' },
+        objectiveTargetId: { type: 'string', description: 'Optional declared target_id to optimize when action="run_generic" without explicit objectives.' },
+        objectiveGoal: { type: 'number', description: 'Optional target goal value when using objectiveTargetId (default 0).' },
+        variables: {
+          type: 'array',
+          description: 'Optional list of variables to optimize for action="run_generic". Each item can be a discovered parameter name string (from list_variables), an override object {name, min?, max?, scale?}, or an explicit surface/asphere variable {name, kind:"surface_radius"|"surface_vertex_z"|"surface_conic"|"surface_asphere"|"component_axial", modelId?, surfaceIndex?, asphereIndex?, instanceId?, min, max, nominal, scale, unit?, label?}.',
+          items: {},
+        },
+        objectives: {
+          type: 'array',
+          description: 'Optional 1..12 objective terms for action="run_generic": [{name?, source: {target} | {paraxial:{components,wavelength_nm,quantity}} | {solids:{quantity,component?,member?}}, goal, scale?, weight?}]. Works even when the project has no declared targets.',
+          items: { type: 'object' },
+        },
+        constraints: {
+          type: 'array',
+          description: 'Optional 0..24 constraint terms for action="run_generic": [{name?, source: {target}|{rays:{target}}|{paraxial:...}|{solids:...}|{mtf:{observation,frequency_cyc_per_mm,direction?,source_id?,wavelength_nm?,quantity_id?}}, minimum?, maximum?, scale?}].',
+          items: { type: 'object' },
+        },
+        aggregation: { type: 'string', enum: ['sum_squares', 'sum_abs', 'max_abs'], description: 'Optional objective aggregation (default "sum_squares"; "trf" requires "sum_squares").' },
+        rayLoss: { type: 'string', enum: ['infeasible', 'report'], description: 'Optional pupil ray-loss policy ("infeasible" default; use "report" if starting point already clips rays).' },
+        configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration projects.' },
+        imaging: {
+          type: 'object',
+          description: 'Optional imaging request for MTF constraints: {launch_grid?: 8..128, include_psf_map?: boolean, fields?: string[], wavelengths_nm?: number[]}.',
+        },
+        includeDeclaredTargetConstraints: { type: 'boolean', description: 'Whether to auto-include bounds of remaining declared doc.targets as constraints.' },
       },
       required: ['action'],
     },
     annotations: { readOnly: false, idempotent: true, executionMode: 'serial', requiresApproval: false },
     async execute(args) {
       const before = host.getBinding()
-      if (!store.loaded) return failResult('Open the optimization project first.')
+      if (!store.loaded) return failResult('Open a native optical project first.')
       try {
+        if (args.action === 'list_variables') {
+          const disc = discoverProjectTunableParameters(store.snapshot().text)
+          return okResult(
+            `Discovered ${disc.candidates.length} tunable parameter(s), ${disc.targets.length} declared target(s), ${disc.observations.length} observation(s), and ${disc.lensComponents.length} optical component(s).`,
+            disc,
+          )
+        }
         if (args.action === 'run_generic') {
           if (!host.engineering) return failResult('Generic optimization service is unavailable.')
-          const cfg = buildDefaultGenericOptimizeConfig(store.snapshot().text)
+          const text = store.snapshot().text
+          const discovered = discoverProjectTunableParameters(text)
+          const hasCustomSpec =
+            args.variables !== undefined ||
+            args.objectives !== undefined ||
+            args.constraints !== undefined ||
+            args.rayLoss !== undefined ||
+            args.imaging !== undefined ||
+            args.aggregation !== undefined ||
+            args.configuration !== undefined ||
+            args.includeDeclaredTargetConstraints !== undefined
+
+          if (hasCustomSpec) {
+            const candidateByName = new Map(discovered.candidates.map(c => [c.name, c]))
+            let resolvedVars: GenericOptimizeVariableSpec[] = []
+            if (Array.isArray(args.variables) && args.variables.length > 0) {
+              for (const rawVar of args.variables) {
+                if (typeof rawVar === 'string') {
+                  const found = candidateByName.get(rawVar.trim())
+                  if (!found) {
+                    return failResult(`Unknown variable '${rawVar}'. Call run_kit_optimization(action="list_variables") first. Available: ${discovered.candidates.map(c => c.name).slice(0, 16).join(', ')}`)
+                  }
+                  resolvedVars.push({ ...found, enabled: true })
+                } else if (rawVar && typeof rawVar === 'object' && !Array.isArray(rawVar)) {
+                  const obj = rawVar as Record<string, unknown>
+                  const found = typeof obj.name === 'string' ? candidateByName.get(obj.name.trim()) : undefined
+                  if (found) {
+                    const min = typeof obj.min === 'number' && Number.isFinite(obj.min) ? obj.min : found.min
+                    const max = typeof obj.max === 'number' && Number.isFinite(obj.max) ? obj.max : found.max
+                    const nominal = typeof obj.nominal === 'number' && Number.isFinite(obj.nominal)
+                      ? obj.nominal
+                      : Math.min(max, Math.max(min, found.nominal))
+                    const scale = typeof obj.scale === 'number' && Number.isFinite(obj.scale) && obj.scale > 0
+                      ? obj.scale
+                      : Math.max(1e-6, Math.abs(max - min) * 0.1)
+                    resolvedVars.push({ ...found, enabled: true, min, max, nominal, scale })
+                  } else {
+                    const kind = String(obj.kind ?? '')
+                    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `var_${resolvedVars.length + 1}`
+                    const min = Number(obj.min)
+                    const max = Number(obj.max)
+                    const nominal = obj.nominal !== undefined ? Number(obj.nominal) : 0.5 * (min + max)
+                    const scale = obj.scale !== undefined ? Number(obj.scale) : Math.max(1e-8, Math.abs(max - min) * 0.1)
+                    resolvedVars.push({
+                      name,
+                      label: typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : name,
+                      unit: typeof obj.unit === 'string' && obj.unit.trim() ? obj.unit.trim() : (kind.includes('radius') || kind.includes('vertex') || kind.includes('axial') || kind.includes('decenter') ? 'mm' : '1'),
+                      kind: kind as GenericOptimizeVariableSpec['kind'],
+                      enabled: true,
+                      min,
+                      max,
+                      nominal,
+                      scale,
+                      ...(typeof obj.modelId === 'string' ? { modelId: obj.modelId } : {}),
+                      ...(typeof obj.surfaceIndex === 'number' ? { surfaceIndex: obj.surfaceIndex } : {}),
+                      ...(typeof obj.asphereIndex === 'number' ? { asphereIndex: obj.asphereIndex } : {}),
+                      ...(typeof obj.instanceId === 'string' ? { instanceId: obj.instanceId } : {}),
+                    })
+                  }
+                } else {
+                  return failResult('Each entry in variables must be a parameter name string or a variable specification object.')
+                }
+              }
+            } else {
+              const defaults = buildDefaultGenericOptimizeConfig(text).variables
+              const enabled = defaults.filter(v => v.enabled)
+              resolvedVars = enabled.length > 0 ? enabled : defaults.slice(0, 4).map(v => ({ ...v, enabled: true }))
+            }
+            if (resolvedVars.length === 0) {
+              return failResult('No tunable variables discovered in this project. Pass explicit variables or check the optical model.')
+            }
+
+            let resolvedObjectives: CustomOptimizeObjectiveSpec[] = []
+            if (Array.isArray(args.objectives) && args.objectives.length > 0) {
+              resolvedObjectives = args.objectives.map((rawObj: any, idx: number) => {
+                const goal = typeof rawObj?.goal === 'number' && Number.isFinite(rawObj.goal) ? rawObj.goal : 0
+                const defaultScale = Math.max(1e-4, Math.abs(goal) * 0.05 || 0.1)
+                const scale = typeof rawObj?.scale === 'number' && Number.isFinite(rawObj.scale) && rawObj.scale > 0
+                  ? rawObj.scale
+                  : defaultScale
+                return {
+                  name: typeof rawObj?.name === 'string' && rawObj.name.trim() ? rawObj.name.trim() : `obj_${idx + 1}`,
+                  source: rawObj?.source,
+                  goal,
+                  scale,
+                  ...(typeof rawObj?.weight === 'number' ? { weight: rawObj.weight } : {}),
+                }
+              })
+            } else {
+              const defCfg = buildDefaultGenericOptimizeConfig(text)
+              const tid = typeof args.objectiveTargetId === 'string' && args.objectiveTargetId.trim()
+                ? args.objectiveTargetId.trim()
+                : defCfg.objectiveTargetId
+              if (!tid) {
+                return failResult('Project declares no targets. Provide explicit objectives using {"paraxial":{"components":[...],"wavelength_nm":587.56,"quantity":"efl_mm"}} or {"solids":{"quantity":"min_thickness_mm"}} (call list_variables first to see lensComponents and observations).')
+              }
+              const goal = typeof args.objectiveGoal === 'number' && Number.isFinite(args.objectiveGoal)
+                ? args.objectiveGoal
+                : defCfg.objectiveGoal
+              resolvedObjectives = [{
+                name: `obj_${tid.replace(/[^A-Za-z0-9_]+/g, '_')}`.slice(0, 64),
+                source: { target: tid },
+                goal,
+                scale: defCfg.objectiveScale,
+              }]
+            }
+
+            const resolvedConstraints: CustomOptimizeConstraintSpec[] | undefined =
+              Array.isArray(args.constraints) && args.constraints.length > 0
+                ? args.constraints.map((rawCon: any, idx: number) => {
+                    const refMag = Math.abs(rawCon?.minimum ?? rawCon?.maximum ?? 1)
+                    const defaultScale = Math.max(1e-4, refMag * 0.1 || 0.1)
+                    const scale = typeof rawCon?.scale === 'number' && Number.isFinite(rawCon.scale) && rawCon.scale > 0
+                      ? rawCon.scale
+                      : defaultScale
+                    return {
+                      name: typeof rawCon?.name === 'string' && rawCon.name.trim() ? rawCon.name.trim() : `con_${idx + 1}`,
+                      source: rawCon?.source,
+                      ...(rawCon?.minimum !== undefined ? { minimum: rawCon.minimum } : {}),
+                      ...(rawCon?.maximum !== undefined ? { maximum: rawCon.maximum } : {}),
+                      scale,
+                    }
+                  })
+                : undefined
+
+            const hasConstraints = (resolvedConstraints?.length ?? 0) > 0
+            const method: 'trf' | 'slsqp' =
+              args.method === 'slsqp' || args.method === 'trf'
+                ? args.method
+                : hasConstraints
+                  ? 'slsqp'
+                  : 'trf'
+            const maxEvaluations =
+              typeof args.maxEvaluations === 'number' && Number.isInteger(args.maxEvaluations)
+                ? Math.max(4, Math.min(300, args.maxEvaluations))
+                : 60
+
+            const customCfg: CustomOptimizeConfig = {
+              method,
+              maxEvaluations,
+              ...(typeof args.aggregation === 'string' ? { aggregation: args.aggregation as CustomOptimizeConfig['aggregation'] } : {}),
+              ...(typeof args.rayLoss === 'string' ? { rayLoss: args.rayLoss as CustomOptimizeConfig['rayLoss'] } : {}),
+              ...(typeof args.configuration === 'string' && args.configuration.trim() ? { configuration: args.configuration.trim() } : {}),
+              ...(args.imaging && typeof args.imaging === 'object' ? { imaging: args.imaging as CustomOptimizeConfig['imaging'] } : {}),
+              variables: resolvedVars,
+              objectives: resolvedObjectives,
+              ...(resolvedConstraints ? { constraints: resolvedConstraints } : {}),
+              ...(typeof args.includeDeclaredTargetConstraints === 'boolean'
+                ? { includeDeclaredTargetConstraints: args.includeDeclaredTargetConstraints }
+                : {}),
+            }
+            const report = await host.operations.run('optimization:genericOptimizeRun', () =>
+              host.engineering!.runCustomOptimize(customCfg, textOut => host.onProgress(textOut), host.getSignal?.()),
+            )
+            return {
+              result: {
+                success: report.execution === 'completed' && !report.error,
+                message: report.error
+                  ? `Custom optimization failed: ${report.error}`
+                  : `Optimization task ${report.taskId} completed (method=${method}, status=${report.result?.status}, verified=${report.verified}). Candidate is NOT applied until adopt_optimization_candidate is called.`,
+                data: toJsonRecord({
+                  taskId: report.taskId,
+                  execution: report.execution,
+                  exitCode: report.exitCode,
+                  verified: report.verified,
+                  candidateAvailable: report.candidateAvailable,
+                  status: report.result?.status ?? null,
+                  best: report.result?.best ?? null,
+                  verification: report.result?.verification ?? null,
+                  error: report.error,
+                }),
+              },
+              receipt: { operationId: report.taskId },
+            }
+          }
+
+          const cfg = buildDefaultGenericOptimizeConfig(text)
           if (typeof args.objectiveTargetId === 'string' && args.objectiveTargetId.trim()) {
             cfg.objectiveTargetId = args.objectiveTargetId.trim()
           }
@@ -2367,10 +2631,10 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
             cfg.method = args.method
           }
           if (typeof args.maxEvaluations === 'number' && Number.isInteger(args.maxEvaluations)) {
-            cfg.maxEvaluations = Math.max(4, Math.min(200, args.maxEvaluations))
+            cfg.maxEvaluations = Math.max(4, Math.min(300, args.maxEvaluations))
           }
           const report = await host.operations.run('optimization:genericOptimizeRun', () =>
-            host.engineering!.runGenericOptimize(cfg, text => host.onProgress(text), host.getSignal?.()),
+            host.engineering!.runGenericOptimize(cfg, textOut => host.onProgress(textOut), host.getSignal?.()),
           )
           return {
             result: {
@@ -2690,7 +2954,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         kitEdits: {
           type: 'array',
           items: { type: 'object' },
-          description: 'Batch of os-optics-kit edit operations against the currently open project, e.g. [{"op":"set_optical_model_value","model_id":"LENS-L1","path":"/surfaces/0/radius_mm","value":12.4}, {"op":"set_observation","observation_id":"image_plane","changes":{"aperture":{"shape":"rectangle","half_width_mm":4.8,"half_height_mm":3.6}}}].',
+          description: 'Batch of os-optics-kit edit operations against the currently open project (use JSON numbers for numeric values), e.g. [{"op":"set_optical_model_value","model_id":"LENS-L1","path":"/surfaces/0/radius_mm","value":12.4}, {"op":"set_observation","observation_id":"image_plane","changes":{"aperture":{"shape":"rectangle","half_width_mm":4.8,"half_height_mm":3.6}}}].',
         },
         projectJson: {
           description: 'Complete opensci.project 2.0 JSON object (or serialized JSON string).',
@@ -2743,13 +3007,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
             const editsFile = join(stageDir, 'edits.json')
             const outFile = join(stageDir, 'edited.json')
             await writeFile(baseFile, store.bytes(), { flag: 'wx' })
-            const normalizedOps = args.kitEdits.map((item: any) => {
-              if (item && typeof item === 'object' && !Array.isArray(item) && typeof item.kind === 'string' && item.op === undefined) {
-                const { kind, ...rest } = item
-                return { op: kind, ...rest }
-              }
-              return item
-            })
+            const normalizedOps = normalizeKitEditOps(args.kitEdits)
             await writeFile(editsFile, JSON.stringify(normalizedOps, null, 2), { encoding: 'utf8', flag: 'wx' })
             const r = await execute(
               host.workspace.engine.python,
@@ -3348,16 +3606,44 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
             return failResult(`Context artifact '${artifactId}' was not found in the active session.`)
           }
           let target: unknown = art.value
+          if (typeof target === 'string' && typeof args.jsonPath === 'string' && args.jsonPath.trim()) {
+            const trimmedVal = target.trim()
+            if (trimmedVal.startsWith('{') || trimmedVal.startsWith('[')) {
+              try { target = JSON.parse(trimmedVal) } catch { /* keep string */ }
+            }
+          }
           if (typeof args.jsonPath === 'string' && args.jsonPath.trim()) {
-            const parts = args.jsonPath.trim().split('.').filter(Boolean)
+            const parts = args.jsonPath.trim().replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean)
+            const traversed: string[] = []
             for (const part of parts) {
-              if (Array.isArray(target) && /^\d+$/.test(part)) {
-                target = target[Number(part)]
-              } else if (target && typeof target === 'object' && Object.hasOwn(target, part)) {
-                target = (target as Record<string, unknown>)[part]
-              } else {
-                return failResult(`Path '${args.jsonPath}' was not found inside artifact '${artifactId}'.`)
+              const parentLabel = traversed.length > 0 ? traversed.join('.') : '<root>'
+              const currentLabel = [...traversed, part].join('.')
+              if (Array.isArray(target)) {
+                if (/^\d+$/.test(part)) {
+                  const idx = Number(part)
+                  if (idx >= 0 && idx < target.length) {
+                    target = target[idx]
+                    traversed.push(part)
+                    continue
+                  }
+                  const rangeHint = target.length > 0 ? `valid indices: 0..${target.length - 1}` : 'array is empty'
+                  return failResult(`Path '${args.jsonPath}' failed at '${currentLabel}' inside artifact '${artifactId}': index ${idx} is out of range for array '${parentLabel}' of length ${target.length} (${rangeHint}).`)
+                }
+                return failResult(`Path '${args.jsonPath}' failed at '${currentLabel}' inside artifact '${artifactId}': '${parentLabel}' is an array of length ${target.length}, expected integer index 0..${Math.max(0, target.length - 1)} instead of '${part}'.`)
               }
+              if (target && typeof target === 'object') {
+                if (Object.hasOwn(target, part)) {
+                  target = (target as Record<string, unknown>)[part]
+                  traversed.push(part)
+                  continue
+                }
+                const availableKeys = Object.keys(target as Record<string, unknown>)
+                const preview = availableKeys.slice(0, 24).join(', ')
+                const suffix = availableKeys.length > 24 ? ` (+${availableKeys.length - 24} more)` : ''
+                return failResult(`Path '${args.jsonPath}' failed at '${currentLabel}' inside artifact '${artifactId}': key '${part}' not found. Available keys at '${parentLabel}': ${preview || '(none)'}${suffix}.`)
+              }
+              const kindDesc = target === null ? 'null' : typeof target
+              return failResult(`Path '${args.jsonPath}' failed at '${currentLabel}' inside artifact '${artifactId}': '${parentLabel}' is ${kindDesc} and cannot be traversed further.`)
             }
           }
           const serialized = typeof target === 'string' ? target : JSON.stringify(target, null, 2)
@@ -3458,6 +3744,244 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     },
   }
 
+  const searchGlassCatalogTool: DurableAgentTool = {
+    name: 'search_glass_catalog',
+    description: 'Search the Engine public optical glass & material catalog (SCHOTT, OHARA, CDGM, HOYA, IR crystals, polymers, etc.) by glass name/substring, manufacturer, visible refractive index nd (587.5618 nm), Abbe number vd (F/C), target (targetNd, targetVd) glass-map proximity, vacuum wavelength coverage coversNm, or specific wavelength atNm (with optional thicknessMm bulk transmittance). Set includeModelMaterial=true (limit <= 6) to also receive the verbatim opensci.project model_materials object ready for apply_native_project_design. Always query this tool instead of guessing glass names.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Optional loose substring search across material_id, designation, and aliases (e.g. "BK7", "LAF", "FPL53", "SF11", "ZnSe").' },
+        manufacturer: { type: 'string', description: 'Optional maker or catalog tag filter (e.g. "SCHOTT", "OHARA", "CDGM", "HOYA").' },
+        ndMin: { type: 'number', description: 'Optional minimum refractive index nd at 587.5618 nm.' },
+        ndMax: { type: 'number', description: 'Optional maximum refractive index nd at 587.5618 nm.' },
+        vdMin: { type: 'number', description: 'Optional minimum Abbe number vd.' },
+        vdMax: { type: 'number', description: 'Optional maximum Abbe number vd.' },
+        targetNd: { type: 'number', description: 'Optional target nd for nearest-neighbor glass-map ranking.' },
+        targetVd: { type: 'number', description: 'Optional target vd for nearest-neighbor glass-map ranking.' },
+        coversNm: {
+          type: 'array',
+          items: { type: 'number' },
+          minItems: 2,
+          maxItems: 2,
+          description: 'Optional [minNm, maxNm] vacuum wavelength band that valid_band_nm must cover (e.g. [400, 700] or [8000, 12000]).',
+        },
+        atNm: { type: 'number', description: 'Optional vacuum wavelength in nm to compute Engine n, n_group, GDD, and (with thicknessMm) internal transmittance.' },
+        thicknessMm: { type: 'number', description: 'Optional sample thickness in mm for internal transmittance at atNm.' },
+        availability: { type: 'string', enum: ['CURRENT', 'LEGACY', 'NOT_STATED'], description: 'Optional maker design availability filter.' },
+        includeModelMaterial: { type: 'boolean', description: 'When true (limit capped at 6), includes verbatim opensci.project model_materials JSON copied from the catalog.' },
+        limit: { type: 'integer', description: 'Maximum materials to return (1..30, or 1..6 when includeModelMaterial=true).' },
+      },
+    },
+    annotations: { readOnly: true, idempotent: true, executionMode: 'parallel' },
+    async execute(args) {
+      if (!host.engineering) return failResult('Glass catalog service is unavailable.')
+      try {
+        const q: GlassCatalogSearchQuery = {}
+        if (typeof args.query === 'string' && args.query.trim()) q.query = args.query.trim()
+        if (typeof args.manufacturer === 'string' && args.manufacturer.trim()) q.manufacturer = args.manufacturer.trim()
+        if (typeof args.ndMin === 'number') q.ndMin = args.ndMin
+        if (typeof args.ndMax === 'number') q.ndMax = args.ndMax
+        if (typeof args.vdMin === 'number') q.vdMin = args.vdMin
+        if (typeof args.vdMax === 'number') q.vdMax = args.vdMax
+        if (typeof args.targetNd === 'number') q.targetNd = args.targetNd
+        if (typeof args.targetVd === 'number') q.targetVd = args.targetVd
+        if (Array.isArray(args.coversNm) && args.coversNm.length === 2) {
+          q.coversNm = [Number(args.coversNm[0]), Number(args.coversNm[1])]
+        }
+        if (typeof args.atNm === 'number') q.atNm = args.atNm
+        if (typeof args.thicknessMm === 'number') q.thicknessMm = args.thicknessMm
+        if (typeof args.availability === 'string') q.availability = args.availability as GlassCatalogSearchQuery['availability']
+        if (args.includeModelMaterial === true) q.includeModelMaterial = true
+        if (typeof args.limit === 'number') q.limit = args.limit
+        const res = await host.engineering.searchGlassCatalog(q, host.getSignal?.())
+        return okResult(
+          `Found ${res.totalMatched} matching material(s) in catalog ${res.catalogVersion} (returned ${res.returned} of ${res.totalCatalogMaterials} total).`,
+          res,
+        )
+      } catch (e) {
+        return failResult(formatToolError(e, 'Glass catalog search failed.'))
+      }
+    },
+  }
+
+  const exportDeliverableTool: DurableAgentTool = {
+    name: 'export_design_deliverable',
+    description: 'Export audited engineering deliverables of the active project safely inside <projectDir>/.rimeoptics/deliverables/<slug>/ without modifying the active project JSON or writing outside the project directory. Supports format="zmx" (Zemax sequential export + loss-log.json), "manufacturing" (manufacturing package + loss-log.json), "tolerance-report" (requires toleranceTaskId from run_tolerance_study), or "bundle" (zmx + manufacturing + optional tolerance-report + prototype layout SVG + optional analysis SVGs + DELIVERABLE_MANIFEST.json).',
+    parameters: {
+      type: 'object',
+      properties: {
+        format: { type: 'string', enum: ['zmx', 'manufacturing', 'tolerance-report', 'bundle'], description: 'Deliverable package format to export.' },
+        name: { type: 'string', description: 'Optional safe deliverable folder slug (letters/digits/-/_ only, max 48 chars).' },
+        configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration projects.' },
+        toleranceTaskId: { type: 'string', description: 'Completed Monte Carlo tolerance taskId (required for format="tolerance-report"; optional for "bundle").' },
+        sensitivityTaskId: { type: 'string', description: 'Optional sensitivity taskId to pair with toleranceTaskId.' },
+        analysisIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional up to 8 completed analysisId strings (from analyze_simulation) to export as publication SVGs in the deliverable folder.',
+        },
+        includeLayoutSvg: { type: 'boolean', description: 'Include a 2D optical prototype layout SVG (default true for "bundle", false otherwise).' },
+        theme: { type: 'string', enum: ['light', 'dark'], description: 'SVG theme for layout export (default "light").' },
+      },
+      required: ['format'],
+    },
+    annotations: { readOnly: false, idempotent: false, executionMode: 'serial', requiresApproval: false },
+    async execute(args) {
+      const before = host.getBinding()
+      if (!store.loaded || !store.path) return failResult('Open a native optical project before exporting deliverables.')
+      try {
+        const format = String(args.format ?? '')
+        if (!['zmx', 'manufacturing', 'tolerance-report', 'bundle'].includes(format)) {
+          return failResult('format must be one of "zmx", "manufacturing", "tolerance-report", or "bundle".')
+        }
+        const rawName = typeof args.name === 'string' ? args.name.trim() : ''
+        const safeSlug = (rawName.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || format).slice(0, 48)
+        const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14)
+        const dirId = `${safeSlug}-${stamp}-${randomUUID().slice(0, 6)}`
+        const projectPath = store.path
+        const projectDir = dirname(projectPath)
+        const bytes = store.bytes()
+        const snap = store.snapshot()
+        const inputSha256 = sha256(bytes)
+        const configuration = typeof args.configuration === 'string' && args.configuration.trim() ? args.configuration.trim() : null
+        const theme: 'light' | 'dark' = args.theme === 'dark' ? 'dark' : 'light'
+
+        const bundleDir = await createRimeopticsSubdirectory(projectDir, 'deliverables', dirId)
+        const relDir = `.rimeoptics/deliverables/${dirId}`
+        const exportedSections: Record<string, unknown> = {}
+        const filesCreated: string[] = []
+        const warnings: string[] = []
+
+        const runOneExport = async (fmt: 'zmx' | 'manufacturing' | 'tolerance-report') => {
+          let tolCtx: Awaited<ReturnType<ToleranceService['resolveStudyForExport']>> | undefined
+          if (fmt === 'tolerance-report') {
+            if (!host.tolerance) throw new Error('Tolerance service is unavailable.')
+            const tolId = typeof args.toleranceTaskId === 'string' ? args.toleranceTaskId.trim() : ''
+            if (!tolId) throw new Error('toleranceTaskId is required for tolerance-report export.')
+            const sensId = typeof args.sensitivityTaskId === 'string' && args.sensitivityTaskId.trim() ? args.sensitivityTaskId.trim() : undefined
+            tolCtx = await host.tolerance.resolveStudyForExport(tolId, sensId)
+          }
+          const dest = join(bundleDir, fmt)
+          const res = await host.interop.exportProject(projectPath, bytes, dest, fmt, configuration, tolCtx)
+          exportedSections[fmt] = {
+            directory: `${relDir}/${fmt}`,
+            lossStatus: res.loss?.status ?? null,
+            lossEntriesCount: Array.isArray(res.loss?.entries) ? res.loss.entries.length : 0,
+            files: res.files,
+          }
+          for (const f of res.files) filesCreated.push(`${relDir}/${fmt}/${f}`)
+        }
+
+        if (format === 'zmx' || format === 'manufacturing' || format === 'tolerance-report') {
+          await host.operations.run(`interop:export:${format}`, () => runOneExport(format))
+        } else {
+          // bundle: attempt manufacturing + zmx + optional tolerance-report without letting one refusal hide the others
+          for (const fmt of ['manufacturing', 'zmx'] as const) {
+            try {
+              await host.operations.run(`interop:export:${fmt}`, () => runOneExport(fmt))
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : `${fmt} export failed.`
+              warnings.push(`${fmt}: ${msg}`)
+              exportedSections[fmt] = { error: msg }
+            }
+          }
+          if (typeof args.toleranceTaskId === 'string' && args.toleranceTaskId.trim()) {
+            try {
+              await host.operations.run('interop:export:tolerance-report', () => runOneExport('tolerance-report'))
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : 'tolerance-report export failed.'
+              warnings.push(`tolerance-report: ${msg}`)
+              exportedSections['tolerance-report'] = { error: msg }
+            }
+          }
+        }
+
+        const wantLayout = typeof args.includeLayoutSvg === 'boolean' ? args.includeLayoutSvg : format === 'bundle'
+        if (wantLayout) {
+          try {
+            const layoutContent = prototypeLayoutSvg({
+              projectText: snap.text,
+              projectName: snap.name,
+              inputSha256,
+              runReport: host.workspace.currentRunReport(),
+              ...(configuration ? { configuration } : {}),
+              theme,
+              showDimensions: true,
+              showCallouts: true,
+              showRays: true,
+            })
+            const layoutPath = join(bundleDir, 'layout.svg')
+            await assertSafeRimeopticsWrite(projectDir, 'deliverables', layoutPath)
+            await writeFile(layoutPath, layoutContent, 'utf8')
+            filesCreated.push(`${relDir}/layout.svg`)
+            exportedSections.layoutSvg = `${relDir}/layout.svg`
+          } catch (e) {
+            warnings.push(`layout.svg: ${e instanceof Error ? e.message : 'Layout SVG generation failed.'}`)
+          }
+        }
+
+        if (Array.isArray(args.analysisIds) && args.analysisIds.length > 0) {
+          const ids = args.analysisIds.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 8)
+          const exportedSvgs: string[] = []
+          for (const rawId of ids) {
+            const id = rawId.trim()
+            try {
+              const answer = await host.workspace.analysisById(id)
+              const svg = analysisSvg(answer)
+              const safeAid = id.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 48)
+              const fname = `analysis-${safeAid}.svg`
+              const svgPath = join(bundleDir, fname)
+              await assertSafeRimeopticsWrite(projectDir, 'deliverables', svgPath)
+              await writeFile(svgPath, svg, 'utf8')
+              filesCreated.push(`${relDir}/${fname}`)
+              exportedSvgs.push(`${relDir}/${fname}`)
+            } catch (e) {
+              warnings.push(`analysis ${id}: ${e instanceof Error ? e.message : 'SVG export failed.'}`)
+            }
+          }
+          if (exportedSvgs.length > 0) exportedSections.analysisSvgs = exportedSvgs
+        }
+
+        const manifest = {
+          schema: 'rimeoptics.deliverable-manifest',
+          schemaVersion: 1,
+          createdAt: new Date().toISOString(),
+          format,
+          projectName: snap.name,
+          inputSha256,
+          configuration,
+          deliverableRelativeDir: relDir,
+          sections: exportedSections,
+          files: filesCreated,
+          warnings,
+        }
+        const manifestPath = join(bundleDir, 'DELIVERABLE_MANIFEST.json')
+        await assertSafeRimeopticsWrite(projectDir, 'deliverables', manifestPath)
+        await writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8')
+        filesCreated.push(`${relDir}/DELIVERABLE_MANIFEST.json`)
+
+        return {
+          result: {
+            success: filesCreated.length > 1 || Object.keys(exportedSections).length > 0,
+            message: `Exported ${format} deliverable into ${relDir} (${filesCreated.length} file(s)${warnings.length ? `, ${warnings.length} warning(s)` : ''}). Active project JSON was not modified.`,
+            data: toJsonRecord({
+              deliverableDir: relDir,
+              format,
+              inputSha256,
+              sections: exportedSections,
+              files: filesCreated,
+              warnings,
+            }),
+          },
+          receipt: { operationId: dirId },
+        }
+      } catch (e) {
+        if (!sameBinding(before, host.getBinding())) throw e
+        return failResult(formatToolError(e, 'Deliverable export failed.'))
+      }
+    },
+  }
+
   return [
     inspectProjectTool,
     inspectModelTool,
@@ -3466,6 +3990,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     inspectScientificInteropTool,
     prepareRuntimeTool,
     searchLensTool,
+    searchGlassCatalogTool,
     compareLibraryLensesTool,
     inspectResourceTool,
     loadLibraryResourceTool,
@@ -3478,6 +4003,7 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
     runSensitivityTool,
     runToleranceTool,
     runOptimizationTool,
+    exportDeliverableTool,
     manageDesignTreeTool,
     checkoutDesignTreeNodeTool,
     editPoseTool,

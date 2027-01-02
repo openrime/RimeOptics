@@ -11,10 +11,13 @@ import { assertEquivalent } from './native-edit'
 import { verificationPassed, type AssemblyPlanOptions, type LinearNetworkOptions, type OptimizeReport } from '../shared/optimization'
 import {
   buildFirstPrinciplesLedger,
+  compileCustomOptimizeSpec,
   compileGenericOptimizeSpec,
   compileKitSweepSpec,
+  validateCustomOptimizeConfig,
   validateGenericOptimizeConfig,
   validateSweepConfig,
+  type CustomOptimizeConfig,
   type DfxNormalizedReport,
   type DfxRuleFindingRow,
   type DfxRuleOutcome,
@@ -23,6 +26,49 @@ import {
   type SweepSamplePoint,
   type SweepSpecConfig,
 } from '../shared/engineering-ledger'
+
+export interface GlassCatalogSearchQuery {
+  query?: string
+  manufacturer?: string
+  ndMin?: number
+  ndMax?: number
+  vdMin?: number
+  vdMax?: number
+  targetNd?: number
+  targetVd?: number
+  coversNm?: [number, number]
+  atNm?: number
+  thicknessMm?: number
+  availability?: 'CURRENT' | 'LEGACY' | 'NOT_STATED'
+  includeModelMaterial?: boolean
+  limit?: number
+}
+
+export interface GlassCatalogSearchItem {
+  materialId: string
+  displayName: string
+  manufacturer: string | null
+  designation: string | null
+  catalogueTags: string[]
+  availability: string | null
+  validBandNm: { minNm: number | null; maxNm: number | null }
+  dispersionKind: string | null
+  nd: number | null
+  vd: number | null
+  nF: number | null
+  nC: number | null
+  hasBulkLoss: boolean
+  atWavelength?: Record<string, unknown> | null
+  modelMaterial?: Record<string, unknown>
+}
+
+export interface GlassCatalogSearchResult {
+  catalogVersion: string
+  totalCatalogMaterials: number
+  totalMatched: number
+  returned: number
+  materials: GlassCatalogSearchItem[]
+}
 
 function sameProjectPath(a: string, b: string): boolean {
   if (typeof a !== 'string' || typeof b !== 'string') return false
@@ -53,6 +99,149 @@ loaded = kopt.load_spec(req_path, spec_dir=req_path.parent)
 adapter = ea.Adapter(loaded['problem'], session=None)
 project = adapter.candidate(cand_vec)
 sys.stdout.write(json.dumps(project, ensure_ascii=True))
+`
+
+const SEARCH_GLASS_CATALOG_PYTHON = `
+import json, math, sys
+from decimal import Decimal
+import os_optics.catalog as catmod
+import os_optics.catalog_materials as cm
+from os_optics.native_library.materials import PublicOpticalCatalogV2, copy_catalog_material, design_index
+
+q = json.loads(sys.argv[1])
+rel, raw = catmod.release_bytes(None)
+cat = PublicOpticalCatalogV2.model_validate_json(raw)
+
+covers = q.get('coversNm')
+covers_min = Decimal(str(covers[0])) if isinstance(covers, list) and len(covers) == 2 else None
+covers_max = Decimal(str(covers[1])) if isinstance(covers, list) and len(covers) == 2 else None
+
+candidates = cm.find_materials(
+    cat.materials,
+    manufacturer=q.get('manufacturer') or None,
+    search=q.get('query') or None,
+    covers_min_nm=covers_min,
+    covers_max_nm=covers_max,
+    availability=q.get('availability') or None,
+)
+
+d_nm = Decimal('587.5618')
+F_nm = Decimal('486.1327')
+C_nm = Decimal('656.2725')
+
+nd_min = q.get('ndMin')
+nd_max = q.get('ndMax')
+vd_min = q.get('vdMin')
+vd_max = q.get('vdMax')
+target_nd = q.get('targetNd')
+target_vd = q.get('targetVd')
+at_nm = q.get('atNm')
+thickness_mm = q.get('thicknessMm')
+include_model = bool(q.get('includeModelMaterial'))
+limit = int(q.get('limit') or 12)
+
+def eval_visible(mat):
+    try:
+        nd = float(design_index(mat, mat.dispersion, d_nm))
+        nF = float(design_index(mat, mat.dispersion, F_nm))
+        nC = float(design_index(mat, mat.dispersion, C_nm))
+        if not (math.isfinite(nd) and math.isfinite(nF) and math.isfinite(nC)):
+            return None, None, None, None
+        vd = (nd - 1.0) / (nF - nC) if abs(nF - nC) > 1e-12 else None
+        if vd is not None and not math.isfinite(vd):
+            vd = None
+        return nd, vd, nF, nC
+    except Exception:
+        return None, None, None, None
+
+matched = []
+for mat in candidates:
+    nd, vd, nF, nC = eval_visible(mat)
+    if nd_min is not None and (nd is None or nd < nd_min - 1e-9):
+        continue
+    if nd_max is not None and (nd is None or nd > nd_max + 1e-9):
+        continue
+    if vd_min is not None and (vd is None or vd < vd_min - 1e-9):
+        continue
+    if vd_max is not None and (vd is None or vd > vd_max + 1e-9):
+        continue
+
+    ident = getattr(mat, 'identity', None)
+    maker = getattr(ident, 'manufacturer', None) if ident else None
+    desig = getattr(ident, 'designation', None) if ident else None
+    tags = list(getattr(ident, 'catalogue_tags', None) or []) if ident else []
+    ord_status = getattr(ident, 'ordering_status', None) if ident else None
+    avail = getattr(ord_status, 'design_availability', None) if ord_status else None
+    if avail is not None and hasattr(avail, 'value'):
+        avail = avail.value
+
+    if target_nd is not None or target_vd is not None:
+        dist = 0.0
+        if target_nd is not None:
+            dist += ((nd - target_nd) / 0.05) ** 2 if nd is not None else 1e6
+        if target_vd is not None:
+            dist += ((vd - target_vd) / 10.0) ** 2 if vd is not None else 1e6
+        rank = (0 if avail == 'CURRENT' else 1, dist, str(mat.material_id))
+    else:
+        exact_boost = 0
+        qtext = (q.get('query') or '').strip().lower()
+        if qtext:
+            mid_low = str(mat.material_id).lower()
+            des_low = str(desig or '').lower()
+            if mid_low == qtext or des_low == qtext:
+                exact_boost = -2
+            elif mid_low.startswith(qtext) or des_low.startswith(qtext):
+                exact_boost = -1
+        rank = (exact_boost, 0 if avail == 'CURRENT' else 1, str(mat.material_id))
+
+    matched.append((rank, mat, nd, vd, nF, nC, maker, desig, tags, avail))
+
+matched.sort(key=lambda item: item[0])
+total_matched = len(matched)
+selected = matched[:limit]
+
+items = []
+for _, mat, nd, vd, nF, nC, maker, desig, tags, avail in selected:
+    vb = getattr(mat, 'valid_band_nm', None)
+    min_nm = float(vb.min_nm) if vb is not None and getattr(vb, 'min_nm', None) is not None else None
+    max_nm = float(vb.max_nm) if vb is not None and getattr(vb, 'max_nm', None) is not None else None
+    disp_kind = getattr(getattr(mat, 'dispersion', None), 'kind', None)
+    if disp_kind is not None and hasattr(disp_kind, 'value'):
+        disp_kind = disp_kind.value
+    row = {
+        'materialId': str(mat.material_id),
+        'displayName': str(getattr(mat, 'display_name', mat.material_id)),
+        'manufacturer': maker,
+        'designation': desig,
+        'catalogueTags': tags,
+        'availability': avail,
+        'validBandNm': {
+            'minNm': round(min_nm, 3) if min_nm is not None else None,
+            'maxNm': round(max_nm, 3) if max_nm is not None else None,
+        },
+        'dispersionKind': disp_kind,
+        'nd': round(nd, 6) if nd is not None else None,
+        'vd': round(vd, 3) if vd is not None else None,
+        'nF': round(nF, 6) if nF is not None else None,
+        'nC': round(nC, 6) if nC is not None else None,
+        'hasBulkLoss': getattr(mat, 'bulk_loss', None) is not None,
+    }
+    if at_nm is not None:
+        ir_info = cm.ir_selection(mat, at_nm=float(at_nm), thickness_mm=float(thickness_mm) if thickness_mm is not None else None)
+        row['atWavelength'] = ir_info.get('at') if isinstance(ir_info, dict) else None
+    if include_model:
+        copied = copy_catalog_material(mat, catalog_version=cat.catalog_version)
+        row['modelMaterial'] = copied.model_dump(mode='json', exclude_none=True)
+    items.append(row)
+
+out = {
+    'catalogVersion': str(cat.catalog_version),
+    'totalCatalogMaterials': len(cat.materials),
+    'totalMatched': total_matched,
+    'returned': len(items),
+    'materials': items,
+}
+sys.stdout.write(json.dumps(out, ensure_ascii=True))
 `
 
 const SENSOR_MTF_SWEEP_PYTHON = `
@@ -764,17 +953,93 @@ export class EngineeringSuiteService {
     return JSON.parse((await this.safeReadBytes(resourcesDir, join(taskDir, 'sweep-normalized.json'))).toString('utf8'))
   }
 
-  async runGenericOptimize(
-    rawConfig: unknown,
+  async searchGlassCatalog(
+    rawQuery: GlassCatalogSearchQuery = {},
+    signal?: AbortSignal,
+  ): Promise<GlassCatalogSearchResult> {
+    const clean: Record<string, unknown> = {}
+    if (typeof rawQuery.query === 'string' && rawQuery.query.trim()) {
+      const q = rawQuery.query.trim()
+      if (q.length > 80 || /[\x00-\x1f]/.test(q)) throw new Error('Invalid glass catalog query text.')
+      clean.query = q
+    }
+    if (typeof rawQuery.manufacturer === 'string' && rawQuery.manufacturer.trim()) {
+      const m = rawQuery.manufacturer.trim()
+      if (m.length > 64 || /[\x00-\x1f]/.test(m)) throw new Error('Invalid glass manufacturer filter.')
+      clean.manufacturer = m
+    }
+    for (const [k, lo, hi] of [
+      ['ndMin', 1.0, 6.0],
+      ['ndMax', 1.0, 6.0],
+      ['vdMin', 1.0, 200.0],
+      ['vdMax', 1.0, 200.0],
+      ['targetNd', 1.0, 6.0],
+      ['targetVd', 1.0, 200.0],
+      ['atNm', 100.0, 25000.0],
+      ['thicknessMm', 0.01, 500.0],
+    ] as const) {
+      const v = rawQuery[k]
+      if (v !== undefined) {
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) {
+          throw new Error(`Invalid glass catalog filter '${k}'.`)
+        }
+        clean[k] = v
+      }
+    }
+    if (typeof clean.ndMin === 'number' && typeof clean.ndMax === 'number' && clean.ndMin > clean.ndMax) {
+      throw new Error('ndMin must be <= ndMax.')
+    }
+    if (typeof clean.vdMin === 'number' && typeof clean.vdMax === 'number' && clean.vdMin > clean.vdMax) {
+      throw new Error('vdMin must be <= vdMax.')
+    }
+    if (rawQuery.coversNm !== undefined) {
+      if (
+        !Array.isArray(rawQuery.coversNm) ||
+        rawQuery.coversNm.length !== 2 ||
+        !rawQuery.coversNm.every(x => typeof x === 'number' && Number.isFinite(x) && x >= 100 && x <= 25000) ||
+        rawQuery.coversNm[0] > rawQuery.coversNm[1]
+      ) {
+        throw new Error('coversNm must be [minNm, maxNm] with 100 <= minNm <= maxNm <= 25000.')
+      }
+      clean.coversNm = rawQuery.coversNm
+    }
+    if (rawQuery.availability !== undefined) {
+      if (!['CURRENT', 'LEGACY', 'NOT_STATED'].includes(rawQuery.availability)) {
+        throw new Error('availability must be CURRENT, LEGACY, or NOT_STATED.')
+      }
+      clean.availability = rawQuery.availability
+    }
+    const includeModelMaterial = rawQuery.includeModelMaterial === true
+    const maxLimit = includeModelMaterial ? 6 : 30
+    const rawLimit = typeof rawQuery.limit === 'number' && Number.isInteger(rawQuery.limit) ? rawQuery.limit : (includeModelMaterial ? 4 : 12)
+    clean.limit = Math.max(1, Math.min(maxLimit, rawLimit))
+    clean.includeModelMaterial = includeModelMaterial
+
+    await this.workspace.engine.doctor()
+    const environment = await this.workspace.engine.activeEnvironment()
+    const python = join(environment.root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+    const env = runtimeEnvironment(environment.root)
+    const r = await execute(
+      python,
+      ['-X', 'utf8', '-I', '-c', SEARCH_GLASS_CATALOG_PYTHON, JSON.stringify(clean)],
+      environment.root,
+      env,
+      undefined,
+      signal,
+    )
+    if (r.cancelled) throw Object.assign(new Error('Glass catalog search was aborted.'), { name: 'AbortError' })
+    if (r.truncated || r.exitCode !== 0 || !r.stdout.trim()) {
+      throw new Error((r.stderr || r.stdout || 'Public optical glass catalog query failed.').trim().slice(0, 1200))
+    }
+    return JSON.parse(r.stdout) as GlassCatalogSearchResult
+  }
+
+  private async executeGenericOptimizeSpec(
+    spec: Record<string, unknown>,
     progress?: (text: string) => void,
     signal?: AbortSignal,
   ): Promise<OptimizeReport> {
-    const config = validateGenericOptimizeConfig(rawConfig)
-    const { projectPath, resourcesDir, bytes, doc } = this.requireOpenProject()
-    const rawTargets: any[] = Array.isArray(doc?.targets) ? doc.targets : []
-    if (!rawTargets.some(t => t?.target_id === config.objectiveTargetId)) {
-      throw new Error(`Project does not declare target '${config.objectiveTargetId}'. Add a target first or run a 1D/2D MTF Parameter Sweep.`)
-    }
+    const { projectPath, resourcesDir, bytes } = this.requireOpenProject()
     await this.workspace.engine.doctor()
     const environment = await this.workspace.engine.activeEnvironment()
     const python = join(environment.root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
@@ -788,7 +1053,6 @@ export class EngineeringSuiteService {
       await writeFile(f, typeof val === 'string' ? val : JSON.stringify(val, null, 2), 'utf8')
     }
 
-    const spec = compileGenericOptimizeSpec(config, doc, 'input.json')
     await put('input.json', bytes.toString('utf8'))
     await put('metadata.json', {
       kind: 'generic-optimization',
@@ -820,8 +1084,22 @@ export class EngineeringSuiteService {
         throw new Error('Optimization was cancelled.')
       }
       if (command.truncated) throw new Error('Kit optimization output exceeded bounds.')
+      if (![0, 1, 2].includes(command.exitCode ?? -1)) {
+        const rawDiag = (command.stderr || command.stdout || '').trim()
+        let msg = rawDiag || `os-optics-kit optimize failed with exit code ${command.exitCode}.`
+        try {
+          const parsed = JSON.parse(rawDiag)
+          if (parsed?.error?.code) {
+            const prob = Array.isArray(parsed.error.problems) && parsed.error.problems.length > 0
+              ? ` (${parsed.error.problems.map((p: any) => p?.message ?? JSON.stringify(p)).slice(0, 3).join('; ')})`
+              : ''
+            msg = `${parsed.error.code}: ${parsed.error.message ?? rawDiag}${prob}`
+          }
+        } catch {}
+        throw new Error(msg.slice(0, 1800))
+      }
       result = JSON.parse((await this.safeReadBytes(resourcesDir, join(directory, 'optimize', 'result.json'))).toString('utf8'))
-      if (result.schema !== 'os-optics-kit.optimize' || result.schema_version !== 1 || ![0, 1, 2].includes(command.exitCode!)) {
+      if (result.schema !== 'os-optics-kit.optimize' || result.schema_version !== 1) {
         throw new Error('Kit optimization did not complete its result contract.')
       }
       if (result?.best) {
@@ -854,6 +1132,32 @@ export class EngineeringSuiteService {
     await put('optimization.json', report)
     await put('state.json', { state: wasCancelled ? 'cancelled' : report.execution })
     return report
+  }
+
+  async runGenericOptimize(
+    rawConfig: unknown,
+    progress?: (text: string) => void,
+    signal?: AbortSignal,
+  ): Promise<OptimizeReport> {
+    const config = validateGenericOptimizeConfig(rawConfig)
+    const { doc } = this.requireOpenProject()
+    const rawTargets: any[] = Array.isArray(doc?.targets) ? doc.targets : []
+    if (!rawTargets.some(t => t?.target_id === config.objectiveTargetId)) {
+      throw new Error(`Project does not declare target '${config.objectiveTargetId}'. Add a target first or pass explicit paraxial/solids objectives.`)
+    }
+    const spec = compileGenericOptimizeSpec(config, doc, 'input.json')
+    return this.executeGenericOptimizeSpec(spec, progress, signal)
+  }
+
+  async runCustomOptimize(
+    rawConfig: unknown,
+    progress?: (text: string) => void,
+    signal?: AbortSignal,
+  ): Promise<OptimizeReport> {
+    const config: CustomOptimizeConfig = validateCustomOptimizeConfig(rawConfig)
+    const { doc } = this.requireOpenProject()
+    const spec = compileCustomOptimizeSpec(config, doc, 'input.json')
+    return this.executeGenericOptimizeSpec(spec, progress, signal)
   }
 
   async readGenericOptimize(taskId: string): Promise<OptimizeReport> {

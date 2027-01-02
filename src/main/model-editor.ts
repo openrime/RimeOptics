@@ -141,7 +141,15 @@ export function planModelEdit(text: string, input: unknown, catalog?: any): Edit
     if (axis>=0) { if (!o.pose?.position_mm) throw new Error('Observation pose unavailable.'); set(`observations/${v.observationId}/pose/position_mm/${axis}`,number(v.value,false)) }
     else { if (!['half_width_mm','half_height_mm','radius_mm'].includes(v.field) || o.aperture?.[v.field] === undefined) throw new Error('Unsupported observation aperture field.'); set(`observations/${v.observationId}/aperture/${v.field}`,number(v.value,false)) }
   } else if (v.kind === 'aperture') {
-    if (!['value','entrance_pupil_z_mm','primary_wavelength_nm'].includes(v.field) || doc.system_aperture?.[v.field] == null) throw new Error('Only existing system aperture scalar fields are editable.')
+    const allowedApertureFields = ['value', 'entrance_pupil_z_mm', 'primary_wavelength_nm']
+    const sysAp = doc.system_aperture
+    if (!sysAp || typeof sysAp !== 'object') {
+      throw new Error('Only existing system aperture scalar fields are editable. Project has no system_aperture declaration (add system_aperture via apply_native_project_design, or edit an APERTURE_STOP component instead).')
+    }
+    if (!allowedApertureFields.includes(v.field) || sysAp[v.field] == null) {
+      const present = allowedApertureFields.filter(k => sysAp[k] != null)
+      throw new Error(`Only existing system aperture scalar fields are editable. Field '${v.field}' is absent or unsupported (editable declared fields: ${present.length ? present.join(', ') : 'none'}; add new fields via apply_native_project_design).`)
+    }
     set(`system_aperture/${v.field}`,number(v.value,false))
   } else {
     identifier(v.instanceId); const c=unique(doc.components,'instance_id',v.instanceId)

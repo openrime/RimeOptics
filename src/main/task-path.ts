@@ -8,9 +8,11 @@ async function noLinks(path: string): Promise<void> {
   const stat = await lstat(path)
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw denied()
 }
+export type RimeopticsBucket = 'tasks' | 'design-tree' | 'deliverables'
+
 export async function assertSafeRimeopticsSubdirectory(
   project: string,
-  bucket: 'tasks' | 'design-tree',
+  bucket: RimeopticsBucket,
   directory: string,
 ): Promise<void> {
   const base = resolve(project), target = resolve(directory)
@@ -28,7 +30,7 @@ export async function assertSafeTaskDirectory(project: string, directory: string
 }
 export async function createRimeopticsSubdirectory(
   project: string,
-  bucket: 'tasks' | 'design-tree',
+  bucket: RimeopticsBucket,
   id: string,
 ): Promise<string> {
   const base = resolve(project)
@@ -49,7 +51,7 @@ export async function createTaskDirectory(project: string, id: string): Promise<
 
 export async function assertSafeRimeopticsWrite(
   project: string,
-  bucket: 'tasks' | 'design-tree',
+  bucket: RimeopticsBucket,
   file: string,
 ): Promise<void> {
   await assertSafeRimeopticsSubdirectory(project, bucket, dirname(file))
