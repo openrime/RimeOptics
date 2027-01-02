@@ -350,6 +350,51 @@ export function validGlbSceneResult(v: unknown): boolean {
   )
 }
 
+export interface CurvePoint {
+  x: number
+  y: number
+}
+
+/**
+ * Splits a sampled curve into maximal contiguous runs of valid points so
+ * missing / non-KNOWN samples produce explicit visual breaks rather than
+ * bridging across invalid regions with a single polyline.
+ */
+export function splitValidPolylineSegments<T>(
+  items: readonly T[],
+  toPoint: (item: T) => CurvePoint | null,
+): CurvePoint[][] {
+  const segments: CurvePoint[][] = []
+  let current: CurvePoint[] = []
+  for (const item of items) {
+    const pt = toPoint(item)
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      current.push(pt)
+    } else if (current.length > 0) {
+      segments.push(current)
+      current = []
+    }
+  }
+  if (current.length > 0) segments.push(current)
+  return segments
+}
+
+function renderSegmentedSvgSeries(
+  segments: readonly CurvePoint[][],
+  stroke: string,
+  strokeWidth: number,
+  strokeDasharray?: string,
+): string {
+  const dashAttr = strokeDasharray ? ` stroke-dasharray="${strokeDasharray}"` : ''
+  return segments
+    .map(seg =>
+      seg.length >= 2
+        ? `<polyline points="${seg.map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' ')}" fill="none" stroke="${stroke}" stroke-width="${strokeWidth}"${dashAttr}/>`
+        : `<circle cx="${seg[0]!.x.toFixed(2)}" cy="${seg[0]!.y.toFixed(2)}" r="2.5" fill="${stroke}"/>`,
+    )
+    .join('')
+}
+
 export function renderFieldAberrationsSvg(answer: any): string {
   const parsed = parseFieldAberrations(answer?.data)
   if (!parsed.rows.length) throw new Error('No field aberration rows available for SVG export.')
@@ -366,11 +411,20 @@ export function renderFieldAberrationsSvg(answer: any): string {
 
   const wl0 = parsed.wavelengthsNm[0]!
   const r0 = parsed.rows.filter(r => r.wavelengthNm === wl0)
-  const tanPts = r0.filter(r => r.tangentialFocusMm !== null).map(r => `${xFc(r.tangentialFocusMm!).toFixed(2)},${yOf(r.fieldAngleDeg).toFixed(2)}`).join(' ')
-  const sagPts = r0.filter(r => r.sagittalFocusMm !== null).map(r => `${xFc(r.sagittalFocusMm!).toFixed(2)},${yOf(r.fieldAngleDeg).toFixed(2)}`).join(' ')
-  const distPts = r0.filter(r => r.distortionPct !== null).map(r => `${xDist(r.distortionPct!).toFixed(2)},${yOf(r.fieldAngleDeg).toFixed(2)}`).join(' ')
+  const tanSegs = splitValidPolylineSegments(r0, r =>
+    r.tangentialFocusMm !== null ? { x: xFc(r.tangentialFocusMm), y: yOf(r.fieldAngleDeg) } : null,
+  )
+  const sagSegs = splitValidPolylineSegments(r0, r =>
+    r.sagittalFocusMm !== null ? { x: xFc(r.sagittalFocusMm), y: yOf(r.fieldAngleDeg) } : null,
+  )
+  const distSegs = splitValidPolylineSegments(r0, r =>
+    r.distortionPct !== null ? { x: xDist(r.distortionPct), y: yOf(r.fieldAngleDeg) } : null,
+  )
+  const tanXml = renderSegmentedSvgSeries(tanSegs, '#2563eb', 1.9)
+  const sagXml = renderSegmentedSvgSeries(sagSegs, '#059669', 1.9, '5 3')
+  const distXml = renderSegmentedSvgSeries(distSegs, '#d97706', 1.9)
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="#ffffff"/><g font-family="sans-serif" fill="#1e293b" font-size="11"><text x="20" y="24" font-size="12.5" font-weight="600">${esc(`Field Curvature (T/S) & F-Tanθ Distortion · ${wl0} nm · Monitor ${parsed.monitor}`)}</text><path d="M70 60V280H350" fill="none" stroke="#334155"/><line x1="210" y1="60" x2="210" y2="280" stroke="#64748b" stroke-dasharray="3 3"/><text x="210" y="48" text-anchor="middle" font-weight="600">Field Curvature Δz (±${maxFc.toFixed(3)} mm)</text>${tanPts ? `<polyline points="${tanPts}" fill="none" stroke="#2563eb" stroke-width="1.9"/>` : ''}${sagPts ? `<polyline points="${sagPts}" fill="none" stroke="#059669" stroke-width="1.9" stroke-dasharray="5 3"/>` : ''}<path d="M450 60V280H730" fill="none" stroke="#334155"/><line x1="590" y1="60" x2="590" y2="280" stroke="#64748b" stroke-dasharray="3 3"/><text x="590" y="48" text-anchor="middle" font-weight="600">Distortion (±${maxDist.toFixed(2)} %)</text>${distPts ? `<polyline points="${distPts}" fill="none" stroke="#d97706" stroke-width="1.9"/>` : ''}<text x="20" y="${H - 12}" fill="#64748b" font-size="10">${esc(answer?.analysisId ?? '')} · input ${esc(answer?.inputSha256 ?? '')}</text></g></svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="#ffffff"/><g font-family="sans-serif" fill="#1e293b" font-size="11"><text x="20" y="24" font-size="12.5" font-weight="600">${esc(`Field Curvature (T/S) & F-Tanθ Distortion · ${wl0} nm · Monitor ${parsed.monitor}`)}</text><path d="M70 60V280H350" fill="none" stroke="#334155"/><line x1="210" y1="60" x2="210" y2="280" stroke="#64748b" stroke-dasharray="3 3"/><text x="210" y="48" text-anchor="middle" font-weight="600">Field Curvature Δz (±${maxFc.toFixed(3)} mm)</text>${tanXml}${sagXml}<path d="M450 60V280H730" fill="none" stroke="#334155"/><line x1="590" y1="60" x2="590" y2="280" stroke="#64748b" stroke-dasharray="3 3"/><text x="590" y="48" text-anchor="middle" font-weight="600">Distortion (±${maxDist.toFixed(2)} %)</text>${distXml}<text x="20" y="${H - 12}" fill="#64748b" font-size="10">${esc(answer?.analysisId ?? '')} · input ${esc(answer?.inputSha256 ?? '')}</text></g></svg>`
 }
 
 export function renderThroughFocusSvg(answer: any): string {
@@ -386,9 +440,13 @@ export function renderThroughFocusSvg(answer: any): string {
 
   const curves = paths.map((p, idx) => {
     const col = colors[idx % colors.length]!
-    const tPts = p.points.filter(pt => pt.mtfTangential !== null).map(pt => `${sx(pt.focusOffsetMm).toFixed(2)},${sy(pt.mtfTangential!).toFixed(2)}`).join(' ')
-    const sPts = p.points.filter(pt => pt.mtfSagittal !== null).map(pt => `${sx(pt.focusOffsetMm).toFixed(2)},${sy(pt.mtfSagittal!).toFixed(2)}`).join(' ')
-    return `${tPts ? `<polyline points="${tPts}" fill="none" stroke="${col}" stroke-width="1.9"/>` : ''}${sPts ? `<polyline points="${sPts}" fill="none" stroke="${col}" stroke-width="1.7" stroke-dasharray="5 3"/>` : ''}`
+    const tSegs = splitValidPolylineSegments(p.points, pt =>
+      pt.mtfTangential !== null ? { x: sx(pt.focusOffsetMm), y: sy(pt.mtfTangential) } : null,
+    )
+    const sSegs = splitValidPolylineSegments(p.points, pt =>
+      pt.mtfSagittal !== null ? { x: sx(pt.focusOffsetMm), y: sy(pt.mtfSagittal) } : null,
+    )
+    return `${renderSegmentedSvgSeries(tSegs, col, 1.9)}${renderSegmentedSvgSeries(sSegs, col, 1.7, '5 3')}`
   }).join('')
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}"><rect width="100%" height="100%" fill="#ffffff"/><g font-family="sans-serif" fill="#1e293b" font-size="11"><text x="20" y="24" font-size="12.5" font-weight="600">Through-Focus Diffraction MTF @ 30 cycles/mm (Solid: T · Dashed: S)</text><path d="M${padL} ${padT}V${H - padB}H${W - padR}" fill="none" stroke="#334155"/><line x1="${sx(0).toFixed(2)}" y1="${padT}" x2="${sx(0).toFixed(2)}" y2="${H - padB}" stroke="#94a3b8" stroke-dasharray="4 3"/>${curves}<text x="${(padL + W - padR) / 2}" y="${H - 18}" text-anchor="middle">Focus offset Δz (${minZ.toFixed(3)} .. ${maxZ.toFixed(3)} mm)</text><text x="20" y="${H - 4}" fill="#64748b" font-size="9.5">${esc(answer?.analysisId ?? '')} · input ${esc(answer?.inputSha256 ?? '')}</text></g></svg>`

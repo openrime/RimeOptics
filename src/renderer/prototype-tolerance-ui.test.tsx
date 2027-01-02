@@ -8,8 +8,9 @@ import { OpticalLayout, ScienceAnalysis, buildAnalysisQueryRequest } from './sci
 import { FieldAberrationsResult, ThroughFocusResult, splitValidPolylineSegments } from './p2-wave-field-view'
 import { ResourcePreview } from './resource-preview'
 import { SensitivityTornadoPlot, ToleranceHistogramPlot, ToleranceWorkbench } from './tolerance-view'
+import { GlbSolidViewer } from './glb-solid-viewer'
 import { validateAnalysis } from '../main/science'
-import { buildDefaultToleranceConfig, computeQuantiles, type ToleranceNormalizedReport } from '../shared/tolerance'
+import { buildDefaultToleranceConfig, computeQuantiles, type ToleranceInterventionReport, type ToleranceNormalizedReport } from '../shared/tolerance'
 
 const sensorImagingText = readFileSync(join(process.cwd(), 'resources/examples/sensor-imaging.json'), 'utf8')
 
@@ -755,6 +756,460 @@ describe('Prototype 2D Layout, ResourcePreview 2D tab, and Tolerance UI renderin
       expect(triadHuds.length).toBeGreaterThan(0)
       expect(rootDiv.textContent).toContain('DOUBLET')
       expect(rootDiv.textContent).not.toContain('Loading')
+      await act(async () => { root.unmount() })
+    } finally {
+      Object.assign(globalThis as any, prevGlobals)
+    }
+  })
+
+  it('binds intervention attribution to toleranceTaskId and invalidates stale attribution when running a second tolerance task on the same project', async () => {
+    class MiniNode {
+      nodeType: number
+      nodeName: string
+      nodeValue: string | null = null
+      parentNode: MiniNode | null = null
+      childNodes: MiniNode[] = []
+      ownerDocument: any
+      constructor(nodeType: number, nodeName: string, ownerDocument: any) {
+        this.nodeType = nodeType
+        this.nodeName = nodeName
+        this.ownerDocument = ownerDocument
+      }
+      get firstChild() { return this.childNodes[0] ?? null }
+      get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null }
+      get nextSibling(): MiniNode | null {
+        if (!this.parentNode) return null
+        const idx = this.parentNode.childNodes.indexOf(this)
+        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+      }
+      appendChild(child: MiniNode) {
+        if (child.parentNode) child.parentNode.removeChild(child)
+        child.parentNode = this
+        this.childNodes.push(child)
+        return child
+      }
+      insertBefore(child: MiniNode, ref: MiniNode | null) {
+        if (child.parentNode) child.parentNode.removeChild(child)
+        child.parentNode = this
+        const idx = ref ? this.childNodes.indexOf(ref) : -1
+        if (idx >= 0) this.childNodes.splice(idx, 0, child)
+        else this.childNodes.push(child)
+        return child
+      }
+      removeChild(child: MiniNode) {
+        const idx = this.childNodes.indexOf(child)
+        if (idx >= 0) {
+          this.childNodes.splice(idx, 1)
+          child.parentNode = null
+        }
+        return child
+      }
+      get textContent(): string {
+        if (this.nodeType === 3) return this.nodeValue ?? ''
+        return this.childNodes.map(c => c.textContent).join('')
+      }
+      set textContent(v: string) {
+        for (const c of this.childNodes) c.parentNode = null
+        this.childNodes = []
+        if (this.nodeType === 3) this.nodeValue = v
+        else if (v) this.appendChild(this.ownerDocument.createTextNode(v))
+      }
+    }
+    class MiniElement extends MiniNode {
+      tagName: string
+      attrs = new Map<string, string>()
+      style: Record<string, string> = {}
+      dataset: Record<string, string> = {}
+      listeners = new Map<string, Set<Function>>()
+      disabled = false
+      checked = false
+      defaultChecked = false
+      private _value = ''
+      get value() { return this._value || (this.attrs.get('value') ?? '') }
+      set value(v: string) { this._value = String(v); this.attrs.set('value', String(v)) }
+      selected = false
+      defaultSelected = false
+      constructor(tag: string, doc: any) {
+        super(1, tag.toUpperCase(), doc)
+        this.tagName = tag.toUpperCase()
+      }
+      get options() { return this.childNodes.filter((c): c is MiniElement => c instanceof MiniElement && c.tagName === 'OPTION') }
+      get className() { return this.attrs.get('class') ?? '' }
+      set className(v: string) { this.attrs.set('class', v) }
+      setAttribute(k: string, v: string) { this.attrs.set(k, String(v)) }
+      setAttributeNS(_ns: string | null, k: string, v: string) { this.attrs.set(k, String(v)) }
+      removeAttribute(k: string) { this.attrs.delete(k) }
+      getAttribute(k: string) { return this.attrs.get(k) ?? null }
+      addEventListener(type: string, fn: Function) {
+        let s = this.listeners.get(type)
+        if (!s) { s = new Set(); this.listeners.set(type, s) }
+        s.add(fn)
+      }
+      removeEventListener(type: string, fn: Function) { this.listeners.get(type)?.delete(fn) }
+      dispatchEvent(ev: any) {
+        ev.target ??= this
+        let cur: any = this
+        while (cur) {
+          ev.currentTarget = cur
+          const fns = cur.listeners?.get(ev.type)
+          if (fns) for (const fn of [...fns]) fn(ev)
+          cur = cur.parentNode
+        }
+        return true
+      }
+      focus() {}
+      getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 320 } }
+      getContext(type: string) { return fakeDoc.canvasContextFactory ? fakeDoc.canvasContextFactory(type) : null }
+      width = 640
+      height = 320
+      clientWidth = 640
+      clientHeight = 320
+    }
+    const fakeDoc: any = {
+      nodeType: 9,
+      nodeName: '#document',
+      documentElement: null as any,
+      body: null as any,
+      activeElement: null as any,
+      defaultView: null as any,
+      canvasContextFactory: null as ((type: string) => any) | null,
+      listeners: new Map<string, Set<Function>>(),
+      createElement(tag: string) { return new MiniElement(tag, fakeDoc) },
+      createElementNS(_ns: string, tag: string) { return new MiniElement(tag, fakeDoc) },
+      createTextNode(text: string) {
+        const n = new MiniNode(3, '#text', fakeDoc)
+        n.nodeValue = String(text)
+        return n
+      },
+      createComment(text: string) {
+        const n = new MiniNode(8, '#comment', fakeDoc)
+        n.nodeValue = String(text)
+        return n
+      },
+      addEventListener(type: string, fn: Function) {
+        let s = fakeDoc.listeners.get(type)
+        if (!s) { s = new Set(); fakeDoc.listeners.set(type, s) }
+        s.add(fn)
+      },
+      removeEventListener(type: string, fn: Function) { fakeDoc.listeners.get(type)?.delete(fn) },
+    }
+    fakeDoc.documentElement = new MiniElement('html', fakeDoc)
+    fakeDoc.body = new MiniElement('body', fakeDoc)
+    fakeDoc.documentElement.appendChild(fakeDoc.body)
+    const rootDiv = new MiniElement('div', fakeDoc)
+    fakeDoc.body.appendChild(rootDiv)
+
+    class MiniIFrameElement extends MiniElement {}
+    const prevGlobals = {
+      window: (globalThis as any).window,
+      document: (globalThis as any).document,
+      IS_REACT_ACT_ENVIRONMENT: (globalThis as any).IS_REACT_ACT_ENVIRONMENT,
+      HTMLElement: (globalThis as any).HTMLElement,
+      HTMLIFrameElement: (globalThis as any).HTMLIFrameElement,
+      Element: (globalThis as any).Element,
+      Node: (globalThis as any).Node,
+    }
+    const fakeWin: any = {
+      document: fakeDoc,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      Event: class {
+        type: string
+        bubbles: boolean
+        cancelable: boolean
+        defaultPrevented = false
+        constructor(type: string, init?: any) {
+          this.type = type
+          this.bubbles = Boolean(init?.bubbles)
+          this.cancelable = Boolean(init?.cancelable)
+        }
+        preventDefault() { this.defaultPrevented = true }
+        stopPropagation() {}
+      },
+      navigator: { userAgent: 'node' },
+      HTMLElement: MiniElement,
+      HTMLIFrameElement: MiniIFrameElement,
+      Element: MiniElement,
+      Node: MiniNode,
+    }
+    fakeDoc.defaultView = fakeWin
+    ;(globalThis as any).window = fakeWin
+    ;(globalThis as any).document = fakeDoc
+    ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+    ;(globalThis as any).HTMLElement = MiniElement
+    ;(globalThis as any).HTMLIFrameElement = MiniIFrameElement
+    ;(globalThis as any).Element = MiniElement
+    ;(globalThis as any).Node = MiniNode
+
+    const findAll = (node: MiniNode, pred: (el: MiniElement) => boolean): MiniElement[] => {
+      const out: MiniElement[] = []
+      if (node instanceof MiniElement && pred(node)) out.push(node)
+      for (const c of node.childNodes) out.push(...findAll(c, pred))
+      return out
+    }
+
+    try {
+      const { createRoot } = await import('react-dom/client')
+      const doc = JSON.parse(sensorImagingText)
+      const baseCfg = buildDefaultToleranceConfig(doc, 'standard')
+      const makeTolReport = (taskId: string, passCount: number): ToleranceNormalizedReport => ({
+        taskId,
+        kind: 'tolerance',
+        mode: 'sensor-mtf',
+        tier: 'standard',
+        inputSha256: 'a'.repeat(64),
+        execution: 'completed',
+        exitCode: 0,
+        error: null,
+        metricId: 'worst_mtf',
+        metricLabel: 'Worst-Field MTF',
+        unit: '',
+        seed: 20260601,
+        nominalValue: 0.62,
+        bounds: { minimum: 0.3, maximum: null },
+        requestedSamples: 10,
+        evaluatedSamples: 10,
+        counts: { pass: passCount, fail: 10 - passCount, error: 0, outOfModel: 0, other: 0 },
+        passFraction: passCount / 10,
+        config: baseCfg,
+        asBuilt: {
+          values: [0.55, 0.52, 0.48, 0.45, 0.41, 0.39, 0.35, 0.32, 0.28, 0.25],
+          sampleIndices: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+          passCount,
+          passFraction: passCount / 10,
+          quantiles: computeQuantiles([0.55, 0.52, 0.48, 0.45, 0.41, 0.39, 0.35, 0.32, 0.28, 0.25]),
+        },
+        rawSummary: {},
+      })
+      const makeInterveneReport = (sourceToleranceTaskId: string, label: string): ToleranceInterventionReport => ({
+        taskId: `int-${sourceToleranceTaskId}`,
+        sourceToleranceTaskId,
+        mode: 'sensor-mtf',
+        inputSha256: 'a'.repeat(64),
+        execution: 'completed',
+        exitCode: 0,
+        error: null,
+        metricId: 'worst_mtf',
+        metricLabel: 'Worst-Field MTF',
+        unit: '',
+        rows: [
+          {
+            groupId: 'grp-1',
+            label,
+            members: ['L1_dx', 'L1_dy'],
+            baselinePassFraction: 0.6,
+            intervenedPassFraction: 0.9,
+            yieldGain: 0.3,
+            baselineMedian: 0.41,
+            intervenedMedian: 0.49,
+            meanImprovement: 0.08,
+            status: 'COMPLETED',
+          },
+        ],
+        rawSummary: {},
+      })
+
+      let runCount = 0
+      const bridge = {
+        optimize: async (req: any) => {
+          if (req.kind === 'toleranceRun') {
+            runCount++
+            return {
+              status: 'ok',
+              value: runCount === 1
+                ? makeTolReport('tol-task-A', 6)
+                : makeTolReport('tol-task-B', 9),
+            }
+          }
+          if (req.kind === 'toleranceIntervene') {
+            return {
+              status: 'ok',
+              value: makeInterveneReport(req.toleranceTaskId, `Attribution for ${req.toleranceTaskId}`),
+            }
+          }
+          return { status: 'error', message: 'unexpected' }
+        },
+      } as any
+
+      const root = createRoot(rootDiv as any)
+      await act(async () => {
+        root.render(
+          createElement(I18nProvider, {
+            initialLocale: 'en',
+            children: createElement(ToleranceWorkbench, {
+              projectKey: 'same-project-session',
+              projectText: sensorImagingText,
+              bridge,
+              busy: false,
+              onBusy: () => {},
+              onLog: () => {},
+            }),
+          }),
+        )
+      })
+
+      // 1. Run Monte Carlo Task A on this project
+      const runMcBtn = () => findAll(rootDiv, el => el.tagName === 'BUTTON' && el.textContent.includes('Monte Carlo'))[0]!
+      await act(async () => {
+        runMcBtn().dispatchEvent(new fakeWin.Event('click', { bubbles: true, cancelable: true }))
+        await Promise.resolve()
+      })
+      expect(rootDiv.textContent).toContain('6 / 10')
+
+      // 2. Run Intervention Attribution for Task A -> MUST display Task A's attribution rows
+      const runIntBtn = () => findAll(rootDiv, el => el.tagName === 'BUTTON' && el.textContent.toLowerCase().includes('--intervene'))[0]!
+      await act(async () => {
+        runIntBtn().dispatchEvent(new fakeWin.Event('click', { bubbles: true, cancelable: true }))
+        await Promise.resolve()
+      })
+      expect(rootDiv.textContent).toContain('Attribution for tol-task-A')
+
+      // 3. Run Monte Carlo Task B on the EXACT SAME project (unchanged projectKey & projectText!)
+      await act(async () => {
+        runMcBtn().dispatchEvent(new fakeWin.Event('click', { bubbles: true, cancelable: true }))
+        await Promise.resolve()
+      })
+      // Histogram updates to Task B (9/10) AND stale Task A attribution MUST NOT remain visible!
+      expect(rootDiv.textContent).toContain('9 / 10')
+      expect(rootDiv.textContent).not.toContain('Attribution for tol-task-A')
+
+      // 4. Verify WebGL2 GlbSolidViewer wireframe mode uploads deduplicated triangle edge indices to gl.LINES
+      const twoTriPositions = new Float32Array([
+        0, 0, 0,  2, 0, 0,  0, 2, 0,
+        5, 0, 0,  7, 0, 0,  5, 2, 0,
+      ])
+      const twoTriIndices = new Uint16Array([0, 1, 2, 3, 4, 5])
+      const binBuf = Buffer.concat([Buffer.from(twoTriPositions.buffer), Buffer.from(twoTriIndices.buffer)])
+      const gltf = {
+        asset: { version: '2.0' },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: 'PAIR', mesh: 0, extras: { element_id: 'PAIR', label: 'Pair' } }],
+        meshes: [{ primitives: [{ mode: 4, attributes: { POSITION: 0 }, indices: 1 }] }],
+        buffers: [{ byteLength: binBuf.length }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: twoTriPositions.byteLength },
+          { buffer: 0, byteOffset: twoTriPositions.byteLength, byteLength: twoTriIndices.byteLength },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 6, type: 'VEC3' },
+          { bufferView: 1, componentType: 5123, count: 6, type: 'SCALAR' },
+        ],
+      }
+      let jsonBytes = Buffer.from(JSON.stringify(gltf), 'utf8')
+      const pad = (4 - (jsonBytes.length % 4)) % 4
+      if (pad > 0) jsonBytes = Buffer.concat([jsonBytes, Buffer.alloc(pad, 0x20)])
+      const total = 12 + 8 + jsonBytes.length + 8 + binBuf.length
+      const glbBuf = Buffer.alloc(total)
+      glbBuf.writeUInt32LE(0x46546c67, 0)
+      glbBuf.writeUInt32LE(2, 4)
+      glbBuf.writeUInt32LE(total, 8)
+      glbBuf.writeUInt32LE(jsonBytes.length, 12)
+      glbBuf.writeUInt32LE(0x4e4f534a, 16)
+      jsonBytes.copy(glbBuf, 20)
+      glbBuf.writeUInt32LE(binBuf.length, 20 + jsonBytes.length)
+      glbBuf.writeUInt32LE(0x004e4942, 24 + jsonBytes.length)
+      binBuf.copy(glbBuf, 28 + jsonBytes.length)
+
+      const drawCalls: Array<{ mode: number; count: number; indices: number[] }> = []
+      let lastElementIndices: number[] = []
+      const fakeGl: any = {
+        VERTEX_SHADER: 35633,
+        FRAGMENT_SHADER: 35632,
+        COMPILE_STATUS: 35713,
+        LINK_STATUS: 35714,
+        COLOR_BUFFER_BIT: 16384,
+        DEPTH_BUFFER_BIT: 256,
+        DEPTH_TEST: 2929,
+        LEQUAL: 515,
+        BLEND: 3042,
+        SRC_ALPHA: 770,
+        ONE_MINUS_SRC_ALPHA: 771,
+        ARRAY_BUFFER: 34962,
+        ELEMENT_ARRAY_BUFFER: 34963,
+        STATIC_DRAW: 35044,
+        FLOAT: 5126,
+        UNSIGNED_INT: 5125,
+        TRIANGLES: 4,
+        LINES: 1,
+        LINE_STRIP: 3,
+        createShader: () => ({}),
+        shaderSource: () => {},
+        compileShader: () => {},
+        getShaderParameter: () => true,
+        getShaderInfoLog: () => '',
+        deleteShader: () => {},
+        createProgram: () => ({}),
+        attachShader: () => {},
+        linkProgram: () => {},
+        getProgramParameter: () => true,
+        deleteProgram: () => {},
+        viewport: () => {},
+        clearColor: () => {},
+        clear: () => {},
+        enable: () => {},
+        disable: () => {},
+        depthFunc: () => {},
+        blendFunc: () => {},
+        depthMask: () => {},
+        useProgram: () => {},
+        getUniformLocation: () => ({}),
+        uniformMatrix4fv: () => {},
+        uniform3f: () => {},
+        uniform4f: () => {},
+        createVertexArray: () => ({}),
+        bindVertexArray: () => {},
+        deleteVertexArray: () => {},
+        createBuffer: () => ({}),
+        bindBuffer: () => {},
+        bufferData: (target: number, data: ArrayBufferView) => {
+          if (target === 34963 && data instanceof Uint32Array) {
+            lastElementIndices = Array.from(data)
+          }
+        },
+        enableVertexAttribArray: () => {},
+        vertexAttribPointer: () => {},
+        deleteBuffer: () => {},
+        drawElements: (mode: number, count: number) => {
+          drawCalls.push({ mode, count, indices: [...lastElementIndices] })
+        },
+        drawArrays: () => {},
+      }
+      fakeDoc.canvasContextFactory = (type: string) => (type === 'webgl2' ? fakeGl : null)
+
+      await act(async () => {
+        root.render(
+          createElement(I18nProvider, {
+            initialLocale: 'en',
+            children: createElement(GlbSolidViewer, {
+              glbBase64: glbBuf.toString('base64'),
+            }),
+          }),
+        )
+      })
+      // Initial solid draw uses TRIANGLES with 6 indices
+      expect(drawCalls.at(-1)?.mode).toBe(fakeGl.TRIANGLES)
+      expect(drawCalls.at(-1)?.count).toBe(6)
+
+      // Toggle wireframe checkbox on -> MUST draw gl.LINES with 12 edge indices (6 edges) and NO spurious 2-3 segment!
+      const wireLabel = findAll(rootDiv, el => el.tagName === 'LABEL' && el.textContent.toLowerCase().includes('wire'))[0]
+      const wireInput = wireLabel ? findAll(wireLabel, el => el.tagName === 'INPUT')[0] : undefined
+      expect(wireInput).toBeTruthy()
+      await act(async () => {
+        wireInput!.checked = true
+        wireInput!.dispatchEvent(new fakeWin.Event('click', { bubbles: true, cancelable: true }))
+      })
+      const wireDraw = drawCalls.at(-1)!
+      expect(wireDraw.mode).toBe(fakeGl.LINES)
+      expect(wireDraw.count).toBe(12)
+      const pairs: string[] = []
+      for (let i = 0; i < wireDraw.indices.length; i += 2) {
+        const a = Math.min(wireDraw.indices[i]!, wireDraw.indices[i + 1]!)
+        const b = Math.max(wireDraw.indices[i]!, wireDraw.indices[i + 1]!)
+        pairs.push(`${a}-${b}`)
+      }
+      expect(pairs.sort()).toEqual(['0-1', '0-2', '1-2', '3-4', '3-5', '4-5'])
+
       await act(async () => { root.unmount() })
     } finally {
       Object.assign(globalThis as any, prevGlobals)

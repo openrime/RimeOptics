@@ -62,6 +62,36 @@ function effectiveColor(
   return mesh.rgba
 }
 
+/**
+ * Converts a triangle index buffer (`gl.TRIANGLES`, 3 indices per face) into
+ * deduplicated undirected edge index pairs (`gl.LINES`, 2 indices per segment):
+ * `(a,b), (b,c), (c,a)` for each triangle.
+ */
+export function buildTriangleWireframeIndices(triangleIndices: ArrayLike<number>): Uint32Array {
+  const seen = new Set<string>()
+  const edges: number[] = []
+  const triCount = Math.floor(triangleIndices.length / 3)
+  const addEdge = (u: number, v: number) => {
+    if (u === v) return
+    const lo = u < v ? u : v
+    const hi = u < v ? v : u
+    const key = `${lo}:${hi}`
+    if (seen.has(key)) return
+    seen.add(key)
+    edges.push(lo, hi)
+  }
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 3
+    const a = triangleIndices[base]!
+    const b = triangleIndices[base + 1]!
+    const c = triangleIndices[base + 2]!
+    addEdge(a, b)
+    addEdge(b, c)
+    addEdge(c, a)
+  }
+  return new Uint32Array(edges)
+}
+
 export function GlbSolidViewer({
   glbBase64,
   loading = false,
@@ -101,6 +131,14 @@ export function GlbSolidViewer({
   }, [glbBase64])
 
   const scene = parsed.scene
+  const wireframeIndexMap = useMemo(() => {
+    const map = new Map<GlbSolidMeshItem, Uint32Array>()
+    if (!scene || !showWireOverlay) return map
+    for (const mesh of scene.meshes) {
+      map.set(mesh, buildTriangleWireframeIndices(mesh.indices))
+    }
+    return map
+  }, [scene, showWireOverlay])
   const activeTarget: [number, number, number] = panTarget ?? scene?.centerMm ?? [0, 0, 0]
   const baseHalfHeight = Math.max(4, (scene?.radiusMm ?? 25) * 1.15)
   const halfHeightMm = baseHalfHeight / Math.max(0.08, zoom)
@@ -234,14 +272,17 @@ export function GlbSolidViewer({
             gl.enableVertexAttribArray(1)
             gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0)
 
+            const drawIndices = showWireOverlay
+              ? (wireframeIndexMap.get(item.mesh) ?? buildTriangleWireframeIndices(item.mesh.indices))
+              : item.mesh.indices
             const idxBuf = gl.createBuffer()!
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
-            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, item.mesh.indices, gl.STATIC_DRAW)
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, drawIndices, gl.STATIC_DRAW)
 
             gl.uniform4f(uCol, item.color[0], item.color[1], item.color[2], item.color[3])
             gl.drawElements(
               showWireOverlay ? gl.LINES : gl.TRIANGLES,
-              item.mesh.indices.length,
+              drawIndices.length,
               gl.UNSIGNED_INT,
               0,
             )

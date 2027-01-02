@@ -39,7 +39,8 @@ import {
   ImageSimulateResult,
   ThroughFocusResult,
 } from '../renderer/p2-wave-field-view'
-import { GlbSolidViewer } from '../renderer/glb-solid-viewer'
+import { GlbSolidViewer, buildTriangleWireframeIndices } from '../renderer/glb-solid-viewer'
+import { analysisSvg } from '../main/science-export'
 import { DesignTreeWorkbench } from '../renderer/design-tree-view'
 import { LensCompareMatrix, ScientificInteropAndAssemblyWorkbench } from '../renderer/interop-modulator-view'
 import { GhostPathsResult, RayFansResult } from '../renderer/wave-aberration-view'
@@ -614,5 +615,141 @@ describe('Phase P2 & P3 suite + independent review regression tests', () => {
     expect((fanHtml.match(/<polyline\b/g) ?? []).length).toBe(2)
     // All 4 tangential + 2 sagittal = 6 individual sample dots are still rendered honestly
     expect((fanHtml.match(/<circle\b/g) ?? []).length).toBe(6)
+  })
+
+  it('SVG export segmentation regressions: splits through-focus and field-aberrations SVG curves at null/non-KNOWN gaps via both shared renderer and analysisSvg', () => {
+    // 1. Through-focus "valid — invalid — valid" at [-0.1, 0, 0.1] mm: MUST emit ZERO bridging polylines and render isolated circle markers
+    const tfGapped3 = {
+      schema: 'os-optics.through-focus-imaging',
+      positions: [
+        {
+          focus_offset_mm: -0.1,
+          status: 'COMPLETED',
+          analysis: {
+            quantities: [
+              { quantity_id: 'f0.mtf_tangential', state: 'KNOWN', values_ref: 'f0.mtf_tangential', scope: { wavelength_nm: 587.56 } },
+              { quantity_id: 'f0.mtf_sagittal', state: 'KNOWN', values_ref: 'f0.mtf_sagittal', scope: { wavelength_nm: 587.56 } },
+            ],
+            arrays: {
+              'f0.frequencies_cyc_per_mm': [0, 30, 60],
+              'f0.mtf_tangential': [1, 0.65, 0.3],
+              'f0.mtf_sagittal': [1, 0.62, 0.28],
+            },
+          },
+        },
+        {
+          focus_offset_mm: 0,
+          status: 'COMPLETED',
+          analysis: {
+            quantities: [
+              { quantity_id: 'f0.mtf_tangential', state: 'OUT_OF_MODEL', values_ref: 'f0.mtf_tangential', scope: { wavelength_nm: 587.56 } },
+              { quantity_id: 'f0.mtf_sagittal', state: 'OUT_OF_MODEL', values_ref: 'f0.mtf_sagittal', scope: { wavelength_nm: 587.56 } },
+            ],
+            arrays: {
+              'f0.frequencies_cyc_per_mm': [0, 30, 60],
+              'f0.mtf_tangential': [1, 0.0, 0.0],
+              'f0.mtf_sagittal': [1, 0.0, 0.0],
+            },
+          },
+        },
+        {
+          focus_offset_mm: 0.1,
+          status: 'COMPLETED',
+          analysis: {
+            quantities: [
+              { quantity_id: 'f0.mtf_tangential', state: 'KNOWN', values_ref: 'f0.mtf_tangential', scope: { wavelength_nm: 587.56 } },
+              { quantity_id: 'f0.mtf_sagittal', state: 'KNOWN', values_ref: 'f0.mtf_sagittal', scope: { wavelength_nm: 587.56 } },
+            ],
+            arrays: {
+              'f0.frequencies_cyc_per_mm': [0, 30, 60],
+              'f0.mtf_tangential': [1, 0.58, 0.25],
+              'f0.mtf_sagittal': [1, 0.55, 0.22],
+            },
+          },
+        },
+      ],
+    }
+    const tfAnswer = {
+      analysisId: 'tf-gap-3',
+      inputSha256: 'a'.repeat(64),
+      request: { kind: 'through-focus-imaging' },
+      data: tfGapped3,
+    }
+    for (const svg of [renderThroughFocusSvg(tfAnswer), analysisSvg(tfAnswer)]) {
+      expect((svg.match(/<polyline\b/g) ?? []).length).toBe(0)
+      expect((svg.match(/<circle\b/g) ?? []).length).toBe(4) // 2 T singletons + 2 S singletons
+    }
+
+    // 2. Field-aberrations "valid — invalid — valid" AND 5-point "valid,valid — invalid — valid,valid"
+    const faGapped3 = {
+      schema: 'os-optics-kit.field-aberrations',
+      monitor: 'sensor',
+      basis: 'paraxial_coddington',
+      fields: [
+        { path_id: 'f0', source_id: 'S0', wavelength_nm: 587.56, field_angle_deg: 0, image_height_mm: 0, tangential_focus_mm: 0, sagittal_focus_mm: 0, distortion_pct: 0 },
+        { path_id: 'f1', source_id: 'S1', wavelength_nm: 587.56, field_angle_deg: 5, image_height_mm: 2.5, tangential_focus_mm: null, sagittal_focus_mm: null, distortion_pct: null },
+        { path_id: 'f2', source_id: 'S2', wavelength_nm: 587.56, field_angle_deg: 10, image_height_mm: 5.0, tangential_focus_mm: -0.05, sagittal_focus_mm: -0.02, distortion_pct: -1.2 },
+      ],
+    }
+    const faAnswer3 = {
+      analysisId: 'fa-gap-3',
+      inputSha256: 'b'.repeat(64),
+      request: { kind: 'field-aberrations' },
+      data: faGapped3,
+    }
+    for (const svg of [renderFieldAberrationsSvg(faAnswer3), analysisSvg(faAnswer3)]) {
+      expect((svg.match(/<polyline\b/g) ?? []).length).toBe(0)
+      expect((svg.match(/<circle\b/g) ?? []).length).toBe(6) // 2 T + 2 S + 2 Distortion singletons
+    }
+
+    const faGapped5 = {
+      schema: 'os-optics-kit.field-aberrations',
+      monitor: 'sensor',
+      basis: 'paraxial_coddington',
+      fields: [
+        { path_id: 'f0', source_id: 'S0', wavelength_nm: 587.56, field_angle_deg: 0, image_height_mm: 0, tangential_focus_mm: 0, sagittal_focus_mm: 0, distortion_pct: 0 },
+        { path_id: 'f1', source_id: 'S1', wavelength_nm: 587.56, field_angle_deg: 2, image_height_mm: 1, tangential_focus_mm: -0.01, sagittal_focus_mm: -0.005, distortion_pct: -0.1 },
+        { path_id: 'f2', source_id: 'S2', wavelength_nm: 587.56, field_angle_deg: 5, image_height_mm: 2.5, tangential_focus_mm: null, sagittal_focus_mm: null, distortion_pct: null },
+        { path_id: 'f3', source_id: 'S3', wavelength_nm: 587.56, field_angle_deg: 8, image_height_mm: 4, tangential_focus_mm: -0.04, sagittal_focus_mm: -0.015, distortion_pct: -0.8 },
+        { path_id: 'f4', source_id: 'S4', wavelength_nm: 587.56, field_angle_deg: 10, image_height_mm: 5, tangential_focus_mm: -0.06, sagittal_focus_mm: -0.025, distortion_pct: -1.4 },
+      ],
+    }
+    const faSvg5 = analysisSvg({
+      analysisId: 'fa-gap-5',
+      inputSha256: 'c'.repeat(64),
+      request: { kind: 'field-aberrations' },
+      data: faGapped5,
+    })
+    expect((faSvg5.match(/<polyline\b/g) ?? []).length).toBe(6) // 2 segments each for T, S, Distortion
+    expect((faSvg5.match(/<circle\b/g) ?? []).length).toBe(0)
+  })
+
+  it('GLB wireframe index builder produces exact deduplicated triangle edge pairs without connecting disjoint triangles', () => {
+    const toEdgeSet = (arr: Uint32Array) => {
+      expect(arr.length % 2).toBe(0)
+      const pairs: string[] = []
+      for (let i = 0; i < arr.length; i += 2) {
+        const a = Math.min(arr[i]!, arr[i + 1]!)
+        const b = Math.max(arr[i]!, arr[i + 1]!)
+        pairs.push(`${a}-${b}`)
+      }
+      return pairs.sort()
+    }
+
+    // Single triangle [0, 1, 2] -> 3 edges (6 indices): 0-1, 0-2, 1-2
+    const single = buildTriangleWireframeIndices(new Uint32Array([0, 1, 2]))
+    expect(single.length).toBe(6)
+    expect(toEdgeSet(single)).toEqual(['0-1', '0-2', '1-2'])
+
+    // Two disjoint triangles [0, 1, 2, 3, 4, 5] -> 6 edges (12 indices), NEVER a spurious 2-3 edge!
+    const disjoint = buildTriangleWireframeIndices(new Uint32Array([0, 1, 2, 3, 4, 5]))
+    expect(disjoint.length).toBe(12)
+    expect(toEdgeSet(disjoint)).toEqual(['0-1', '0-2', '1-2', '3-4', '3-5', '4-5'])
+    expect(toEdgeSet(disjoint)).not.toContain('2-3')
+
+    // Two triangles sharing edge (1, 2) -> 5 deduplicated edges (10 indices)
+    const shared = buildTriangleWireframeIndices(new Uint32Array([0, 1, 2, 2, 1, 3]))
+    expect(shared.length).toBe(10)
+    expect(toEdgeSet(shared)).toEqual(['0-1', '0-2', '1-2', '1-3', '2-3'])
   })
 })

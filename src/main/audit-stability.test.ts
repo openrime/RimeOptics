@@ -32,6 +32,7 @@ import {
   resolveStopSurfaceId,
 } from './agent-tools'
 import { DesignTreeService } from './design-tree'
+import { resolveUniqueSkillPageAlias, suggestSkillPages } from './engineering-suite'
 import { validateAnalysis } from './science'
 import { planModelEdit } from './model-editor'
 import { Engine, activeProcessCount, execute, terminateActiveProcesses, type ProcessControlOps } from './engine'
@@ -2705,7 +2706,7 @@ describe('ERR_CONNECTION_CLOSED resilience, Node OpenSSL proxy fallback, 999 ite
     tamperedDoc.observations[0].pose.position_mm[2] = Number(tamperedDoc.observations[0].pose.position_mm[2]) + 5.0
     await writeFile(projPath, `${JSON.stringify(tamperedDoc, null, 2)}\n`, 'utf8')
 
-    await expect(tree.checkoutToActiveProject(n1)).rejects.toThrow()
+    await expect(tree.checkoutToActiveProject(n1)).rejects.toThrow(/changed on disk/i)
 
     // Real design-tree HEAD MUST still point to N2 (never prematurely moved to N1!)
     const stAfterFail = await tree.status()
@@ -2872,5 +2873,300 @@ print(hashlib.sha256(p.read_bytes()).hexdigest())`,
     ).toBe(true)
     expect(finalView.items.filter((i: any) => i.kind === 'tool_result')).toHaveLength(2)
     svc.dispose()
+  })
+
+  it('aborts cleanly during async session rotation in auto-recovery and never sends a follow-up model request or executes tools', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'abort-rotation.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    let fetchCalls = 0
+    const svc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-abort-rot' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        fetchCalls++
+        const encoder = new TextEncoder()
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"准备续接"}}]}\n'))
+              c.error(new Error('net::ERR_CONNECTION_CLOSED'))
+            },
+          }),
+          { status: 200 },
+        )
+      },
+      llmBackendOptions: { maxRetries: 0, retryBaseDelayMs: 1 },
+      maxMidStreamRecoveries: 2,
+      midStreamRecoveryDelayMs: 1,
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: () => {},
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+
+    // Intercept closeUnfinishedSessionAndRotate so we deterministically pause inside session rotation,
+    // call abort() while blocked, and then release the rotation barrier.
+    let rotationEntered!: () => void
+    const enteredPromise = new Promise<void>(r => { rotationEntered = r })
+    let releaseRotation!: () => void
+    const releasePromise = new Promise<void>(r => { releaseRotation = r })
+
+    const origRotate = (svc as any).closeUnfinishedSessionAndRotate.bind(svc)
+    ;(svc as any).closeUnfinishedSessionAndRotate = async (...args: any[]) => {
+      rotationEntered()
+      await releasePromise
+      return origRotate(...args)
+    }
+
+    const runPromise = svc.handle({ kind: 'send', message: '分析光路' })
+    await enteredPromise
+    // User clicks Stop during async session rotation!
+    await svc.handle({ kind: 'abort' })
+    releaseRotation()
+
+    const finalView = (await runPromise) as any
+    expect(fetchCalls).toBe(1)
+    expect(finalView.state).not.toBe('running')
+    svc.dispose()
+  })
+
+  it('does not infer default scope="all" for COMPOUND sub-models (including two members sharing one sub-model inside a single component)', () => {
+    const doc = {
+      schema: 'opensci.project',
+      project_schema_version: '2.0',
+      components: [
+        { instance_id: 'LENS', optical_model_id: 'M_COMPOUND', nominal_pose: { position_mm: [0, 0, 0] } },
+      ],
+      optical_models: [
+        {
+          model_id: 'M_COMPOUND',
+          model: {
+            model_kind: 'COMPOUND',
+            members: [
+              { member_id: 'A', model_id: 'M_SUB', pose: { position_mm: [0, 0, 0] } },
+              { member_id: 'B', model_id: 'M_SUB', pose: { position_mm: [0, 0, 10] } },
+              { member_id: 'C', model_id: 'M_SINGLE_CHILD', pose: { position_mm: [0, 0, 20] } },
+            ],
+          },
+        },
+        {
+          model_id: 'M_SUB',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', radius_mm: '40', vertex_z_mm: '0', clear_radius_mm: '10' },
+              { surface_id: 'S2', radius_mm: '-40', vertex_z_mm: '4', clear_radius_mm: '10' },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+        {
+          model_id: 'M_SINGLE_CHILD',
+          model: {
+            model_kind: 'SURFACE_SEQUENCE',
+            surfaces: [
+              { surface_id: 'S1', radius_mm: '50', vertex_z_mm: '0', clear_radius_mm: '10' },
+              { surface_id: 'S2', radius_mm: '-50', vertex_z_mm: '4', clear_radius_mm: '10' },
+            ],
+            media: ['N-BK7'],
+          },
+        },
+      ],
+      model_materials: [{ material_id: 'N-BK7', dispersion: { kind: 'SELLMEIER', b: ['1', '0', '0'], c_um2: ['0.01', '0', '0'] } }],
+    }
+    const text = JSON.stringify(doc)
+
+    // Two members A & B inside LENS share M_SUB: omitting scope MUST NOT auto-fill scope="all"
+    const normSharedChild = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'LENS', modelId: 'M_SUB', surfaceId: 'S1', field: 'radius_mm', value: '35' },
+    }, doc)
+    expect(normSharedChild.scope).toBeUndefined()
+    expect(() => planModelEdit(text, normSharedChild)).toThrow(/missing \[scope\]/)
+
+    // Even a single-member COMPOUND sub-model retains explicit scope requirement
+    const normSingleChild = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'LENS', modelId: 'M_SINGLE_CHILD', surfaceId: 'S1', field: 'radius_mm', value: '45' },
+    }, doc)
+    expect(normSingleChild.scope).toBeUndefined()
+    expect(() => planModelEdit(text, normSingleChild)).toThrow(/missing \[scope\]/)
+
+    // Explicit scope="all" on COMPOUND sub-model continues to succeed
+    const normExplicit = normalizeAgentModelEdit({
+      edit: { kind: 'surface', instanceId: 'LENS', modelId: 'M_SUB', surfaceId: 'S1', field: 'radius_mm', value: '35', scope: 'all' },
+    }, doc)
+    expect(normExplicit.scope).toBe('all')
+    expect(() => planModelEdit(text, normExplicit)).not.toThrow()
+  })
+
+  it('preserves exact undo/redo history and project bytes when real design-tree HEAD advancement fails during checkoutToActiveProject', async () => {
+    const devRuntimeCandidates = [
+      process.env.RIMEOPTICS_DEV_RUNTIME ? resolve(process.env.RIMEOPTICS_DEV_RUNTIME) : null,
+      resolve(process.cwd(), '.runtime'),
+      resolve(process.cwd(), '..', '..', '.runtime'),
+    ].filter((p): p is string => Boolean(p))
+    const devRuntime = devRuntimeCandidates.find(p =>
+      existsSync(join(p, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')),
+    )
+    if (!devRuntime) return
+
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'design-tree-rollback-undo.json')
+    const baseText = await readFile(join(process.cwd(), 'resources/examples/sensor-imaging.json'), 'utf8')
+    await writeFile(projPath, baseText, 'utf8')
+
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const engine = new Engine(process.execPath, '.', true, process.cwd(), devRuntime)
+    const workspace = new Workspace(store, engine)
+    const tree = new DesignTreeService(workspace)
+
+    // State A (baseline) -> commit design-tree node N1
+    const textA = store.snapshot().text
+    const st1 = await tree.commitActiveProject({ message: 'Node A', attachLatestRun: false })
+    const n1 = st1.head!
+
+    // State B -> commit design-tree node N2
+    const docB = JSON.parse(textA)
+    docB.observations[0].pose.position_mm[2] = Number(docB.observations[0].pose.position_mm[2]) + 0.25
+    const textB = `${JSON.stringify(docB, null, 2)}\n`
+    await store.replaceFromEngine(textB)
+    const st2 = await tree.commitActiveProject({ message: 'Node B', attachLatestRun: false })
+    const n2 = st2.head!
+
+    // State C -> then undo back to B so undo=[A], current=B, redo=[C]
+    const docC = JSON.parse(textA)
+    docC.observations[0].pose.position_mm[2] = Number(docC.observations[0].pose.position_mm[2]) + 0.75
+    const textC = `${JSON.stringify(docC, null, 2)}\n`
+    await store.replaceFromEngine(textC)
+    await store.travel('undo')
+    expect(store.snapshot().text).toBe(textB)
+    expect(store.snapshot().canUndo).toBe(true)
+    expect(store.snapshot().canRedo).toBe(true)
+
+    // Fail ONLY the Phase-3 real treeDir checkout call (after isolated pre-flight checkout + project check + store commit succeed)
+    const origRunNodeCli = (tree as any).runNodeCli.bind(tree)
+    let checkoutCalls = 0
+    ;(tree as any).runNodeCli = async (cwd: string, args: string[], progress?: any, signal?: any) => {
+      if (args[0] === 'checkout') {
+        checkoutCalls++
+        if (checkoutCalls === 2) {
+          throw new Error('Simulated real HEAD advancement failure')
+        }
+      }
+      return origRunNodeCli(cwd, args, progress, signal)
+    }
+
+    await expect(tree.checkoutToActiveProject(n1)).rejects.toThrow('Simulated real HEAD advancement failure')
+
+    // Active project bytes AND undo/redo stacks MUST be restored exactly as before checkout!
+    expect(store.snapshot().text).toBe(textB)
+    expect(await readFile(projPath, 'utf8')).toBe(textB)
+    expect(store.snapshot().canUndo).toBe(true)
+    expect(store.snapshot().canRedo).toBe(true)
+
+    // Ctrl+Z MUST undo to A (never replay failed candidate N1), and redo MUST still reach C!
+    const undone = await store.travel('undo')
+    expect(undone.text).toBe(textA)
+    const redone1 = await store.travel('redo')
+    expect(redone1.text).toBe(textB)
+    const redone2 = await store.travel('redo')
+    expect(redone2.text).toBe(textC)
+
+    // Real design-tree HEAD remains at N2
+    ;(tree as any).runNodeCli = origRunNodeCli
+    const stAfter = await tree.status()
+    expect(stAfter.head).toBe(n2)
+  }, 60_000)
+
+  it('resolves unique optical skill page aliases cleanly without guessing ambiguous pages and normalizes LLM sensor/chromatic requests', () => {
+    const known = [
+      'SKILL.md',
+      'guides/delivery/imaging.md',
+      'tools/image.md',
+      'tools/mtf.md',
+      'tools/compare.md',
+      'tools/present/compare.md',
+      'tools/dfx.md',
+    ]
+    expect(resolveUniqueSkillPageAlias('tools/imaging.md', known)).toBe('guides/delivery/imaging.md')
+    expect(resolveUniqueSkillPageAlias('dfx', known)).toBe('tools/dfx.md')
+    // Ambiguous basename compare.md MUST NOT guess
+    expect(resolveUniqueSkillPageAlias('compare.md', known)).toBeNull()
+    expect(suggestSkillPages('compare.md', known)).toEqual(['tools/compare.md', 'tools/present/compare.md'])
+
+    // Shorthand sensor settings from LLM (missing azimuth_deg, numeric spectrum, scalar pupil_samples, extra field label)
+    const normSensor = normalizeAgentAnalysisRequest({
+      taskId: '11111111-1111-4111-8111-111111111111',
+      kind: 'sensor-imaging',
+      sensor: {
+        monitor: 'sensor',
+        spectrum: [486.1, 587.6, 656.3],
+        fields: [
+          { field_id: 'on_axis', angle_deg: 0, label: 'center' },
+          { id: 'edge', angle: 12 },
+        ],
+        frequencies: [10, 30, 60],
+        pupil_samples: 33,
+      },
+    }, null)
+    const validatedSensor = validateAnalysis(normSensor)
+    expect(validatedSensor.kind).toBe('sensor-imaging')
+    expect(validatedSensor.monitor).toBe('sensor')
+    expect(validatedSensor.sensor?.reference_wavelength_nm).toBe(587.6)
+    expect(validatedSensor.sensor?.fields).toEqual([
+      { field_id: 'on_axis', angle_deg: 0, azimuth_deg: 0 },
+      { field_id: 'edge', angle_deg: 12, azimuth_deg: 0 },
+    ])
+
+    // Genuinely invalid top-level key in sensor gives diagnostic message naming the offending key
+    expect(() =>
+      validateAnalysis({
+        taskId: '11111111-1111-4111-8111-111111111111',
+        kind: 'sensor-imaging',
+        monitor: 'sensor',
+        sensor: {
+          bogus_key: true,
+          spectrum: [{ wavelength_nm: 587.6, weight: 1 }],
+          reference_wavelength_nm: 587.6,
+          fields: [{ field_id: 'f0', angle_deg: 0, azimuth_deg: 0 }],
+          frequencies_cyc_per_mm: [10],
+          pupil_samples: [33],
+        },
+      }),
+    ).toThrow(/Invalid sensor settings\. Unexpected key\(s\) in sensor: \[bogus_key\]/)
   })
 })

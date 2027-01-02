@@ -564,7 +564,7 @@ export class AgentService {
     runtime: AgentRuntime
     controller: AbortController
   } | null = null
-  private recoveryAbortController: AbortController | null = null
+  private runLifecycleAbortController: AbortController | null = null
   private readonly maxMidStreamRecoveries: number
   private readonly midStreamRecoveryDelayMs: number
 
@@ -634,7 +634,7 @@ export class AgentService {
     if (!this.activeProjectLatestRun()) {
       this.latestRunSummary = null
     }
-    if (this.activeRun) return
+    if (this.hasActiveExecution()) return
     if (await this.workbenchHasUnfinishedRun()) {
       await this.workbenchStores.createNewSession()
     }
@@ -808,7 +808,7 @@ export class AgentService {
       engineering: this.options.engineering,
       designTree: this.options.designTree,
       getBinding: () => this.currentBindingSync(stores),
-      getSignal: () => this.activeRun?.controller.signal,
+      getSignal: () => this.activeRun?.controller.signal ?? this.runLifecycleAbortController?.signal,
       isAutoApproveEnabled: () => this.providerStore.isAutoApproveEnabled(),
       onRuntimePrepared: async () => { await this.refreshCachedEnvId() },
       onProgress: (text: string) => this.options.emitProgress(text),
@@ -1051,8 +1051,12 @@ export class AgentService {
     return this.projectEntriesToView(stores, sessionId, snap?.entries ?? [], provider)
   }
 
+  private hasActiveExecution(): boolean {
+    return Boolean(this.activeRun || this.runLifecycleAbortController)
+  }
+
   async setProvider(update: AgentProviderUpdate): Promise<AgentProviderView> {
-    if (this.activeRun) throw new Error('Stop the active Agent run before changing LLM provider settings.')
+    if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before changing LLM provider settings.')
     return this.providerStore.update(update)
   }
 
@@ -1061,12 +1065,17 @@ export class AgentService {
   }
 
   abort(): void {
-    if (this.recoveryAbortController) {
-      this.recoveryAbortController.abort('Stopped by user')
+    const wasActive = this.hasActiveExecution()
+    if (this.runLifecycleAbortController && !this.runLifecycleAbortController.signal.aborted) {
+      this.runLifecycleAbortController.abort('Stopped by user')
     }
-    if (!this.activeRun) return
-    this.activeRun.controller.abort('Stopped by user')
-    this.activeRun.runtime.abort('Stopped by user')
+    if (this.activeRun) {
+      if (!this.activeRun.controller.signal.aborted) {
+        this.activeRun.controller.abort('Stopped by user')
+      }
+      this.activeRun.runtime.abort('Stopped by user')
+    }
+    if (!wasActive) return
     const opId = this.options.operations.activeId()
     if (opId) {
       void this.options.operations.cancel(opId).catch(() => {})
@@ -1209,6 +1218,7 @@ export class AgentService {
     let currentController = controller
 
     for (let recovery = 0; ; recovery++) {
+      if (currentController.signal.aborted) break
       const bindingBefore = this.currentBindingSync(currentStores)
       const outcome = await this.consumeStreamAttempt(
         currentStores,
@@ -1221,6 +1231,7 @@ export class AgentService {
       if (
         outcome.failedError !== null &&
         !outcome.aborted &&
+        !currentController.signal.aborted &&
         recovery < this.maxMidStreamRecoveries &&
         isRetryableTransportError(outcome.failedError)
       ) {
@@ -1230,7 +1241,7 @@ export class AgentService {
           outcome.runId,
           bindingBefore,
         )
-        if (staleBinding) {
+        if (staleBinding || currentController.signal.aborted) {
           break
         }
         const errText = extractAgentErrorMessage(outcome.failedError, 'Connection closed')
@@ -1240,24 +1251,33 @@ export class AgentService {
             ? `流式连接中断（${errText}），正在自动恢复并续接（${recovery + 1}/${this.maxMidStreamRecoveries}）…`
             : `Stream interrupted (${errText}); automatically recovering and continuing (${recovery + 1}/${this.maxMidStreamRecoveries})…`,
         )
-        const waitController = new AbortController()
-        this.recoveryAbortController = waitController
         try {
-          await this.delayForRecovery(waitMs, waitController)
+          await this.delayForRecovery(waitMs, currentController)
         } catch {
           break
-        } finally {
-          if (this.recoveryAbortController === waitController) this.recoveryAbortController = null
+        }
+        if (currentController.signal.aborted) {
+          break
         }
 
-        const rotated = await this.closeUnfinishedSessionAndRotate(currentStores, currentSessionId)
+        const rotated = await this.closeUnfinishedSessionAndRotate(
+          currentStores,
+          currentSessionId,
+          undefined,
+          currentController.signal,
+        )
+        if (!rotated || currentController.signal.aborted) {
+          break
+        }
         currentStores = rotated.targetStores
         currentSessionId = rotated.nextSessionId
         const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
           forResumeFallback: true,
         })
+        if (currentController.signal.aborted) {
+          break
+        }
         currentRuntime = this.createRuntimeInstance(currentStores, currentSessionId, boundConfig, seed.initialMessages)
-        currentController = new AbortController()
         currentGenerator = currentRuntime.run(seed.continuationPrompt, currentController.signal)
         continue
       }
@@ -1274,8 +1294,11 @@ export class AgentService {
     stores: ManagedAgentWorkspaceStores,
     sessionId: string,
     reasonError?: unknown,
-  ): Promise<{ targetStores: ManagedAgentWorkspaceStores; nextSessionId: string; priorEntries: AgentSessionEntry[] }> {
+    signal?: AbortSignal,
+  ): Promise<{ targetStores: ManagedAgentWorkspaceStores; nextSessionId: string; priorEntries: AgentSessionEntry[] } | null> {
+    if (signal?.aborted) return null
     const snap = await stores.sessionStore.load(sessionId)
+    if (signal?.aborted) return null
     const priorEntries = [...(snap?.entries ?? [])]
     const headStartIdx = priorEntries.findLastIndex(e => e.kind === 'run_started')
     const headStart = headStartIdx >= 0 ? priorEntries[headStartIdx] : undefined
@@ -1295,10 +1318,15 @@ export class AgentService {
       }
     }
 
+    if (signal?.aborted) return null
     await this.migrateFinishedWorkbenchSessionIfLoaded(stores, sessionId).catch(() => {})
+    if (signal?.aborted) return null
     const targetStores = await this.activeStores()
+    if (signal?.aborted) return null
     const nextSessionId = await targetStores.createNewSession()
+    if (signal?.aborted) return null
     this.backend.rememberToolCallIds(await targetStores.knownToolCallIds())
+    if (signal?.aborted) return null
     return { targetStores, nextSessionId, priorEntries }
   }
 
@@ -1321,14 +1349,14 @@ export class AgentService {
       return provider
     }
     if (request.kind === 'setAutoApprove') {
-      if (this.activeRun) throw new Error('Stop the active Agent run before changing approval mode.')
+      if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before changing approval mode.')
       await this.providerStore.setAutoApprove(request.autoApprove)
       const view = await this.getState()
       this.options.emitPacket({ kind: 'state', view })
       return view
     }
     if (request.kind === 'newSession') {
-      if (this.activeRun) throw new Error('Stop the active Agent run before starting a new session.')
+      if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before starting a new session.')
       const stores = await this.activeStores()
       await stores.createNewSession()
       const view = await this.getState()
@@ -1336,7 +1364,7 @@ export class AgentService {
       return view
     }
     if (request.kind === 'selectSession') {
-      if (this.activeRun) throw new Error('Stop the active Agent run before switching sessions.')
+      if (this.hasActiveExecution()) throw new Error('Stop the active Agent run before switching sessions.')
       const stores = await this.activeStores()
       await stores.selectSession(request.sessionId)
       const view = await this.getState()
@@ -1345,18 +1373,25 @@ export class AgentService {
     }
 
     if (request.context) this.syncContext(request.context)
-    if (this.activeRun) throw new Error('An Agent run is already in progress.')
+    if (this.hasActiveExecution()) throw new Error('An Agent run is already in progress.')
     if (!this.options.acquireBusy()) {
       const busyErr = Object.assign(new Error('Another workbench operation is in progress.'), { code: 'BUSY' as const })
       throw busyErr
     }
 
+    const lifecycleController = new AbortController()
+    this.runLifecycleAbortController = lifecycleController
     try {
       await this.refreshCachedEnvId()
       let stores = await this.activeStores()
       let sessionId = stores.getActiveSessionId()
       this.backend.rememberToolCallIds(await stores.knownToolCallIds())
       const currentView = await this.getState()
+
+      if (lifecycleController.signal.aborted) {
+        this.options.emitPacket({ kind: 'state', view: currentView })
+        return currentView
+      }
 
       if (request.kind === 'send') {
         if (currentView.state === 'awaiting_approval' && !currentView.staleBindingConflict) {
@@ -1370,7 +1405,13 @@ export class AgentService {
             stores,
             sessionId,
             new Error('Interrupted run superseded by follow-up user prompt'),
+            lifecycleController.signal,
           )
+          if (!rotated || lifecycleController.signal.aborted) {
+            const finalView = await this.getState()
+            this.options.emitPacket({ kind: 'state', view: finalView })
+            return finalView
+          }
           stores = rotated.targetStores
           sessionId = rotated.nextSessionId
           const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
@@ -1379,15 +1420,19 @@ export class AgentService {
           initialMessages = seed.initialMessages
         }
         const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        if (lifecycleController.signal.aborted) {
+          const finalView = await this.getState()
+          this.options.emitPacket({ kind: 'state', view: finalView })
+          return finalView
+        }
         const boundConfig = this.backend.bindKind(llmConfig, kind)
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig, initialMessages)
-        const controller = new AbortController()
         return await this.consumeStreamWithRecovery(
           stores,
           sessionId,
           runtime,
-          runtime.run(request.message, controller.signal),
-          controller,
+          runtime.run(request.message, lifecycleController.signal),
+          lifecycleController,
           boundConfig,
         )
       }
@@ -1401,40 +1446,53 @@ export class AgentService {
           )
         }
         const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        if (lifecycleController.signal.aborted) {
+          const finalView = await this.getState()
+          this.options.emitPacket({ kind: 'state', view: finalView })
+          return finalView
+        }
         const boundConfig = this.backend.bindKind(llmConfig, kind)
         const bindingBeforeResume = this.currentBindingSync(stores)
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
-        const controller = new AbortController()
         try {
           return await this.consumeStreamWithRecovery(
             stores,
             sessionId,
             runtime,
-            runtime.resume(request.runId, controller.signal),
-            controller,
+            runtime.resume(request.runId, lifecycleController.signal),
+            lifecycleController,
             boundConfig,
           )
         } catch (err) {
           const bindingAfterFailure = this.currentBindingSync(stores)
           if (
-            !controller.signal.aborted &&
+            !lifecycleController.signal.aborted &&
             sameExternalBinding(bindingBeforeResume, bindingAfterFailure) &&
             isRecoverableReplayRejection(err)
           ) {
-            const rotated = await this.closeUnfinishedSessionAndRotate(stores, sessionId, err)
+            const rotated = await this.closeUnfinishedSessionAndRotate(stores, sessionId, err, lifecycleController.signal)
+            if (!rotated || lifecycleController.signal.aborted) {
+              const finalView = await this.getState()
+              this.options.emitPacket({ kind: 'state', view: finalView })
+              return finalView
+            }
             stores = rotated.targetStores
             sessionId = rotated.nextSessionId
             const seed = buildContinuationSeedFromEntries(rotated.priorEntries, this.options.getLocale(), {
               forResumeFallback: true,
             })
+            if (lifecycleController.signal.aborted) {
+              const finalView = await this.getState()
+              this.options.emitPacket({ kind: 'state', view: finalView })
+              return finalView
+            }
             const followupRuntime = this.createRuntimeInstance(stores, sessionId, boundConfig, seed.initialMessages)
-            const followupController = new AbortController()
             return await this.consumeStreamWithRecovery(
               stores,
               sessionId,
               followupRuntime,
-              followupRuntime.run(seed.continuationPrompt, followupController.signal),
-              followupController,
+              followupRuntime.run(seed.continuationPrompt, lifecycleController.signal),
+              lifecycleController,
               boundConfig,
             )
           }
@@ -1447,22 +1505,34 @@ export class AgentService {
           throw new Error('No pending tool approval was found in the active session.')
         }
         const { kind, llmConfig } = await this.providerStore.resolveRuntimeLLMConfig()
+        if (lifecycleController.signal.aborted) {
+          const finalView = await this.getState()
+          this.options.emitPacket({ kind: 'state', view: finalView })
+          return finalView
+        }
         const boundConfig = this.backend.bindKind(llmConfig, kind)
         const runtime = this.createRuntimeInstance(stores, sessionId, boundConfig)
         await runtime.resolveApproval(request.toolCallId, request.decision, request.note)
-        const controller = new AbortController()
+        if (lifecycleController.signal.aborted) {
+          const finalView = await this.getState()
+          this.options.emitPacket({ kind: 'state', view: finalView })
+          return finalView
+        }
         return await this.consumeStreamWithRecovery(
           stores,
           sessionId,
           runtime,
-          runtime.resume(currentView.pendingApproval.runId, controller.signal),
-          controller,
+          runtime.resume(currentView.pendingApproval.runId, lifecycleController.signal),
+          lifecycleController,
           boundConfig,
         )
       }
 
       throw new Error('Unsupported Agent action.')
     } finally {
+      if (this.runLifecycleAbortController === lifecycleController) {
+        this.runLifecycleAbortController = null
+      }
       this.options.releaseBusy()
     }
   }

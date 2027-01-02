@@ -253,6 +253,65 @@ function parseCsvRows(csvText: string): Record<string, string>[] {
   })
 }
 
+function parsePageUnknownError(raw: string): { message: string; known: string[] } | null {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(trimmed)
+    const err = parsed?.error
+    if (err?.code !== 'PAGE_UNKNOWN' || !Array.isArray(err.known)) return null
+    const known = err.known.filter((k: unknown): k is string => typeof k === 'string' && k.length > 0)
+    return {
+      message: typeof err.message === 'string' ? err.message : 'Unknown optical skill page.',
+      known,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function resolveUniqueSkillPageAlias(requested: string, known: readonly string[]): string | null {
+  const req = requested.trim().replace(/^\/+/, '').toLowerCase()
+  if (!req) return null
+  const reqWithMd = req.endsWith('.md') ? req : `${req}.md`
+  const exact = known.filter(k => {
+    const low = k.toLowerCase()
+    return low === req || low === reqWithMd
+  })
+  if (exact.length === 1) return exact[0]!
+
+  const base = reqWithMd.split('/').pop() ?? ''
+  if (base) {
+    const byBase = known.filter(k => (k.toLowerCase().split('/').pop() ?? '') === base)
+    if (byBase.length === 1) return byBase[0]!
+  }
+  return null
+}
+
+export function suggestSkillPages(requested: string, known: readonly string[], limit = 8): string[] {
+  const tokens = requested
+    .toLowerCase()
+    .replace(/\.md$/i, '')
+    .split(/[^a-z0-9]+/)
+    .filter(t => t.length >= 2 && t !== 'tools' && t !== 'guides' && t !== 'workflows')
+  if (tokens.length === 0) return known.slice(0, limit)
+  const scored = known
+    .map(page => {
+      const low = page.toLowerCase()
+      const base = low.split('/').pop() ?? low
+      let score = 0
+      for (const tok of tokens) {
+        if (base === `${tok}.md`) score += 10
+        else if (base.includes(tok)) score += 5
+        else if (low.includes(tok)) score += 2
+      }
+      return { page, score }
+    })
+    .filter(x => x.score > 0)
+    .sort((a, b) => b.score - a.score || a.page.localeCompare(b.page))
+  return scored.slice(0, limit).map(x => x.page)
+}
+
 export class EngineeringSuiteService {
   constructor(readonly workspace: Workspace) {}
 
@@ -320,7 +379,35 @@ export class EngineeringSuiteService {
       : ['-X', 'utf8', '-I', '-m', 'os_optics_kit', 'skills', 'show', trimmed]
     const r = await execute(python, args, environment.root, env, undefined, signal)
     if (r.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
-    if (r.exitCode !== 0 || r.truncated) throw new Error(r.stderr.trim() || `Unknown optical skill reference '${trimmed}'.`)
+    if (r.exitCode !== 0 || r.truncated) {
+      const rawErr = (r.stderr || r.stdout).trim()
+      const unknown = parsePageUnknownError(rawErr)
+      if (unknown && unknown.known.length > 0) {
+        const resolved = resolveUniqueSkillPageAlias(trimmed, unknown.known)
+        if (resolved && resolved !== trimmed) {
+          const retry = await execute(
+            python,
+            resolved === 'SKILL.md'
+              ? ['-X', 'utf8', '-I', '-m', 'os_optics_kit', 'skills', 'show']
+              : ['-X', 'utf8', '-I', '-m', 'os_optics_kit', 'skills', 'show', resolved],
+            environment.root,
+            env,
+            undefined,
+            signal,
+          )
+          if (retry.cancelled) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })
+          if (retry.exitCode === 0 && !retry.truncated) {
+            return { mode: 'show', reference: resolved, content: retry.stdout }
+          }
+        }
+        const suggestions = suggestSkillPages(trimmed, unknown.known)
+        const hint = suggestions.length > 0
+          ? ` Closest known pages: ${suggestions.join(', ')}.`
+          : ''
+        throw new Error(`${unknown.message}.${hint} Call consult_optical_skill with reference="list" to inspect all available pages.`)
+      }
+      throw new Error(rawErr || `Unknown optical skill reference '${trimmed}'.`)
+    }
     return { mode: 'show', reference: trimmed, content: r.stdout }
   }
 

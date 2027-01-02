@@ -343,8 +343,13 @@ export function ToleranceWorkbench({
     scopeId,
     report: externalReport?.kind === 'tolerance' ? externalReport : null,
   }))
-  const [interveneState, setInterveneState] = useState<{ scopeId: string; report: ToleranceInterventionReport | null }>({
+  const [interveneState, setInterveneState] = useState<{
+    scopeId: string
+    toleranceTaskId: string | null
+    report: ToleranceInterventionReport | null
+  }>({
     scopeId,
+    toleranceTaskId: null,
     report: null,
   })
   const [showCompensated, setShowCompensated] = useState(true)
@@ -360,7 +365,15 @@ export function ToleranceWorkbench({
   const toleranceReport = toleranceState.scopeId === scopeId
     ? toleranceState.report
     : (externalReport?.kind === 'tolerance' ? externalReport : null)
-  const interveneReport = interveneState.scopeId === scopeId ? interveneState.report : null
+  const activeToleranceTaskId = toleranceReport?.taskId ?? null
+  const interveneReport =
+    interveneState.scopeId === scopeId &&
+    activeToleranceTaskId !== null &&
+    interveneState.toleranceTaskId === activeToleranceTaskId &&
+    (!interveneState.report?.sourceToleranceTaskId ||
+      interveneState.report.sourceToleranceTaskId === activeToleranceTaskId)
+      ? interveneState.report
+      : null
 
   const setConfig = (next: ToleranceSpecConfig | ((prev: ToleranceSpecConfig) => ToleranceSpecConfig)) => {
     setConfigState(prev => {
@@ -369,20 +382,33 @@ export function ToleranceWorkbench({
     })
   }
   const setSensitivityReport = (rep: ToleranceNormalizedReport | null) => setSensitivityState({ scopeId, report: rep })
-  const setToleranceReport = (rep: ToleranceNormalizedReport | null) => setToleranceState({ scopeId, report: rep })
+  const setToleranceReport = (rep: ToleranceNormalizedReport | null) => {
+    setToleranceState({ scopeId, report: rep })
+    setInterveneState(prev =>
+      rep && prev.scopeId === scopeId && prev.toleranceTaskId === rep.taskId
+        ? prev
+        : { scopeId, toleranceTaskId: rep?.taskId ?? null, report: null },
+    )
+  }
 
   // Rebuild default parameter budget & purge local results whenever project session (projectKey) OR document text changes
   useEffect(() => {
-    if (configState.scopeId === scopeId && sensitivityState.scopeId === scopeId && toleranceState.scopeId === scopeId) return
+    if (
+      configState.scopeId === scopeId &&
+      sensitivityState.scopeId === scopeId &&
+      toleranceState.scopeId === scopeId &&
+      interveneState.scopeId === scopeId
+    ) return
     setSensitivityState({ scopeId, report: externalReport?.kind === 'sensitivity' ? externalReport : null })
     setToleranceState({ scopeId, report: externalReport?.kind === 'tolerance' ? externalReport : null })
+    setInterveneState({ scopeId, toleranceTaskId: null, report: null })
     if (doc) {
       setConfigState(prev => ({
         scopeId,
         value: externalReport?.config ?? buildDefaultToleranceConfig(doc, prev.value.tier),
       }))
     }
-  }, [scopeId, doc, externalReport, configState.scopeId, sensitivityState.scopeId, toleranceState.scopeId])
+  }, [scopeId, doc, externalReport, configState.scopeId, sensitivityState.scopeId, toleranceState.scopeId, interveneState.scopeId])
 
   // Sync incoming live RimeAgent sensitivity / tolerance report, including clearing when externalReport is reset to null
   useEffect(() => {
@@ -393,11 +419,20 @@ export function ToleranceWorkbench({
       if (hadExternal) {
         setSensitivityState({ scopeId, report: null })
         setToleranceState({ scopeId, report: null })
+        setInterveneState({ scopeId, toleranceTaskId: null, report: null })
       }
       return
     }
-    if (externalReport.kind === 'sensitivity') setSensitivityState({ scopeId, report: externalReport })
-    else setToleranceState({ scopeId, report: externalReport })
+    if (externalReport.kind === 'sensitivity') {
+      setSensitivityState({ scopeId, report: externalReport })
+    } else {
+      setToleranceState({ scopeId, report: externalReport })
+      setInterveneState(prev =>
+        prev.scopeId === scopeId && prev.toleranceTaskId === externalReport.taskId
+          ? prev
+          : { scopeId, toleranceTaskId: externalReport.taskId, report: null },
+      )
+    }
     if (externalReport.config) setConfigState({ scopeId, value: externalReport.config })
   }, [externalReport, scopeId])
 
@@ -450,10 +485,12 @@ export function ToleranceWorkbench({
 
   const runIntervention = async () => {
     if (!bridge || busy || !toleranceReport) return
+    const targetScopeId = scopeId
+    const targetToleranceTaskId = toleranceReport.taskId
     onBusy(true)
     setRunning(true)
     try {
-      const res = await bridge.optimize({ kind: 'toleranceIntervene', toleranceTaskId: toleranceReport.taskId })
+      const res = await bridge.optimize({ kind: 'toleranceIntervene', toleranceTaskId: targetToleranceTaskId })
       if (res.status === 'error') {
         onLog(res.message)
         return
@@ -461,7 +498,13 @@ export function ToleranceWorkbench({
       if (res.status === 'ok' && 'value' in res) {
         const rep = res.value as ToleranceInterventionReport
         if (rep.execution === 'failed' || rep.error) onLog(rep.error ?? 'Intervention attribution failed.')
-        else setInterveneState({ scopeId, report: rep })
+        else {
+          setInterveneState({
+            scopeId: targetScopeId,
+            toleranceTaskId: rep.sourceToleranceTaskId || targetToleranceTaskId,
+            report: rep,
+          })
+        }
       }
     } catch (e) {
       onLog(e instanceof Error ? e.message : 'Intervention attribution failed.')
