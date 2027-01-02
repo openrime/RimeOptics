@@ -8,7 +8,9 @@ import {
   computeQuantiles,
   renderSensitivityTornadoSvg,
   renderToleranceHistogramSvg,
+  resolvePhysicalGroupsPartition,
   validateToleranceConfig,
+  type PhysicalToleranceGroup,
   type ToleranceNormalizedReport,
 } from './tolerance'
 
@@ -196,5 +198,86 @@ describe('Tolerance & sensitivity specification builder, validator, and statisti
     expect(tornadoSvg).toContain('Sensitivity Tornado')
     expect(tornadoSvg).toContain('NEAR_EXTREMUM')
     expect(tornadoSvg).toContain('POLYMER Axial')
+  })
+
+  it('rejects duplicate parameter references across or within physical group channels and enforces exact active-parameter partition', () => {
+    const base = buildDefaultToleranceConfig(sensorImagingDoc, 'standard')
+    const enabled = base.parameters.filter(p => p.enabled)
+    const pA = enabled[0]!
+    const pB = enabled[1]!
+
+    // 1) Duplicate across channels of the same radial group: { x: [dx], y: [dx] }
+    const dupAcrossChannels: PhysicalToleranceGroup = {
+      id: 'bad_rad_dup',
+      kind: 'radial',
+      limit: 0.05,
+      distribution: { kind: 'normal', truncateSigma: 3 },
+      channels: { x: [pA.name], y: [pA.name] },
+    }
+    expect(() =>
+      validateToleranceConfig({
+        ...base,
+        usePhysicalGroups: true,
+        physicalGroups: [dupAcrossChannels],
+      }),
+    ).toThrow(/multiple times/i)
+
+    // 2) Duplicate within the same channel array: { value: [dx, dx] }
+    const dupWithinChannel: PhysicalToleranceGroup = {
+      id: 'bad_shared_dup',
+      kind: 'shared',
+      limit: 0.05,
+      distribution: { kind: 'uniform' },
+      channels: { value: [pA.name, pA.name] },
+    }
+    expect(() =>
+      validateToleranceConfig({
+        ...base,
+        usePhysicalGroups: true,
+        physicalGroups: [dupWithinChannel],
+      }),
+    ).toThrow(/multiple times/i)
+
+    // 3) Duplicate across two distinct explicit groups
+    expect(() =>
+      validateToleranceConfig({
+        ...base,
+        usePhysicalGroups: true,
+        physicalGroups: [
+          { id: 'grp_one', kind: 'shared', limit: 0.05, distribution: { kind: 'uniform' }, channels: { value: [pA.name] } },
+          { id: 'grp_two', kind: 'shared', limit: 0.05, distribution: { kind: 'uniform' }, channels: { value: [pA.name] } },
+        ],
+      }),
+    ).toThrow(/assigned to multiple physical groups/i)
+
+    // 4) Direct resolvePhysicalGroupsPartition also refuses intra-group cross-channel duplicates
+    expect(() => resolvePhysicalGroupsPartition([pA, pB], [dupAcrossChannels])).toThrow(/more than once/i)
+
+    // 5) Valid explicit radial group + remaining active params partitions every active parameter exactly once
+    const validRadial: PhysicalToleranceGroup = {
+      id: 'ok_rad',
+      kind: 'radial',
+      limit: 0.05,
+      distribution: { kind: 'normal', truncateSigma: 3 },
+      channels: { x: [pA.name], y: [pB.name] },
+    }
+    expect(() =>
+      validateToleranceConfig({
+        ...base,
+        usePhysicalGroups: true,
+        physicalGroups: [validRadial],
+      }),
+    ).not.toThrow()
+    const resolved = resolvePhysicalGroupsPartition(enabled, [validRadial])
+    const counts = new Map<string, number>()
+    for (const g of resolved) {
+      for (const arr of Object.values(g.channels)) {
+        for (const n of arr) counts.set(n, (counts.get(n) ?? 0) + 1)
+      }
+    }
+    expect(counts.size).toBe(enabled.length)
+    for (const p of enabled) {
+      expect(counts.get(p.name)).toBe(1)
+    }
   })
 })

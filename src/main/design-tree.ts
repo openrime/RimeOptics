@@ -1,10 +1,10 @@
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { execute, runtimeEnvironment } from './engine'
 import { preserveNativeOmissions } from './model-editor'
 import { sha256 } from './resource-notices'
-import { assertSafeRimeopticsSubdirectory, assertSafeRimeopticsWrite } from './task-path'
+import { assertSafeRimeopticsWrite, createRimeopticsSubdirectory } from './task-path'
 import type { Workspace } from './workspace'
 import {
   validateDesignTreeRequest,
@@ -51,9 +51,7 @@ export class DesignTreeService {
     }
     const projectPath = store.path
     const projectDir = dirname(projectPath)
-    const treeDir = join(projectDir, '.rimeoptics', 'design-tree', designTreeScopeSlug(projectPath))
-    await mkdir(treeDir, { recursive: true })
-    await assertSafeRimeopticsSubdirectory(projectDir, 'design-tree', treeDir)
+    const treeDir = await createRimeopticsSubdirectory(projectDir, 'design-tree', designTreeScopeSlug(projectPath))
     const activeBytes = store.bytes()
     return {
       projectPath,
@@ -300,7 +298,6 @@ export class DesignTreeService {
       // Let's copy `.os-optics` into stageDir/.os-optics so previewCheckout is 100% read-only and never moves real HEAD!
       const previewWs = join(stageDir, 'ws')
       await mkdir(previewWs, { recursive: true })
-      const { cp } = await import('node:fs/promises')
       await cp(join(treeDir, '.os-optics'), join(previewWs, '.os-optics'), { recursive: true })
       await this.runNodeCli(previewWs, ['checkout', ref, '--workspace', previewWs, '--out', outPath, '--overwrite'], undefined, signal)
       const bytes = await readFile(outPath)
@@ -333,17 +330,40 @@ export class DesignTreeService {
     }
     const stageDir = await mkdtemp(join(treeDir, '.checkout-'))
     try {
-      const outPath = join(stageDir, 'project.json')
-      await assertSafeRimeopticsWrite(projectDir, 'design-tree', outPath)
-      await this.runNodeCli(treeDir, ['checkout', ref, '--workspace', treeDir, '--out', outPath, '--overwrite'], progress, signal)
-      const bytes = await readFile(outPath)
-      const chk = await this.workspace.engine.command(['project', 'check', outPath, '--pattern-dir', projectDir], projectDir, progress, signal)
-      if (chk.cancelled || chk.truncated || chk.exitCode !== 0) {
+      // Phase 1: pre-flight checkout + Engine project check on an isolated clone of .os-optics
+      // so any invalid ref, failed project check, cancellation, or store refusal never mutates real HEAD.
+      const stagedWs = join(stageDir, 'ws')
+      const stagedOut = join(stageDir, 'project.json')
+      await mkdir(stagedWs, { recursive: true })
+      await cp(join(treeDir, '.os-optics'), join(stagedWs, '.os-optics'), { recursive: true })
+      await assertSafeRimeopticsWrite(projectDir, 'design-tree', stagedOut)
+      await this.runNodeCli(stagedWs, ['checkout', ref, '--workspace', stagedWs, '--out', stagedOut, '--overwrite'], progress, signal)
+      const bytes = await readFile(stagedOut)
+      const chk = await this.workspace.engine.command(['project', 'check', stagedOut, '--pattern-dir', projectDir], projectDir, progress, signal)
+      if (chk.cancelled) {
+        throw Object.assign(new Error('Design tree checkout was aborted.'), { name: 'AbortError' })
+      }
+      if (chk.truncated || chk.exitCode !== 0) {
         throw new Error(`Checked-out design node failed os-optics project check: ${(chk.stderr || chk.stdout).slice(0, 1200)}`)
       }
+      signal?.throwIfAborted()
+
+      // Phase 2: commit active project BEFORE moving real design-tree HEAD.
+      // If replaceFromEngine rejects (e.g. external disk modification), real HEAD remains untouched.
       const beforeText = this.workspace.store.snapshot().text
       const nextText = preserveNativeOmissions(beforeText, bytes.toString('utf8'))
-      return await this.workspace.store.replaceFromEngine(nextText)
+      const updated = await this.workspace.store.replaceFromEngine(nextText)
+
+      // Phase 3: advance real design-tree HEAD; roll back active project if HEAD update unexpectedly fails.
+      const realOut = join(stageDir, 'real-project.json')
+      await assertSafeRimeopticsWrite(projectDir, 'design-tree', realOut)
+      try {
+        await this.runNodeCli(treeDir, ['checkout', ref, '--workspace', treeDir, '--out', realOut, '--overwrite'], progress)
+      } catch (headErr) {
+        await this.workspace.store.replaceFromEngine(beforeText).catch(() => {})
+        throw headErr
+      }
+      return updated
     } finally {
       await rm(stageDir, { recursive: true, force: true }).catch(() => {})
     }

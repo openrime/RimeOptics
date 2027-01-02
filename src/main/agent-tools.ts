@@ -299,6 +299,60 @@ export function normalizeAgentAnalysisRequest(
     else delete out.stop
   }
 
+  if (out.throughFocus && typeof out.throughFocus === 'object' && !Array.isArray(out.throughFocus)) {
+    const tf: Record<string, unknown> = { ...(out.throughFocus as Record<string, unknown>) }
+    mapKeyAlias(tf, 'focus_offsets_mm', ['focusOffsetsMm', 'offsets_mm', 'offsetsMm'])
+    mapKeyAlias(tf, 'frequency_cyc_per_mm', ['frequencyCycPerMm', 'frequency'])
+    if (tf.focus_offsets_mm === undefined) {
+      tf.focus_offsets_mm = [-0.15, -0.075, 0, 0.075, 0.15]
+    }
+    out.throughFocus = tf
+  }
+
+  if (out.focalField && typeof out.focalField === 'object' && !Array.isArray(out.focalField)) {
+    const ff: Record<string, unknown> = { ...(out.focalField as Record<string, unknown>) }
+    mapKeyAlias(ff, 'wavelength_nm', ['wavelengthNm', 'wavelength'])
+    mapKeyAlias(ff, 'numerical_aperture', ['numericalAperture', 'na'])
+    mapKeyAlias(ff, 'focal_length_mm', ['focalLengthMm', 'eflMm', 'focalLength'])
+    mapKeyAlias(ff, 'power_w', ['powerW', 'power'])
+    mapKeyAlias(ff, 'mode', ['illumination'])
+    if (typeof ff.mode === 'string') {
+      const m = ff.mode.trim().toLowerCase()
+      if (m === 'uniform') ff.mode = 'uniform'
+      else if (m === 'handoff' || m === 'handoff_beams') ff.mode = 'handoff'
+    } else if (ff.mode === undefined) {
+      ff.mode = typeof out.monitor === 'string' && out.monitor ? 'handoff' : 'uniform'
+    }
+    if (typeof ff.polarization === 'string') {
+      const p = ff.polarization.trim().toUpperCase()
+      if (p === 'LINEAR' || p === 'LINEAR_X') ff.polarization = 'LINEAR_X'
+      else if (p === 'CIRCULAR' || p === 'CIRCULAR_RIGHT') ff.polarization = 'CIRCULAR_RIGHT'
+      else if (p === 'UNPOLARIZED') ff.polarization = 'UNPOLARIZED'
+    }
+    if (ff.wavelength_nm === undefined) ff.wavelength_nm = 550
+    if (ff.numerical_aperture === undefined) ff.numerical_aperture = 0.7
+    if (ff.focal_length_mm === undefined) ff.focal_length_mm = 5.0
+    out.focalField = ff
+  }
+
+  if (out.imageSim && typeof out.imageSim === 'object' && !Array.isArray(out.imageSim)) {
+    const im: Record<string, unknown> = { ...(out.imageSim as Record<string, unknown>) }
+    mapKeyAlias(im, 'preset', ['chartKind', 'chart_kind'])
+    mapKeyAlias(im, 'field_width_deg', ['fieldWidthDeg'])
+    mapKeyAlias(im, 'field_height_deg', ['fieldHeightDeg'])
+    mapKeyAlias(im, 'resolution_px', ['sizePx', 'size_px', 'resolutionPx'])
+    mapKeyAlias(im, 'pixel_pitch_mm', ['pixelPitchMm'])
+    mapKeyAlias(im, 'launch_grid', ['launchGrid'])
+    if (im.preset === undefined) im.preset = 'siemens_star'
+    if (im.field_width_deg === undefined) im.field_width_deg = 12
+    if (im.field_height_deg === undefined) im.field_height_deg = 12
+    if (im.resolution_px === undefined) im.resolution_px = 72
+    if (im.pixel_pitch_mm === undefined) im.pixel_pitch_mm = 0.05
+    if (im.launch_grid === undefined) im.launch_grid = 24
+    if (im.exposure === undefined) im.exposure = 1.0
+    out.imageSim = im
+  }
+
   return out
 }
 
@@ -1931,8 +1985,8 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         taskId: { type: 'string', description: 'UUID of a run_simulation task executed in this session.' },
         kind: { type: 'string', enum: ['describe', 'power-budget', 'targets', 'readings', 'rays', 'wavefront', 'sensor-imaging', 'chromatic-aberration', 'imaging', 'through-focus-imaging', 'field-aberrations', 'focal-field', 'image-simulate', 'ray-fans', 'ghosts', 'handoff'] },
         configuration: { type: 'string', description: 'Optional configuration_id for multi-configuration runs.' },
-        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging, chromatic-aberration, imaging, through-focus-imaging, field-aberrations, image-simulate, ray-fans, ghosts; optional for rays, focal-field HANDOFF_BEAMS, and handoff).' },
-        element: { type: 'string', description: 'Optional component instance_id when kind="handoff" (mutually exclusive with monitor).' },
+        monitor: { type: 'string', description: 'Observation ID (required for readings, wavefront, sensor-imaging, chromatic-aberration, imaging, through-focus-imaging, field-aberrations, image-simulate, ray-fans, ghosts, and handoff; optional for rays and focal-field mode="uniform", required for focal-field mode="handoff").' },
+        element: { type: 'string', description: 'Optional component instance_id when kind="handoff" (companion to monitor: includes that element\'s clear apertures in the observation plane\'s (u, v, n) frame).' },
         path: { type: 'string', description: 'Optical path ID from optical_scene (required for wavefront; optional for rays and ray-fans).' },
         crossing: { type: 'integer', description: 'Optional crossing index 0..100 for rays/wavefront.' },
         wavelength: { type: 'number', description: 'Reference wavelength in nm for quick sensor-imaging or chromatic-aberration (100..20000).' },
@@ -1950,15 +2004,39 @@ export function createOpticalTools(host: OpticalToolHost): DurableAgentTool[] {
         },
         throughFocus: {
           type: 'object',
-          description: 'Optional through-focus-imaging request: { focusOffsetsMm?: number[] }.',
+          description: 'Optional through-focus-imaging request: { focus_offsets_mm: number[] (2..15 strictly increasing values in -50..50 mm), frequency_cyc_per_mm?: number }.',
+          properties: {
+            focus_offsets_mm: { type: 'array', items: { type: 'number' } },
+            frequency_cyc_per_mm: { type: 'number' },
+          },
+          required: ['focus_offsets_mm'],
         },
         focalField: {
           type: 'object',
-          description: 'Optional high-NA vector focal-field request: { wavelengthNm?, numericalAperture?, focalLengthMm?, illumination?: "UNIFORM"|"HANDOFF_BEAMS", polarization?: "UNPOLARIZED"|"LINEAR"|"CIRCULAR" }.',
+          description: 'Optional high-NA vector focal-field request: { mode: "uniform"|"handoff", wavelength_nm: number (100..20000), numerical_aperture: number (0.01..0.995), focal_length_mm: number (0.05..10000), power_w?: number, polarization?: "UNPOLARIZED"|"LINEAR_X"|"CIRCULAR_RIGHT" }.',
+          properties: {
+            mode: { type: 'string', enum: ['uniform', 'handoff'] },
+            wavelength_nm: { type: 'number' },
+            numerical_aperture: { type: 'number' },
+            focal_length_mm: { type: 'number' },
+            power_w: { type: 'number' },
+            polarization: { type: 'string', enum: ['UNPOLARIZED', 'LINEAR_X', 'CIRCULAR_RIGHT'] },
+          },
+          required: ['mode', 'wavelength_nm', 'numerical_aperture', 'focal_length_mm'],
         },
         imageSim: {
           type: 'object',
-          description: 'Optional image-simulate request: { chartKind?: "siemens_star"|"usaf_bars"|"point_grid", sizePx?: number }.',
+          description: 'Optional image-simulate request: { preset: "siemens_star"|"usaf_bars"|"point_grid", field_width_deg: number, field_height_deg: number, resolution_px: integer (32..192), pixel_pitch_mm: number, launch_grid: integer (8..128), exposure: number }.',
+          properties: {
+            preset: { type: 'string', enum: ['siemens_star', 'usaf_bars', 'point_grid'] },
+            field_width_deg: { type: 'number' },
+            field_height_deg: { type: 'number' },
+            resolution_px: { type: 'integer' },
+            pixel_pitch_mm: { type: 'number' },
+            launch_grid: { type: 'integer' },
+            exposure: { type: 'number' },
+          },
+          required: ['preset', 'field_width_deg', 'field_height_deg', 'resolution_px', 'pixel_pitch_mm', 'launch_grid', 'exposure'],
         },
       },
       required: ['taskId', 'kind'],

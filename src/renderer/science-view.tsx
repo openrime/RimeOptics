@@ -629,9 +629,12 @@ export function OpticalLayout({
   const scenePlane = effectivePlane === 'XZ' || effectivePlane === '3D' ? effectivePlane : 'XY'
 
   const glbRequestKey = report?.taskId ? `${report.taskId}::${selectedRunConfig || 'default'}` : ''
+  const glbCacheRef = useRef(glbCache)
+  glbCacheRef.current = glbCache
   useEffect(() => {
-    if (effectivePlane !== 'glb' || !bridge || !report?.taskId) return
-    if (glbCache.key === glbRequestKey && (glbCache.base64 || glbCache.loading || glbCache.error)) return
+    if (effectivePlane !== 'glb' || !bridge || !report?.taskId || !glbRequestKey) return
+    const cached = glbCacheRef.current
+    if (cached.key === glbRequestKey && (cached.base64 || cached.error)) return
     let active = true
     setGlbCache({ key: glbRequestKey, base64: null, loading: true, error: null })
     const loadGlb = async () => {
@@ -643,6 +646,7 @@ export function OpticalLayout({
       let res = await bridge.analyze(req)
       for (let attempt = 0; res.status === 'error' && res.code === 'BUSY' && attempt < 12; attempt++) {
         await new Promise(r => setTimeout(r, 90))
+        if (!active) return
         res = await bridge.analyze(req)
       }
       if (!active) return
@@ -661,7 +665,7 @@ export function OpticalLayout({
     }
     void loadGlb()
     return () => { active = false }
-  }, [effectivePlane, bridge, report?.taskId, glbRequestKey, glbCache.key, glbCache.base64, glbCache.loading, glbCache.error, runConfigs.length, selectedRunConfig])
+  }, [effectivePlane, bridge, report?.taskId, glbRequestKey, runConfigs.length, selectedRunConfig])
 
   const nativeLines = hasValidScene ? sceneLines(scene) : []
   const elements = hasValidScene ? [...(scene.elements ?? []), ...(scene.observation_planes ?? [])].slice(0, 512) : []
@@ -1120,6 +1124,84 @@ function stopCandidatesFromScene(scene: Data | undefined): string[] {
   return [...new Set(out)].slice(0, 6)
 }
 
+export interface AnalysisQueryBuildInput {
+  taskId: string
+  kind: string
+  configuration?: string
+  monitor?: string
+  path?: string
+  crossing?: number
+  sensor?: Data
+  chromatic?: Data
+  stop?: string
+  focalNa: number
+  focalEflMm: number
+  focalWlNm: number
+  focalMode: 'uniform' | 'handoff'
+  focalPol: 'UNPOLARIZED' | 'LINEAR_X' | 'CIRCULAR_RIGHT'
+  chartKind: 'siemens_star' | 'usaf_bars' | 'point_grid'
+  handoffElement?: string
+}
+
+export function buildAnalysisQueryRequest(input: AnalysisQueryBuildInput): Parameters<ProjectBridge['analyze']>[0] {
+  const { kind } = input
+  const needsMonitor = [
+    'rays',
+    'wavefront',
+    'readings',
+    'sensor-imaging',
+    'chromatic-aberration',
+    'imaging',
+    'ray-fans',
+    'ghosts',
+    'field-aberrations',
+    'through-focus-imaging',
+    'image-simulate',
+    'handoff',
+  ].includes(kind) || (kind === 'focal-field' && input.focalMode === 'handoff')
+
+  const request: Data = {
+    taskId: input.taskId,
+    kind,
+    ...(input.configuration ? { configuration: input.configuration } : {}),
+  }
+  if (needsMonitor && input.monitor) request.monitor = input.monitor
+  if (['rays', 'wavefront'].includes(kind)) {
+    if (input.path) request.path = input.path
+    if (input.crossing !== undefined) request.crossing = input.crossing
+  }
+  if (kind === 'sensor-imaging') {
+    Object.assign(request, { sensor: input.sensor, ...(input.stop ? { stop: input.stop } : {}) })
+  }
+  if (kind === 'chromatic-aberration') {
+    Object.assign(request, { chromatic: input.chromatic, ...(input.stop ? { stop: input.stop } : {}) })
+  }
+  if (kind === 'focal-field') {
+    request.focalField = {
+      mode: input.focalMode,
+      wavelength_nm: input.focalWlNm,
+      numerical_aperture: input.focalNa,
+      focal_length_mm: input.focalEflMm,
+      ...(input.focalMode === 'uniform' ? { power_w: 1.0, polarization: input.focalPol } : {}),
+    }
+  }
+  if (kind === 'image-simulate') {
+    request.imageSim = {
+      preset: input.chartKind,
+      field_width_deg: 12,
+      field_height_deg: 12,
+      resolution_px: 72,
+      pixel_pitch_mm: 0.05,
+      launch_grid: 24,
+      exposure: 1.0,
+    }
+  }
+  if (kind === 'handoff' && input.handoffElement?.trim()) {
+    request.element = input.handoffElement.trim()
+  }
+  return request as Parameters<ProjectBridge['analyze']>[0]
+}
+
 export function ScienceAnalysis({
   projectKey,
   projectText,
@@ -1168,8 +1250,8 @@ export function ScienceAnalysis({
   const [focalNa, setFocalNa] = useState(0.75)
   const [focalEflMm, setFocalEflMm] = useState(3.0)
   const [focalWlNm, setFocalWlNm] = useState(532)
-  const [focalMode, setFocalMode] = useState<'UNIFORM' | 'HANDOFF_BEAMS'>('UNIFORM')
-  const [focalPol, setFocalPol] = useState<'UNPOLARIZED' | 'LINEAR' | 'CIRCULAR'>('LINEAR')
+  const [focalMode, setFocalMode] = useState<'uniform' | 'handoff'>('uniform')
+  const [focalPol, setFocalPol] = useState<'UNPOLARIZED' | 'LINEAR_X' | 'CIRCULAR_RIGHT'>('LINEAR_X')
   const [chartKind, setChartKind] = useState<'siemens_star' | 'usaf_bars' | 'point_grid'>('siemens_star')
   const [handoffElement, setHandoffElement] = useState('')
 
@@ -1236,7 +1318,7 @@ export function ScienceAnalysis({
     'image-simulate',
     'handoff',
   ].includes(kind)
-  const optionalFocalMonitor = kind === 'focal-field' && focalMode === 'HANDOFF_BEAMS'
+  const optionalFocalMonitor = kind === 'focal-field' && focalMode === 'handoff'
   const scene = activeScience?.['optical_scene.json']
   const { monitors, paths, selectedMonitor, selectedPath, validCrossing } = resolveSelection(scene, monitor, path, crossing)
   const selectionValid = ((!needsMonitor && !optionalFocalMonitor) || !!selectedMonitor) && (!['rays', 'wavefront'].includes(kind) || (!!selectedPath && validCrossing))
@@ -1272,39 +1354,29 @@ export function ScienceAnalysis({
         'through-focus-imaging',
         'image-simulate',
         'handoff',
-      ].includes(targetKind) || (targetKind === 'focal-field' && focalMode === 'HANDOFF_BEAMS')
+      ].includes(targetKind) || (targetKind === 'focal-field' && focalMode === 'handoff')
       const tValid = (!tNeedsMonitor || !!resolved.selectedMonitor) && (!['rays', 'wavefront'].includes(targetKind) || (!!resolved.selectedPath && resolved.validCrossing))
       if (!tValid) return
 
       const effectiveStop = stopOverride !== undefined ? stopOverride : stop
-      const request: any = {
+      const request = buildAnalysisQueryRequest({
         taskId: targetReport.taskId,
         kind: targetKind,
         ...(tRunConfigs.length && tConfig ? { configuration: tConfig } : {}),
-      }
-      if (tNeedsMonitor) request.monitor = resolved.selectedMonitor
-      if (['rays', 'wavefront'].includes(targetKind)) {
-        request.path = resolved.selectedPath
-        request.crossing = crossing
-      }
-      if (targetKind === 'sensor-imaging') Object.assign(request, { sensor, ...(effectiveStop ? { stop: effectiveStop } : {}) })
-      if (targetKind === 'chromatic-aberration') Object.assign(request, { chromatic, ...(effectiveStop ? { stop: effectiveStop } : {}) })
-      if (targetKind === 'focal-field') {
-        request.focalField = {
-          wavelengthNm: focalWlNm,
-          numericalAperture: focalNa,
-          focalLengthMm: focalEflMm,
-          illumination: focalMode,
-          polarization: focalPol,
-        }
-      }
-      if (targetKind === 'image-simulate') {
-        request.imageSim = { chartKind, sizePx: 192 }
-      }
-      if (targetKind === 'handoff' && handoffElement.trim()) {
-        request.monitor = undefined
-        request.element = handoffElement.trim()
-      }
+        monitor: resolved.selectedMonitor,
+        path: resolved.selectedPath,
+        crossing,
+        sensor,
+        chromatic,
+        stop: effectiveStop,
+        focalNa,
+        focalEflMm,
+        focalWlNm,
+        focalMode,
+        focalPol,
+        chartKind,
+        handoffElement,
+      })
 
       let r = await bridge.analyze(request)
       for (let attempt = 0; r.status === 'error' && r.code === 'BUSY' && attempt < 15; attempt++) {
@@ -1503,17 +1575,17 @@ export function ScienceAnalysis({
               </label>
               <label>
                 {t('p2.focalIllumination')}
-                <select value={focalMode} onChange={e => setFocalMode(e.target.value as 'UNIFORM' | 'HANDOFF_BEAMS')}>
-                  <option value="UNIFORM">UNIFORM</option>
-                  <option value="HANDOFF_BEAMS">HANDOFF_BEAMS</option>
+                <select value={focalMode} onChange={e => setFocalMode(e.target.value as 'uniform' | 'handoff')}>
+                  <option value="uniform">UNIFORM</option>
+                  <option value="handoff">HANDOFF_BEAMS</option>
                 </select>
               </label>
-              {focalMode === 'UNIFORM' && (
+              {focalMode === 'uniform' && (
                 <label>
                   {t('p2.focalPolarization')}
-                  <select value={focalPol} onChange={e => setFocalPol(e.target.value as 'UNPOLARIZED' | 'LINEAR' | 'CIRCULAR')}>
-                    <option value="LINEAR">LINEAR</option>
-                    <option value="CIRCULAR">CIRCULAR</option>
+                  <select value={focalPol} onChange={e => setFocalPol(e.target.value as 'UNPOLARIZED' | 'LINEAR_X' | 'CIRCULAR_RIGHT')}>
+                    <option value="LINEAR_X">LINEAR_X</option>
+                    <option value="CIRCULAR_RIGHT">CIRCULAR_RIGHT</option>
                     <option value="UNPOLARIZED">UNPOLARIZED</option>
                   </select>
                 </label>

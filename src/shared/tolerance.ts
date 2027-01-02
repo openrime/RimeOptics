@@ -533,9 +533,20 @@ export function resolvePhysicalGroupsPartition(
 
   for (const g of explicitGroups) {
     const filteredChannels: Record<string, string[]> = {}
+    const groupClaimed = new Set<string>()
     let valid = true
     for (const [ch, names] of Object.entries(g.channels)) {
-      const kept = names.filter(n => activeMap.has(n) && !claimed.has(n))
+      const kept: string[] = []
+      for (const n of names) {
+        if (!activeMap.has(n) || claimed.has(n) || groupClaimed.has(n)) {
+          if (groupClaimed.has(n)) {
+            throw new Error(`Physical group '${g.id}' references parameter '${n}' more than once across or within channels.`)
+          }
+          continue
+        }
+        groupClaimed.add(n)
+        kept.push(n)
+      }
       if (kept.length === 0) {
         valid = false
         break
@@ -543,9 +554,7 @@ export function resolvePhysicalGroupsPartition(
       filteredChannels[ch] = kept
     }
     if (!valid) continue
-    for (const names of Object.values(filteredChannels)) {
-      for (const n of names) claimed.add(n)
-    }
+    for (const n of groupClaimed) claimed.add(n)
     usedIds.add(g.id)
     resolved.push({ ...g, channels: filteredChannels })
   }
@@ -567,6 +576,21 @@ export function resolvePhysicalGroupsPartition(
           : { kind: 'normal', truncateSigma: Math.max(0.5, Number((p.bound / Math.max(1e-9, p.sigmaOrHalfWidth)).toFixed(4))) },
       channels: { value: [p.name] },
     })
+  }
+
+  // Post-condition invariant: resolved groups must form an exact partition of activeParams (each appears once).
+  const occurrenceCounts = new Map<string, number>()
+  for (const g of resolved) {
+    for (const names of Object.values(g.channels)) {
+      for (const n of names) {
+        occurrenceCounts.set(n, (occurrenceCounts.get(n) ?? 0) + 1)
+      }
+    }
+  }
+  for (const p of activeParams) {
+    if (occurrenceCounts.get(p.name) !== 1) {
+      throw new Error(`Resolved physical groups do not partition active parameter '${p.name}' uniquely.`)
+    }
   }
   return resolved
 }
@@ -992,6 +1016,7 @@ export function validateToleranceConfig(v: unknown): ToleranceSpecConfig {
       throw new Error('physicalGroups must be an array of at most 64 groups.')
     }
     const groupIds = new Set<string>()
+    const assignedParams = new Set<string>()
     const expectedChannels: Record<PhysicalGroupKind, readonly string[]> = {
       shared: ['value'],
       radial: ['x', 'y'],
@@ -1032,10 +1057,21 @@ export function validateToleranceConfig(v: unknown): ToleranceSpecConfig {
       if (Object.keys(g.channels).sort().join(',') !== [...expCh].sort().join(',')) {
         throw new Error(`Physical group ${g.id} (${g.kind}) requires channels: ${expCh.join(', ')}.`)
       }
+      const seenInGroup = new Set<string>()
       for (const ch of expCh) {
         const arr = (g.channels as Record<string, unknown>)[ch]
         if (!Array.isArray(arr) || arr.length === 0 || arr.some(n => typeof n !== 'string' || !names.has(n))) {
           throw new Error(`Physical group ${g.id}.${ch} references unknown or empty parameter names.`)
+        }
+        for (const paramName of arr as string[]) {
+          if (seenInGroup.has(paramName)) {
+            throw new Error(`Physical group ${g.id} references parameter '${paramName}' multiple times.`)
+          }
+          if (assignedParams.has(paramName)) {
+            throw new Error(`Parameter '${paramName}' is assigned to multiple physical groups.`)
+          }
+          seenInGroup.add(paramName)
+          assignedParams.add(paramName)
         }
       }
     }

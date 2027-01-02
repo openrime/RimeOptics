@@ -1,13 +1,14 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   AgentProviderConfigStore,
@@ -30,6 +31,7 @@ import {
   normalizeAgentModelEdit,
   resolveStopSurfaceId,
 } from './agent-tools'
+import { DesignTreeService } from './design-tree'
 import { validateAnalysis } from './science'
 import { planModelEdit } from './model-editor'
 import { Engine, activeProcessCount, execute, terminateActiveProcesses, type ProcessControlOps } from './engine'
@@ -2370,5 +2372,505 @@ describe('ERR_CONNECTION_CLOSED resilience, Node OpenSSL proxy fallback, 999 ite
       monitor: 'sensor',
       stop: 'LENS/STOP-stop',
     })
+  })
+
+  it('follows same-origin 307/308 redirects in nodeOpenSSLFetch preserving POST body & credentials, strips cross-origin credentials, and enforces redirect limit', async () => {
+    const receivedOnTarget: { method: string; auth?: string; apiKey?: string; body: string }[] = []
+    const targetServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        receivedOnTarget.push({
+          method: req.method ?? '',
+          auth: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+          apiKey: typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : undefined,
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write('data: {"choices":[{"delta":{"content":"Cross-origin ok"},"finish_reason":"stop"}]}\n')
+        res.end('data: [DONE]\n')
+      })
+    })
+    await new Promise<void>(r => targetServer.listen(0, '127.0.0.1', r))
+    const targetPort = (targetServer.address() as { port: number }).port
+
+    const sameOriginReceived: { url: string; method: string; auth?: string; body: string }[] = []
+    const primaryServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8')
+        const url = req.url ?? ''
+        if (url === '/v1/chat/completions') {
+          res.writeHead(307, { Location: '/hop2/chat/completions' })
+          res.end()
+          return
+        }
+        if (url === '/hop2/chat/completions') {
+          res.writeHead(308, { Location: '/gateway/chat/completions' })
+          res.end()
+          return
+        }
+        if (url === '/gateway/chat/completions') {
+          sameOriginReceived.push({
+            url,
+            method: req.method ?? '',
+            auth: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+            body,
+          })
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          res.write('data: {"choices":[{"delta":{"content":"Redirected SSE ok!"},"finish_reason":"stop"}]}\n')
+          res.end('data: [DONE]\n')
+          return
+        }
+        if (url === '/cross-origin') {
+          res.writeHead(307, { Location: `http://127.0.0.1:${targetPort}/dest` })
+          res.end()
+          return
+        }
+        if (url === '/loop') {
+          res.writeHead(307, { Location: '/loop' })
+          res.end()
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+    })
+    await new Promise<void>(r => primaryServer.listen(0, '127.0.0.1', r))
+    const primaryPort = (primaryServer.address() as { port: number }).port
+
+    try {
+      // 1) Same-origin 307 -> 308 -> 200 SSE through resilient fallback + RimeOpticsLLMBackend
+      const resilientFetch = createResilientElectronFetch({
+        primaryFetch: async () => { throw new TypeError('net::ERR_CONNECTION_CLOSED') },
+        resolveProxy: async () => 'DIRECT',
+        originCacheTtlMs: 60_000,
+      })
+      const backend = new RimeOpticsLLMBackend(resilientFetch, { maxRetries: 0, retryBaseDelayMs: 1 })
+      const cfg = backend.bindKind({
+        baseUrl: `http://127.0.0.1:${primaryPort}/v1`,
+        apiKey: 'secret-token-123',
+        model: 'gpt-4o-mini',
+        provider: 'openai',
+        directMode: true,
+      }, 'openai_compatible')
+      const outChunks = []
+      for await (const ch of backend.streamChat(cfg, [{ role: 'user', content: 'hello redirect' }])) {
+        outChunks.push(ch)
+      }
+      expect(sameOriginReceived).toHaveLength(1)
+      expect(sameOriginReceived[0]!.method).toBe('POST')
+      expect(sameOriginReceived[0]!.auth).toBe('Bearer secret-token-123')
+      expect(JSON.parse(sameOriginReceived[0]!.body).messages[0].content).toBe('hello redirect')
+      expect(outChunks.some(c => c.type === 'content_delta' && c.delta === 'Redirected SSE ok!')).toBe(true)
+      expect(outChunks.at(-1)?.type).toBe('done')
+
+      // 2) Cross-origin 307 preserves POST body but strips Authorization & x-api-key
+      const crossRes = await nodeOpenSSLFetch(
+        `http://127.0.0.1:${primaryPort}/cross-origin`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer top-secret',
+            'x-api-key': 'anthropic-secret',
+          },
+          body: '{"ping":1}',
+        },
+        { kind: 'direct' },
+      )
+      expect(crossRes.status).toBe(200)
+      await crossRes.text()
+      expect(receivedOnTarget).toHaveLength(1)
+      expect(receivedOnTarget[0]!.method).toBe('POST')
+      expect(receivedOnTarget[0]!.body).toBe('{"ping":1}')
+      expect(receivedOnTarget[0]!.auth).toBeUndefined()
+      expect(receivedOnTarget[0]!.apiKey).toBeUndefined()
+
+      // 3) Infinite redirect loop rejects cleanly after maxRedirects
+      await expect(
+        nodeOpenSSLFetch(
+          `http://127.0.0.1:${primaryPort}/loop`,
+          { method: 'POST', body: '{}' },
+          { kind: 'direct' },
+          { maxRedirects: 3 },
+        ),
+      ).rejects.toThrow(/Too many redirects/i)
+    } finally {
+      await new Promise<void>(r => primaryServer.close(() => r()))
+      await new Promise<void>(r => targetServer.close(() => r()))
+    }
+  })
+
+  it('aligns analyze_simulation schema and normalizes throughFocus, focalField, and imageSim requests through real validateAnalysis', () => {
+    const taskId = '11111111-1111-4111-8111-111111111111'
+    const doc = { schema: 'opensci.project', project_schema_version: '2.0', components: [], optical_models: [], observations: [] }
+
+    // Canonical schema shapes documented in analyze_simulation tool parameters
+    expect(
+      validateAnalysis(
+        normalizeAgentAnalysisRequest(
+          {
+            taskId,
+            kind: 'through-focus-imaging',
+            monitor: 'sensor',
+            throughFocus: { focus_offsets_mm: [-0.1, 0, 0.1], frequency_cyc_per_mm: 30 },
+          },
+          doc,
+        ),
+      ),
+    ).toMatchObject({
+      kind: 'through-focus-imaging',
+      throughFocus: { focus_offsets_mm: [-0.1, 0, 0.1], frequency_cyc_per_mm: 30 },
+    })
+
+    expect(
+      validateAnalysis(
+        normalizeAgentAnalysisRequest(
+          {
+            taskId,
+            kind: 'focal-field',
+            focalField: {
+              mode: 'uniform',
+              wavelength_nm: 532,
+              numerical_aperture: 0.75,
+              focal_length_mm: 3,
+              polarization: 'LINEAR_X',
+            },
+          },
+          doc,
+        ),
+      ),
+    ).toMatchObject({
+      kind: 'focal-field',
+      focalField: { mode: 'uniform', wavelength_nm: 532, numerical_aperture: 0.75, focal_length_mm: 3, polarization: 'LINEAR_X' },
+    })
+
+    expect(
+      validateAnalysis(
+        normalizeAgentAnalysisRequest(
+          {
+            taskId,
+            kind: 'image-simulate',
+            monitor: 'sensor',
+            imageSim: {
+              preset: 'siemens_star',
+              field_width_deg: 10,
+              field_height_deg: 10,
+              resolution_px: 64,
+              pixel_pitch_mm: 0.05,
+              launch_grid: 16,
+              exposure: 1.0,
+            },
+          },
+          doc,
+        ),
+      ),
+    ).toMatchObject({
+      kind: 'image-simulate',
+      imageSim: { preset: 'siemens_star', resolution_px: 64 },
+    })
+
+    // Legacy camelCase / partial shapes normalize cleanly and pass validateAnalysis
+    expect(
+      validateAnalysis(
+        normalizeAgentAnalysisRequest(
+          {
+            taskId,
+            kind: 'through-focus-imaging',
+            monitor: 'sensor',
+            throughFocus: { focusOffsetsMm: [-0.1, 0, 0.1] },
+          },
+          doc,
+        ),
+      ),
+    ).toMatchObject({
+      throughFocus: { focus_offsets_mm: [-0.1, 0, 0.1] },
+    })
+
+    expect(
+      validateAnalysis(
+        normalizeAgentAnalysisRequest(
+          {
+            taskId,
+            kind: 'focal-field',
+            focalField: { wavelengthNm: 633, numericalAperture: 0.8, focalLengthMm: 4, illumination: 'UNIFORM', polarization: 'CIRCULAR' },
+          },
+          doc,
+        ),
+      ),
+    ).toMatchObject({
+      focalField: { mode: 'uniform', wavelength_nm: 633, numerical_aperture: 0.8, focal_length_mm: 4, polarization: 'CIRCULAR_RIGHT' },
+    })
+
+    expect(
+      validateAnalysis(
+        normalizeAgentAnalysisRequest(
+          {
+            taskId,
+            kind: 'image-simulate',
+            monitor: 'sensor',
+            imageSim: { chartKind: 'point_grid', sizePx: 96 },
+          },
+          doc,
+        ),
+      ),
+    ).toMatchObject({
+      imageSim: {
+        preset: 'point_grid',
+        resolution_px: 96,
+        field_width_deg: 12,
+        field_height_deg: 12,
+        pixel_pitch_mm: 0.05,
+        launch_grid: 24,
+        exposure: 1.0,
+      },
+    })
+  })
+
+  it('refuses symlinked/junctioned .rimeoptics or design-tree ancestors before creating any directory outside the project', async () => {
+    const root = await makeTempDir()
+    const projDir = join(root, 'project')
+    const outsideDir = join(root, 'outside')
+    await mkdir(projDir, { recursive: true })
+    await mkdir(outsideDir, { recursive: true })
+    const projPath = join(projDir, 'demo.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({ schema: 'opensci.project', project_schema_version: '2.0', components: [], optical_models: [], observations: [] }, null, 2),
+      'utf8',
+    )
+
+    // Case 1: .rimeoptics itself is a junction/symlink pointing outside the project
+    await symlink(outsideDir, join(projDir, '.rimeoptics'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const engine = new Engine(process.execPath, '.', true, process.cwd())
+    const workspace = new Workspace(store, engine)
+    const tree = new DesignTreeService(workspace)
+
+    await expect(tree.status()).rejects.toThrow(/Unsafe task path/i)
+    // Nothing must have been created inside the symlink target!
+    expect(await readdir(outsideDir)).toEqual([])
+
+    // Case 2: .rimeoptics is real, but .rimeoptics/design-tree is a junction/symlink pointing outside
+    await rm(join(projDir, '.rimeoptics'), { recursive: true, force: true })
+    await mkdir(join(projDir, '.rimeoptics'), { recursive: true })
+    await symlink(outsideDir, join(projDir, '.rimeoptics', 'design-tree'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    await expect(tree.status()).rejects.toThrow(/Unsafe task path/i)
+    expect(await readdir(outsideDir)).toEqual([])
+  })
+
+  it('keeps real design-tree HEAD unchanged when checkoutToActiveProject fails during replaceFromEngine (e.g. external disk tamper)', async () => {
+    const devRuntimeCandidates = [
+      process.env.RIMEOPTICS_DEV_RUNTIME ? resolve(process.env.RIMEOPTICS_DEV_RUNTIME) : null,
+      resolve(process.cwd(), '.runtime'),
+      resolve(process.cwd(), '..', '..', '.runtime'),
+    ].filter((p): p is string => Boolean(p))
+    const devRuntime = devRuntimeCandidates.find(p =>
+      existsSync(join(p, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')),
+    )
+    if (!devRuntime) return
+
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'sensor-imaging.json')
+    const baseBytes = await readFile(join(process.cwd(), 'resources/examples/sensor-imaging.json'))
+    await writeFile(projPath, baseBytes)
+
+    const store = new ProjectStore()
+    await store.load(projPath)
+    const engine = new Engine(process.execPath, '.', true, process.cwd(), devRuntime)
+    const workspace = new Workspace(store, engine)
+    const tree = new DesignTreeService(workspace)
+
+    // Commit baseline node N1
+    const st1 = await tree.commitActiveProject({ message: 'Baseline N1', attachLatestRun: false })
+    const n1 = st1.head!
+    expect(n1).toBeTruthy()
+
+    // Modify active project legitimately and commit N2 (HEAD -> N2)
+    const doc2 = JSON.parse(store.snapshot().text)
+    doc2.observations[0].pose.position_mm[2] = Number(doc2.observations[0].pose.position_mm[2]) + 0.25
+    await store.replaceFromEngine(`${JSON.stringify(doc2, null, 2)}\n`)
+    const st2 = await tree.commitActiveProject({ message: 'Shifted sensor N2', attachLatestRun: false })
+    const n2 = st2.head!
+    expect(n2).toBeTruthy()
+    expect(n2).not.toBe(n1)
+
+    // Simulate external disk modification outside the app so replaceFromEngine MUST reject!
+    const tamperedDoc = JSON.parse(store.snapshot().text)
+    tamperedDoc.observations[0].pose.position_mm[2] = Number(tamperedDoc.observations[0].pose.position_mm[2]) + 5.0
+    await writeFile(projPath, `${JSON.stringify(tamperedDoc, null, 2)}\n`, 'utf8')
+
+    await expect(tree.checkoutToActiveProject(n1)).rejects.toThrow()
+
+    // Real design-tree HEAD MUST still point to N2 (never prematurely moved to N1!)
+    const stAfterFail = await tree.status()
+    expect(stAfterFail.head).toBe(n2)
+  }, 60_000)
+
+  it('bundles offline wheelhouse via uv --seed even when active .runtime/venv has no pip installed', async () => {
+    const uvCandidates = [
+      process.env.RIMEOPTICS_UV_EXE ? resolve(process.env.RIMEOPTICS_UV_EXE) : null,
+      resolve(process.cwd(), 'resources', 'tools', process.platform === 'win32' ? 'uv.exe' : 'uv'),
+      resolve(process.cwd(), '..', '..', 'resources', 'tools', process.platform === 'win32' ? 'uv.exe' : 'uv'),
+    ].filter((p): p is string => Boolean(p))
+    const uvExe = uvCandidates.find(p => existsSync(p))
+    const devRuntimeCandidates = [
+      process.env.RIMEOPTICS_DEV_RUNTIME ? resolve(process.env.RIMEOPTICS_DEV_RUNTIME) : null,
+      resolve(process.cwd(), '.runtime'),
+      resolve(process.cwd(), '..', '..', '.runtime'),
+    ].filter((p): p is string => Boolean(p))
+    const devRuntime = devRuntimeCandidates.find(p =>
+      existsSync(join(p, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')),
+    )
+    if (!uvExe || !devRuntime) return
+
+    const pyExe = join(devRuntime, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+    // Confirm the real .runtime/venv created by Engine.setup has no pip module (or test works regardless)
+    const dir = await makeTempDir()
+    const findLinksDir = join(dir, 'local-wheels')
+    const outBundleDir = join(dir, 'offline-out')
+    await mkdir(findLinksDir, { recursive: true })
+
+    // Create a valid minimal pure-Python wheel + SHA-256 lockfile using Python's stdlib zipfile (no network needed!)
+    const wheelPath = join(findLinksDir, 'rime_dummy_pkg-0.1.0-py3-none-any.whl')
+    const mkWheel = spawnSync(
+      pyExe,
+      [
+        '-I',
+        '-c',
+        `import zipfile, hashlib, pathlib
+p = pathlib.Path(${JSON.stringify(wheelPath)})
+with zipfile.ZipFile(p, 'w') as zf:
+    zf.writestr('rime_dummy_pkg/__init__.py', 'VALUE = 1\\n')
+    zf.writestr('rime_dummy_pkg-0.1.0.dist-info/METADATA', 'Metadata-Version: 2.1\\nName: rime-dummy-pkg\\nVersion: 0.1.0\\n')
+    zf.writestr('rime_dummy_pkg-0.1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')
+    zf.writestr('rime_dummy_pkg-0.1.0.dist-info/RECORD', '')
+print(hashlib.sha256(p.read_bytes()).hexdigest())`,
+      ],
+      { encoding: 'utf8' },
+    )
+    expect(mkWheel.status).toBe(0)
+    const whlHash = mkWheel.stdout.trim()
+    expect(whlHash).toMatch(/^[a-f0-9]{64}$/)
+
+    const miniLock = join(dir, 'mini.lock')
+    await writeFile(miniLock, `rime-dummy-pkg==0.1.0 --hash=sha256:${whlHash}\n`, 'utf8')
+
+    // Run scripts/bundle-offline-runtime.mjs against devRuntime (which does not require pip in devRuntime/venv!)
+    const res = spawnSync(
+      process.execPath,
+      [resolve(process.cwd(), 'scripts', 'bundle-offline-runtime.mjs')],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          RIMEOPTICS_DEV_RUNTIME: devRuntime,
+          RIMEOPTICS_UV_EXE: uvExe,
+          RIMEOPTICS_LOCK_PATH: miniLock,
+          RIMEOPTICS_OFFLINE_OUT: outBundleDir,
+          RIMEOPTICS_WHEEL_FIND_LINKS: findLinksDir,
+        },
+      },
+    )
+    expect(res.status, res.stderr || res.stdout).toBe(0)
+    const bundledWheels = (await readdir(join(outBundleDir, 'wheelhouse'))).filter(f => f.endsWith('.whl'))
+    expect(bundledWheels).toEqual(['rime_dummy_pkg-0.1.0-py3-none-any.whl'])
+    const manifest = JSON.parse(await readFile(join(outBundleDir, 'offline-bundle-manifest.json'), 'utf8'))
+    expect(manifest.schema).toBe('rimeoptics.offline_runtime_bundle')
+    expect(manifest.hasWheelhouse).toBe(true)
+  }, 60_000)
+
+  it('emits live mid-run state snapshots on run_started, message_end, and tool_result so tool statuses and results remain visible during multi-tool runs', async () => {
+    const dir = await makeTempDir()
+    const projPath = join(dir, 'live-stream.json')
+    await writeFile(
+      projPath,
+      JSON.stringify({
+        schema: 'opensci.project',
+        project_schema_version: '2.0',
+        components: [{ instance_id: 'L1', nominal_pose: { position_mm: [0, 0, 0] } }],
+        optical_models: [],
+        observations: [],
+      }, null, 2),
+      'utf8',
+    )
+    const store = new ProjectStore()
+    await store.load(projPath)
+
+    let turn = 0
+    const emittedPackets: any[] = []
+    const svc = new AgentService({
+      workspace: {
+        store,
+        engine: { activeEnvironment: async () => ({ envId: 'env-live-ui' }) },
+        history: async () => [],
+      } as any,
+      operations: {
+        activeId: () => null,
+        cancel: async () => ({ id: '', state: 'cancelling' }),
+        current: async () => ({ list: () => [] }),
+        run: async (_t: string, fn: () => Promise<unknown>) => fn(),
+      } as any,
+      interop: {} as any,
+      optimization: {} as any,
+      providerConfigPath: join(dir, 'providers.json'),
+      cipher: noopCipher,
+      fetchImpl: async () => {
+        turn++
+        const encoder = new TextEncoder()
+        const body = turn <= 2
+          ? [
+              `data: {"choices":[{"delta":{"content":"步骤 ${turn} 检查项目。"}}]}\n`,
+              `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"live_call_${turn}","type":"function","function":{"name":"inspect_project","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n`,
+              'data: [DONE]\n',
+            ].join('')
+          : [
+              'data: {"choices":[{"delta":{"content":"全部检查完成。"},"finish_reason":"stop"}]}\n',
+              'data: [DONE]\n',
+            ].join('')
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(encoder.encode(body))
+              c.close()
+            },
+          }),
+          { status: 200 },
+        )
+      },
+      llmBackendOptions: { maxRetries: 0, retryBaseDelayMs: 1 },
+      getLocale: () => 'zh-CN',
+      acquireBusy: () => true,
+      releaseBusy: () => {},
+      emitPacket: p => emittedPackets.push(p),
+      emitProjectChanged: () => {},
+      emitProgress: () => {},
+    })
+
+    await svc.handle({
+      kind: 'setProvider',
+      config: { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
+    })
+    emittedPackets.length = 0
+
+    const finalView = (await svc.handle({ kind: 'send', message: '连续检查两次项目' })) as any
+    expect(finalView.state).toBe('settled')
+
+    // Must have emitted live running-state snapshots mid-run carrying user message, assistant tool calls, and tool_result items!
+    const runningStates = emittedPackets.filter(p => p.kind === 'state' && p.view?.state === 'running')
+    expect(runningStates.length).toBeGreaterThanOrEqual(4)
+    expect(
+      runningStates.some(
+        p =>
+          p.view.items.some((i: any) => i.kind === 'tool_result' && i.toolName === 'inspect_project' && i.success === true),
+      ),
+    ).toBe(true)
+    expect(finalView.items.filter((i: any) => i.kind === 'tool_result')).toHaveLength(2)
+    svc.dispose()
   })
 })

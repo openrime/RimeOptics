@@ -1128,6 +1128,16 @@ export class AgentService {
     this.activeRun = active
     const callNames = new Map<string, string>()
     let failedError: unknown | null = null
+    const provider = await this.providerStore.getView()
+    const emitLiveStateSnapshot = async () => {
+      try {
+        const snap = await stores.sessionStore.load(sessionId)
+        const view = await this.projectEntriesToView(stores, sessionId, snap?.entries ?? [], provider)
+        this.options.emitPacket({ kind: 'state', view })
+      } catch {
+        // Non-fatal UI refresh failure must never abort the active run
+      }
+    }
 
     try {
       for await (const event of generator) {
@@ -1140,6 +1150,7 @@ export class AgentService {
             runId: event.runId,
             resumed: event.type === 'run_resumed',
           })
+          await emitLiveStateSnapshot()
         } else if (event.type === 'text_delta' && typeof p?.content === 'string') {
           this.options.emitPacket({
             kind: 'text_delta',
@@ -1157,6 +1168,8 @@ export class AgentService {
             }
           })
           this.options.emitPacket({ kind: 'tool_calls', sessionId, runId: event.runId, calls })
+        } else if (event.type === 'message_end') {
+          await emitLiveStateSnapshot()
         } else if (event.type === 'tool_result' && p?.toolCall && p?.result) {
           const tcId = String(p.toolCall.id)
           const name = String(p.toolCall.function?.name ?? callNames.get(tcId) ?? 'tool')
@@ -1169,6 +1182,7 @@ export class AgentService {
             success: Boolean(p.result.success),
             message: String(p.result.message ?? ''),
           })
+          await emitLiveStateSnapshot()
         } else if (event.type === 'run_failed') {
           failedError = p?.error ?? new Error('Model request failed')
         }

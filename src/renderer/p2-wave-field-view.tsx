@@ -12,6 +12,63 @@ import {
   validThroughFocusResult,
 } from '../shared/p2-wave-field'
 
+export interface CurvePoint {
+  x: number
+  y: number
+}
+
+/**
+ * Splits a sampled curve into maximal contiguous runs of valid points so
+ * missing / non-KNOWN samples produce explicit visual breaks rather than
+ * bridging across invalid regions with a single polyline.
+ */
+export function splitValidPolylineSegments<T>(
+  items: readonly T[],
+  toPoint: (item: T) => CurvePoint | null,
+): CurvePoint[][] {
+  const segments: CurvePoint[][] = []
+  let current: CurvePoint[] = []
+  for (const item of items) {
+    const pt = toPoint(item)
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      current.push(pt)
+    } else if (current.length > 0) {
+      segments.push(current)
+      current = []
+    }
+  }
+  if (current.length > 0) segments.push(current)
+  return segments
+}
+
+function renderSegmentedCurve(
+  segments: readonly CurvePoint[][],
+  keyPrefix: string,
+  className: string,
+  strokeDasharray?: string,
+) {
+  return segments.map((seg, si) =>
+    seg.length >= 2 ? (
+      <polyline
+        key={`${keyPrefix}-seg-${si}`}
+        points={seg.map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' ')}
+        fill="none"
+        className={className}
+        {...(strokeDasharray ? { strokeDasharray } : {})}
+      />
+    ) : (
+      <circle
+        key={`${keyPrefix}-pt-${si}`}
+        cx={Number(seg[0]!.x.toFixed(2))}
+        cy={Number(seg[0]!.y.toFixed(2))}
+        r={2.5}
+        className={className}
+        fill="currentColor"
+      />
+    ),
+  )
+}
+
 function heatColor(norm: number): string {
   const t = Math.max(0, Math.min(1, Math.sqrt(norm)))
   const stops: [number, number, number][] = [
@@ -52,9 +109,15 @@ export function FieldAberrationsResult({ data }: { data: unknown }) {
   const sxFc = (mm: number) => xMid + (mm / maxFc) * ((W - 2 * pad) / 2)
   const sxDist = (pct: number) => xMid + (pct / maxDist) * ((W - 2 * pad) / 2)
 
-  const tanPts = rows.filter(r => r.tangentialFocusMm !== null).map(r => `${sxFc(r.tangentialFocusMm!).toFixed(2)},${sy(r.fieldAngleDeg).toFixed(2)}`).join(' ')
-  const sagPts = rows.filter(r => r.sagittalFocusMm !== null).map(r => `${sxFc(r.sagittalFocusMm!).toFixed(2)},${sy(r.fieldAngleDeg).toFixed(2)}`).join(' ')
-  const distPts = rows.filter(r => r.distortionPct !== null).map(r => `${sxDist(r.distortionPct!).toFixed(2)},${sy(r.fieldAngleDeg).toFixed(2)}`).join(' ')
+  const tanSegs = splitValidPolylineSegments(rows, r =>
+    r.tangentialFocusMm !== null ? { x: sxFc(r.tangentialFocusMm), y: sy(r.fieldAngleDeg) } : null,
+  )
+  const sagSegs = splitValidPolylineSegments(rows, r =>
+    r.sagittalFocusMm !== null ? { x: sxFc(r.sagittalFocusMm), y: sy(r.fieldAngleDeg) } : null,
+  )
+  const distSegs = splitValidPolylineSegments(rows, r =>
+    r.distortionPct !== null ? { x: sxDist(r.distortionPct), y: sy(r.fieldAngleDeg) } : null,
+  )
 
   return (
     <div className="field-aberrations-view">
@@ -76,8 +139,8 @@ export function FieldAberrationsResult({ data }: { data: unknown }) {
           <svg className="optics-chart-svg field-curvature-svg" viewBox={`0 0 ${W} ${H}`} aria-label={t('p2.fieldCurvatureTitle')}>
             <line x1={pad} y1={H - pad} x2={W - pad} y2={H - pad} stroke="currentColor" strokeOpacity={0.45} />
             <line x1={xMid} y1={pad} x2={xMid} y2={H - pad} stroke="currentColor" strokeOpacity={0.4} strokeDasharray="3 3" />
-            {tanPts && <polyline points={tanPts} fill="none" className="wave-curve-tan" />}
-            {sagPts && <polyline points={sagPts} fill="none" className="wave-curve-sag" strokeDasharray="5 3" />}
+            {renderSegmentedCurve(tanSegs, 'fc-tan', 'wave-curve-tan')}
+            {renderSegmentedCurve(sagSegs, 'fc-sag', 'wave-curve-sag', '5 3')}
             <text x={W / 2} y={H - 10} textAnchor="middle" fontSize={9.5} fill="currentColor">
               {`Δz ∈ [-${maxFc.toFixed(3)}, +${maxFc.toFixed(3)}] mm (Solid: T · Dashed: S)`}
             </text>
@@ -88,7 +151,7 @@ export function FieldAberrationsResult({ data }: { data: unknown }) {
           <svg className="optics-chart-svg field-distortion-svg" viewBox={`0 0 ${W} ${H}`} aria-label={t('p2.fieldDistortionTitle')}>
             <line x1={pad} y1={H - pad} x2={W - pad} y2={H - pad} stroke="currentColor" strokeOpacity={0.45} />
             <line x1={xMid} y1={pad} x2={xMid} y2={H - pad} stroke="currentColor" strokeOpacity={0.4} strokeDasharray="3 3" />
-            {distPts && <polyline points={distPts} fill="none" className="wave-curve-geom" />}
+            {renderSegmentedCurve(distSegs, 'fc-dist', 'wave-curve-geom')}
             <text x={W / 2} y={H - 10} textAnchor="middle" fontSize={9.5} fill="currentColor">
               {`Distortion ∈ [-${maxDist.toFixed(2)}%, +${maxDist.toFixed(2)}%]`}
             </text>
@@ -169,12 +232,16 @@ export function ThroughFocusResult({ data }: { data: unknown }) {
         <line x1={sx(0)} y1={padT} x2={sx(0)} y2={H - padB} className="prototype-datum-line" />
         {paths.map((p, idx) => {
           const cls = strokeClasses[idx % strokeClasses.length]!
-          const tPts = p.points.filter(pt => pt.mtfTangential !== null).map(pt => `${sx(pt.focusOffsetMm).toFixed(2)},${sy(pt.mtfTangential!).toFixed(2)}`).join(' ')
-          const sPts = p.points.filter(pt => pt.mtfSagittal !== null).map(pt => `${sx(pt.focusOffsetMm).toFixed(2)},${sy(pt.mtfSagittal!).toFixed(2)}`).join(' ')
+          const tSegs = splitValidPolylineSegments(p.points, pt =>
+            pt.mtfTangential !== null ? { x: sx(pt.focusOffsetMm), y: sy(pt.mtfTangential) } : null,
+          )
+          const sSegs = splitValidPolylineSegments(p.points, pt =>
+            pt.mtfSagittal !== null ? { x: sx(pt.focusOffsetMm), y: sy(pt.mtfSagittal) } : null,
+          )
           return (
             <g key={p.pathId}>
-              {tPts && <polyline points={tPts} fill="none" className={cls} />}
-              {sPts && <polyline points={sPts} fill="none" className={cls} strokeDasharray="5 3" />}
+              {renderSegmentedCurve(tSegs, `${p.pathId}-t`, cls)}
+              {renderSegmentedCurve(sSegs, `${p.pathId}-s`, cls, '5 3')}
             </g>
           )
         })}
