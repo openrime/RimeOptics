@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_DESIGN_BRIEF, buildAgentPromptBrief, type AgentWorkbenchContext } from '../shared/agent-context'
 import type { AgentSessionView } from '../shared/agent'
-import { AgentDockPanel, applyAgentStreamPacket, createInitialAgentLiveDockState } from './agent-dock'
+import { AgentDockPanel, applyAgentStreamPacket, createInitialAgentLiveDockState, parseTokenCountInput } from './agent-dock'
 import { I18nProvider } from './i18n'
 
 describe('AgentDockPanel bilingual rendering', () => {
@@ -205,5 +205,17 @@ describe('AgentDockPanel bilingual rendering', () => {
     expect(liveHtml).toContain('✓ inspect_project')
     expect(liveHtml).toContain('Inspected 8 components.')
     expect(liveHtml).toContain('edit_optical_model')
+  })
+
+  it('parses manual context window & max output token inputs including K/M shorthand and comma separators', () => {
+    expect(parseTokenCountInput('1000000')).toBe(1_000_000)
+    expect(parseTokenCountInput('1,048,576')).toBe(1_048_576)
+    expect(parseTokenCountInput('1M')).toBe(1_000_000)
+    expect(parseTokenCountInput('128k')).toBe(128_000)
+    expect(parseTokenCountInput('256K')).toBe(256_000)
+    expect(parseTokenCountInput('32768')).toBe(32_768)
+    expect(parseTokenCountInput('')).toBeNull()
+    expect(Number.isNaN(parseTokenCountInput('abc')!)).toBe(true)
+    expect(Number.isNaN(parseTokenCountInput('-100')!)).toBe(true)
   })
 })

@@ -127,6 +127,18 @@ export interface AgentDockPanelProps {
   onLog: (message: string) => void
 }
 
+export function parseTokenCountInput(raw: string): number | null {
+  const cleaned = raw.trim().replace(/[,\s_]+/g, '')
+  if (!cleaned) return null
+  const m = /^(\d+(?:\.\d+)?)([kKmM])?$/.exec(cleaned)
+  if (!m) return Number.NaN
+  const base = Number(m[1])
+  if (!Number.isFinite(base) || base <= 0) return Number.NaN
+  const unit = m[2]?.toLowerCase()
+  const mult = unit === 'm' ? 1_000_000 : unit === 'k' ? 1_000 : 1
+  return Math.round(base * mult)
+}
+
 export function AgentDockPanel(props: AgentDockPanelProps) {
   const {
     bridge,
@@ -266,16 +278,28 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
   async function saveProvider(clearApiKey = false) {
     if (!bridge?.agent) return
     setAgentError(null)
-    const parsedCtx = Math.round(Number(contextTokens))
-    const parsedOut = Math.round(Number(maxOutputTokens))
+    const parsedCtx = parseTokenCountInput(contextTokens)
+    const parsedOut = parseTokenCountInput(maxOutputTokens)
+    if (parsedCtx !== null && !Number.isSafeInteger(parsedCtx)) {
+      const msg = `${t('agent.contextTokens')}: invalid integer (e.g. 128000, 256000, 1000000, 1M)`
+      setAgentError(msg)
+      onLog(msg)
+      return
+    }
+    if (parsedOut !== null && !Number.isSafeInteger(parsedOut)) {
+      const msg = `${t('agent.maxOutputTokens')}: invalid integer (e.g. 8192, 32768, 65536)`
+      setAgentError(msg)
+      onLog(msg)
+      return
+    }
     const res = await bridge.agent({
       kind: 'setProvider',
       config: {
         provider: providerKind,
         baseUrl,
         model,
-        ...(Number.isSafeInteger(parsedCtx) && parsedCtx > 0 ? { contextTokens: parsedCtx } : {}),
-        ...(Number.isSafeInteger(parsedOut) && parsedOut > 0 ? { maxOutputTokens: parsedOut } : {}),
+        ...(parsedCtx !== null ? { contextTokens: parsedCtx } : {}),
+        ...(parsedOut !== null ? { maxOutputTokens: parsedOut } : {}),
         ...(clearApiKey ? { clearApiKey: true } : apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
       },
     })
@@ -511,27 +535,25 @@ export function AgentDockPanel(props: AgentDockPanelProps) {
           <label>
             {t('agent.contextTokens')}
             <input
-              type="number"
-              min={16384}
-              max={2000000}
-              step={8192}
+              type="text"
+              inputMode="numeric"
+              placeholder="1000000"
               value={contextTokens}
               disabled={isRunning}
               onChange={e => setContextTokens(e.target.value)}
             />
             <div className="agent-settings-actions">
-              <button type="button" className="agent-mini-btn" disabled={isRunning} onClick={() => setContextTokens('131072')}>128K</button>
-              <button type="button" className="agent-mini-btn" disabled={isRunning} onClick={() => setContextTokens('262144')}>256K</button>
+              <button type="button" className="agent-mini-btn" disabled={isRunning} onClick={() => setContextTokens('128000')}>128K</button>
+              <button type="button" className="agent-mini-btn" disabled={isRunning} onClick={() => setContextTokens('256000')}>256K</button>
               <button type="button" className="agent-mini-btn" disabled={isRunning} onClick={() => setContextTokens('1000000')}>1M</button>
             </div>
           </label>
           <label>
             {t('agent.maxOutputTokens')}
             <input
-              type="number"
-              min={1024}
-              max={131072}
-              step={1024}
+              type="text"
+              inputMode="numeric"
+              placeholder="32768"
               value={maxOutputTokens}
               disabled={isRunning}
               onChange={e => setMaxOutputTokens(e.target.value)}
